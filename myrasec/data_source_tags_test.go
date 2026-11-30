@@ -36,7 +36,7 @@ func TestListTagsPageIgnored(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": false, "data": tags})
 	}))
 
-	tags, diags := listTags(client, map[string]string{})
+	tags, diags := listTags(context.Background(), client, map[string]string{})
 	if diags.HasError() {
 		t.Fatal(diags)
 	}

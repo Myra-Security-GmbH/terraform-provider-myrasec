@@ -117,7 +117,7 @@ func dataSourceMyrasecTagsRead(ctx context.Context, d *schema.ResourceData, meta
 		params["search"] = f.name
 	}
 
-	tags, diags := listTags(meta, params)
+	tags, diags := listTags(ctx, meta, params)
 	if diags.HasError() {
 		return diags
 	}
@@ -190,12 +190,14 @@ func parseTagFilter(d any) *tagFilter {
 }
 
 // listTags
-func listTags(meta any, params map[string]string) ([]myrasec.Tag, diag.Diagnostics) {
+func listTags(ctx context.Context, meta any, params map[string]string) ([]myrasec.Tag, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	client := meta.(*myrasec.API)
 
-	tags, err := listPages(params, func(row myrasec.Tag) int { return row.ID }, client.ListTags)
+	tags, err := listPages(params, func(row myrasec.Tag) int { return row.ID }, func(params map[string]string) ([]myrasec.Tag, error) {
+		return client.ListTagsContext(ctx, params)
+	})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

@@ -3,12 +3,16 @@ package myrasec
 import (
 	"context"
 	"log"
+	"regexp"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
 
 // dataSourceMyrasecInformation ...
@@ -23,8 +27,26 @@ func dataSourceMyrasecTagInformation() *schema.Resource {
 				Elem: &schema.Resource{
 					Schema: map[string]*schema.Schema{
 						"tag_id": {
-							Type:     schema.TypeInt,
-							Optional: true,
+							Type:          schema.TypeInt,
+							Optional:      true,
+							ConflictsWith: []string{"filter.0.subdomain_name"},
+						},
+						"subdomain_name": {
+							Description:   "Name of a subdomain or ALL-<domain ID> for a whole domain. The information of the tags that are assigned to it is listed.",
+							Type:          schema.TypeString,
+							Optional:      true,
+							ConflictsWith: []string{"filter.0.tag_id"},
+							// The name becomes a segment of the request path as it is. The API
+							// takes a number at this place for a tag ID. It reads a name that
+							// starts with ALL-<number> and a dot as that whole domain, whatever
+							// follows. It does so only with ALL in upper case.
+							ValidateFunc: validation.All(
+								validation.StringIsNotEmpty,
+								validation.StringDoesNotMatch(regexp.MustCompile(`[/?#%\\\s\x00-\x1f\x7f]|^\.+$`), "must be the name of a subdomain"),
+								validation.StringDoesNotMatch(regexp.MustCompile(`^[0-9]+$`), "must be a name, for the ID of a tag use tag_id"),
+								validation.StringDoesNotMatch(regexp.MustCompile(`^ALL-[0-9]+\..`), "must be ALL-<domain ID> without further labels for a whole domain"),
+								validation.StringDoesNotMatch(regexp.MustCompile(`^(?:a[lL][lL]|A(?:l[lL]|Ll))-[0-9]+\.?$`), "must be written as ALL-<domain ID> for a whole domain"),
+							),
 						},
 						"key": {
 							Type:     schema.TypeString,
@@ -84,26 +106,30 @@ func dataSourceMyrasecTagInformationRead(ctx context.Context, d *schema.Resource
 		f = &tagInformationFilter{}
 	}
 
-	params := map[string]string{}
-	if len(f.key) > 0 {
-		params["search"] = f.key
-	}
-
 	informationData := make([]any, 0)
-	if f.tagId > 0 {
-		information, diags := createInformationData(f.tagId, meta, params)
+	if f.subDomainName != "" {
+		information, diags := listTagInformationOfSubdomain(ctx, meta, f.subDomainName)
+		if diags.HasError() {
+			return diags
+		}
+		// The API does not say which tag an information of this list belongs to
+		informationData = append(informationData, tagInformationData(0, matchTagInformation(information, f.key))...)
+	} else if f.tagId > 0 {
+		information, diags := createInformationData(ctx, f.tagId, meta, f.key)
 		if diags.HasError() {
 			return diags
 		}
 		informationData = append(informationData, information...)
 	} else {
-		tags, err := listTags(meta, params)
+		// The key selects information. As a search of the tag list it would select tags by
+		// their name and skip every other tag.
+		tags, err := listTags(ctx, meta, map[string]string{})
 		if err != nil {
 			return err
 		}
 
 		for _, tag := range tags {
-			information, diags := createInformationData(tag.ID, meta, params)
+			information, diags := createInformationData(ctx, tag.ID, meta, f.key)
 			if diags.HasError() {
 				return diags
 			}
@@ -120,19 +146,53 @@ func dataSourceMyrasecTagInformationRead(ctx context.Context, d *schema.Resource
 	return nil
 }
 
-// createInformationData
-func createInformationData(tagId int, meta any, params map[string]string) ([]any, diag.Diagnostics) {
-	information, diags := listTagInformation(tagId, meta, params)
-	informationData := make([]any, 0)
+// createInformationData reads the information of one tag that the key selects
+func createInformationData(ctx context.Context, tagId int, meta any, key string) ([]any, diag.Diagnostics) {
+	information, diags := listTagInformation(ctx, tagId, meta, tagInformationSearch(key))
 	if diags.HasError() {
-		return informationData, diags
+		return make([]any, 0), diags
 	}
 
+	return tagInformationData(tagId, matchTagInformation(information, key)), nil
+}
+
+// tagInformationSearch returns the query that narrows the list of one tag to the key. The
+// search of the API is a pattern match: it takes % and _ for wildcards, ignores accents and
+// skips some values. So it only narrows the list here, matchTagInformation decides which
+// information is listed. A backslash would escape the next character of the pattern and
+// hide information, a key with one is not sent.
+func tagInformationSearch(key string) map[string]string {
+	params := map[string]string{}
+	if key != "" && !strings.Contains(key, `\`) {
+		params["search"] = key
+	}
+
+	return params
+}
+
+// matchTagInformation keeps the information that has the key in its key or in its value,
+// without regard to the letter case. Every lookup selects with it, so the same key gives
+// the same information whichever way the tags are found.
+func matchTagInformation(information []myrasec.TagInformation, key string) []myrasec.TagInformation {
+	wanted := strings.ToLower(key)
+	matched := make([]myrasec.TagInformation, 0, len(information))
+	for _, i := range information {
+		if strings.Contains(strings.ToLower(i.Key), wanted) || strings.Contains(strings.ToLower(i.Value), wanted) {
+			matched = append(matched, i)
+		}
+	}
+
+	return matched
+}
+
+// tagInformationData converts tag information to the rows of the data source
+func tagInformationData(tagId int, information []myrasec.TagInformation) []any {
+	informationData := make([]any, 0, len(information))
 	for _, i := range information {
 		informationData = append(informationData, map[string]any{
 			"id":       i.ID,
-			"created":  i.Created.Format(time.RFC3339),
-			"modified": i.Modified.Format(time.RFC3339),
+			"created":  formatDateTime(i.Created),
+			"modified": formatDateTime(i.Modified),
 			"tag_id":   tagId,
 			"key":      i.Key,
 			"value":    i.Value,
@@ -140,7 +200,36 @@ func createInformationData(tagId int, meta any, params map[string]string) ([]any
 		})
 	}
 
-	return informationData, nil
+	return informationData
+}
+
+// listTagInformationOfSubdomain reads the information of the tags that are assigned to the
+// passed subdomain, ordered by ID. The search of this list looks at the names of the tags,
+// so no key is sent to it.
+//
+// The API merges the information of the tags for every request and then cuts the page out
+// of it, in no fixed order of the tags. Should that order change between two requests of a
+// list longer than one page, an information can be missed. The SDK offers no other way to
+// read this list.
+func listTagInformationOfSubdomain(ctx context.Context, meta any, subDomainName string) ([]myrasec.TagInformation, diag.Diagnostics) {
+	client := meta.(*myrasec.API)
+
+	information, err := listPages(nil, func(row myrasec.TagInformation) int { return row.ID }, func(params map[string]string) ([]myrasec.TagInformation, error) {
+		return client.ListTagInformationBySubDomainNameContext(ctx, subDomainName, params)
+	})
+	if err != nil {
+		return nil, diag.Diagnostics{{
+			Severity: diag.Error,
+			Summary:  "Error fetching tag information",
+			Detail:   formatError(err),
+		}}
+	}
+
+	sort.SliceStable(information, func(a, b int) bool {
+		return information[a].ID < information[b].ID
+	})
+
+	return information, nil
 }
 
 // prepareTagInformationFilter fetches the panic that can happen in parseTagInformationFilter
@@ -166,6 +255,11 @@ func parseTagInformationFilter(d any) *tagInformationFilter {
 		f.tagId = tagId.(int)
 	}
 
+	subDomainName, ok := m["subdomain_name"]
+	if ok {
+		f.subDomainName = subDomainName.(string)
+	}
+
 	key, ok := m["key"]
 	if ok {
 		f.key = key.(string)
@@ -175,13 +269,13 @@ func parseTagInformationFilter(d any) *tagInformationFilter {
 }
 
 // listTagInformation ...
-func listTagInformation(tagId int, meta any, params map[string]string) ([]myrasec.TagInformation, diag.Diagnostics) {
+func listTagInformation(ctx context.Context, tagId int, meta any, params map[string]string) ([]myrasec.TagInformation, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	client := meta.(*myrasec.API)
 
 	information, err := listPages(params, func(row myrasec.TagInformation) int { return row.ID }, func(params map[string]string) ([]myrasec.TagInformation, error) {
-		return client.ListTagInformation(tagId, params)
+		return client.ListTagInformationContext(ctx, tagId, params)
 	})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -197,6 +291,7 @@ func listTagInformation(tagId int, meta any, params map[string]string) ([]myrase
 
 // tagInformationFilter struct ...
 type tagInformationFilter struct {
-	tagId int
-	key   string
+	tagId         int
+	subDomainName string
+	key           string
 }
