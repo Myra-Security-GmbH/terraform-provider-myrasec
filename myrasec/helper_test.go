@@ -3,6 +3,7 @@ package myrasec
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -395,4 +397,35 @@ func TestFinishImport(t *testing.T) {
 			t.Errorf("unexpected result %v", result)
 		}
 	})
+}
+
+func TestIsStaleVersionError(t *testing.T) {
+	violation := func(status int, message string) error {
+		return &myrasec.APIError{StatusCode: status, Violations: []*myrasec.Violation{nil, {Message: message}}}
+	}
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "other error", err: errors.New("The record has been edited in the meantime."), want: false},
+		{name: "english", err: violation(http.StatusBadRequest, "The record has been edited in the meantime."), want: true},
+		{name: "german", err: violation(http.StatusBadRequest, "Der Datensatz wurde zwischenzeitlich bearbeitet."), want: true},
+		{name: "untranslated", err: violation(http.StatusBadRequest, "api.error.already-modified"), want: true},
+		{name: "padded", err: violation(http.StatusBadRequest, " The record has been edited in the meantime.\n"), want: true},
+		{name: "key without prefix", err: violation(http.StatusBadRequest, "already-modified"), want: false},
+		{name: "wrapped", err: fmt.Errorf("updating: %w", violation(http.StatusBadRequest, "The record has been edited in the meantime.")), want: true},
+		{name: "other violation", err: violation(http.StatusBadRequest, "The name is reserved."), want: false},
+		{name: "other status", err: violation(http.StatusForbidden, "The record has been edited in the meantime."), want: false},
+		{name: "no violation", err: &myrasec.APIError{StatusCode: http.StatusBadRequest}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isStaleVersionError(tt.err); got != tt.want {
+				t.Errorf("isStaleVersionError() = %v, want %v", got, tt.want)
+			}
+		})
+	}
 }
