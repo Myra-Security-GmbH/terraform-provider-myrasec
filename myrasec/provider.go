@@ -56,6 +56,13 @@ func Provider() *schema.Provider {
 				DefaultFunc: schema.EnvDefaultFunc("MYRASEC_API_CACHE_TTL", 30),
 				Description: "API Cache TTL. Keep the default value. No change required.",
 			},
+			"proxy": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Sensitive:   true,
+				DefaultFunc: schema.EnvDefaultFunc("MYRASEC_PROXY", nil),
+				Description: "URL of a proxy for the API requests, for example http://proxy.example.com:3128. The schemes http, https, socks5 and socks5h are supported, the URL can carry the credentials for the proxy. Requests to an API on the local machine are never sent through it. When it is not set the proxy settings of the environment (HTTPS_PROXY, HTTP_PROXY, NO_PROXY) apply.",
+			},
 		},
 		DataSourcesMap: map[string]*schema.Resource{
 			"myrasec_user_groups":                           dataSourceMyrasecUserGroups(),
@@ -132,6 +139,7 @@ func providerConfigure(ctx context.Context, d *schema.ResourceData) (any, diag.D
 		APIRetryCount:     3,
 		APIRetrySleep:     1,
 		AllowInsecureHTTP: d.Get("allow_insecure_http").(bool),
+		Proxy:             d.Get("proxy").(string),
 	}
 
 	var diags diag.Diagnostics
