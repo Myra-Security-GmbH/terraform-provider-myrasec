@@ -327,7 +327,8 @@ func permissionResourceData(p myrasec.ObjectPermission, requestedScopes []any) m
 	return values
 }
 
-func dataSourcePermissions(recipient string) *schema.Resource {
+// permissionListSchema returns the read-only fields of a permission listed by a data source.
+func permissionListSchema() map[string]*schema.Schema {
 	fields := permissionSchema()
 	delete(fields, "effective_scopes")
 	for _, field := range fields {
@@ -346,6 +347,11 @@ func dataSourcePermissions(recipient string) *schema.Resource {
 		Type:        schema.TypeString,
 		Computed:    true,
 	}
+	return fields
+}
+
+func dataSourcePermissions(recipient string) *schema.Resource {
+	fields := permissionListSchema()
 	return &schema.Resource{
 		Timeouts: &schema.ResourceTimeout{
 			Read: schema.DefaultTimeout(30 * time.Second),
