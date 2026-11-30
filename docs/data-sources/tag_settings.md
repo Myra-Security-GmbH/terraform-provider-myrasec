@@ -7,7 +7,7 @@ Use this data source to look up settings for a tag
 # Look for tag settings
 data "myrasec_tag_settings" "my-tag-settings" {
     filter {
-        id = 0000
+        tag_id = 0000
     }
 }
 ```
@@ -17,7 +17,7 @@ The following arguments are supported:
 * `filter` (**Required**) add values to filter the tag settings
 
 ### filter
-* `id` (**Required**) The id of the tag for the settings
+* `tag_id` (**Required**) The id of the tag for the settings
 
 ## Attributes Reference
 * `settings` A list of settings

@@ -37,6 +37,11 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 				Computed:    true,
 				Description: "ID of the WAF rule.",
 			},
+			"uuid": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "UUID of the WAF rule, assigned by the API.",
+			},
 			"modified": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -505,6 +510,7 @@ func findTagWAFRule(wafRuleID int, tagID int, meta any) (*myrasec.TagWAFRule, di
 func setTagWAFRuleData(d *schema.ResourceData, rule *myrasec.TagWAFRule) {
 	d.SetId(strconv.Itoa(rule.ID))
 	d.Set("rule_id", rule.ID)
+	d.Set("uuid", rule.Uuid)
 	d.Set("created", rule.Created.Format(time.RFC3339))
 	d.Set("modified", rule.Modified.Format(time.RFC3339))
 	d.Set("tag_id", rule.TagId)

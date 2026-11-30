@@ -36,6 +36,11 @@ locals {
 * `users.locked` Whether the account is locked.
 * `users.tfa_enabled` Whether two-factor authentication is enabled.
 * `users.tfa_required` Whether two-factor authentication is required.
+* `users.organization_id` ID of the organization the user belongs to, `0` for a user without an organization.
+* `users.organization_name` Name of the organization the user belongs to.
+* `users.is_indirect_customer` Whether the organization of the user is a sub-organization of another customer.
+* `users.agent` Whether the user is a support agent.
+* `users.deleted` Whether the user account is marked as deleted.
 * `users.created` Date of creation.
 * `users.modified` Date of last modification.
 
