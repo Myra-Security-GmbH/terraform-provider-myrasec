@@ -410,6 +410,27 @@ func isNotFoundError(err error) bool {
 	return false
 }
 
+// isStaleVersionError reports whether the API refused a write because the record changed
+// after the version the request carried. The message depends on the API language.
+func isStaleVersionError(err error) bool {
+	var apiErr *myrasec.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+
+	for _, v := range apiErr.Violations {
+		if v == nil {
+			continue
+		}
+		switch strings.TrimSpace(v.Message) {
+		case "api.error.already-modified", "The record has been edited in the meantime.", "Der Datensatz wurde zwischenzeitlich bearbeitet.":
+			return true
+		}
+	}
+
+	return false
+}
+
 // formatDateTime formats the passed date as RFC3339 and returns an empty string for a nil date
 func formatDateTime(dt *types.DateTime) string {
 	if dt == nil {
