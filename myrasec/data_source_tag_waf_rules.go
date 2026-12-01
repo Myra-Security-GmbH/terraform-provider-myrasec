@@ -46,6 +46,10 @@ func dataSourceMyrasecTagWAFRules() *schema.Resource {
 							Type:     schema.TypeInt,
 							Computed: true,
 						},
+						"uuid": {
+							Type:     schema.TypeString,
+							Computed: true,
+						},
 						"modified": {
 							Type:     schema.TypeString,
 							Computed: true,
@@ -194,6 +198,7 @@ func dataSourceMyrasecTagWAFRulesRead(ctx context.Context, d *schema.ResourceDat
 	for _, r := range rules {
 		data := map[string]any{
 			"id":             r.ID,
+			"uuid":           r.Uuid,
 			"created":        r.Created.Format(time.RFC3339),
 			"modified":       r.Modified.Format(time.RFC3339),
 			"tag_id":         r.TagId,

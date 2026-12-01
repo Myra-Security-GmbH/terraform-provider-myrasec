@@ -34,6 +34,11 @@ data "myrasec_user_group_members" "operators" {
 * `members.locked` Whether the user account is locked.
 * `members.tfa_enabled` Whether two-factor authentication is enabled.
 * `members.tfa_required` Whether two-factor authentication is required.
+* `members.organization_id` ID of the organization the user belongs to, `0` for a user without an organization.
+* `members.organization_name` Name of the organization the user belongs to.
+* `members.is_indirect_customer` Whether the organization of the user is a sub-organization of another customer.
+* `members.agent` Whether the user is a support agent.
+* `members.deleted` Whether the user account is marked as deleted.
 * `members.created` Date the user account was created.
 * `members.modified` Date the user account was last modified.
 
