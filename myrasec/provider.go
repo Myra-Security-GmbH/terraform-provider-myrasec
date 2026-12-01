@@ -70,6 +70,8 @@ func Provider() *schema.Provider {
 			"myrasec_user_group_members":                    dataSourceMyrasecUserGroupMembers(),
 			"myrasec_user_permissions":                      dataSourceMyrasecUserPermissions(),
 			"myrasec_user_group_permissions":                dataSourceMyrasecUserGroupPermissions(),
+			"myrasec_current_user":                          dataSourceMyrasecCurrentUser(),
+			"myrasec_current_user_permissions":              dataSourceMyrasecCurrentUserPermissions(),
 			"myrasec_domains":                               dataSourceMyrasecDomains(),
 			"myrasec_subdomains":                            dataSourceMyrasecSubdomains(),
 			"myrasec_dns_records":                           dataSourceMyrasecDNSRecords(),
