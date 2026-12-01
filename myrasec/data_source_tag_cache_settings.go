@@ -109,7 +109,7 @@ func dataSourceMyrasecTagCacheSettingsRead(ctx context.Context, d *schema.Resour
 		params["search"] = f.path
 	}
 
-	tags, err := listTags(meta, params)
+	tags, err := listTags(ctx, meta, params)
 	if err != nil {
 		return err
 	}
