@@ -550,12 +550,13 @@ func TestApiTokenCreateWithoutTokenString(t *testing.T) {
 func TestApiTokenImport(t *testing.T) {
 	api := &apiTokenAPI{t: t, rows: []map[string]any{
 		{"id": 7, "name": "deploy", "enabled": false, "created": "2026-10-01T00:00:00+0000", "modified": "2026-10-01T00:00:00+0000", "expiryDate": "2027-01-01T12:00:00+0100"},
+		{"id": 9, "name": "ci:deploy:7", "enabled": true, "created": "2026-10-01T00:00:00+0000", "modified": "2026-10-01T00:00:00+0000"},
 	}}
 	client := domainTestClient(t, api)
 	r := resourceMyrasecApiToken()
 	ctx := context.Background()
 
-	for _, id := range []string{"7", "deploy:", "deploy:0", "deploy:-7", "deploy:seven", ":7"} {
+	for _, id := range []string{"", "7", ":", "deploy", "deploy:", "deploy:0", "deploy:-7", "deploy:seven", "deploy:7:", "deploy:7:seven", "deploy:7 ", ":7"} {
 		d := r.TestResourceData()
 		d.SetId(id)
 		if _, err := r.Importer.StateContext(ctx, d, client); err == nil {
@@ -580,6 +581,58 @@ func TestApiTokenImport(t *testing.T) {
 		t.Fatalf("imported state %v", state.Attributes)
 	}
 	requireNoApiTokenDiff(t, client, state, map[string]any{"name": "deploy", "enabled": false, "expiry_date": "2027-01-01T12:00:00+01:00"})
+
+	// The name of a token may contain colons: the ID is the part after the last one, even when
+	// the name ends in the ID of another token.
+	d = r.TestResourceData()
+	d.SetId("ci:deploy:7:9")
+	imported, err = r.Importer.StateContext(ctx, d, client)
+	if err != nil || len(imported) != 1 {
+		t.Fatalf("import with colons in the name: %v %v", imported, err)
+	}
+	state = imported[0].State()
+	if state.ID != "9" || state.Attributes["name"] != "ci:deploy:7" || state.Attributes["enabled"] != "true" {
+		t.Fatalf("imported state %v", state.Attributes)
+	}
+	requireNoApiTokenDiff(t, client, state, map[string]any{"name": "ci:deploy:7"})
+}
+
+// TestParseApiTokenImportID checks the import ID on its own: the read refuses some of the
+// IDs too, so the import test cannot tell which step refused them.
+func TestParseApiTokenImportID(t *testing.T) {
+	tests := []struct {
+		importID string
+		want     int // 0 for an ID that has to be refused
+	}{
+		{"deploy:7", 7},
+		{"deploy:007", 7},
+		{"ci:deploy:7", 7},
+		{"ci:deploy:7:9", 9},
+		{"", 0},
+		{"7", 0},
+		{":", 0},
+		{":7", 0},
+		{"deploy", 0},
+		{"deploy:", 0},
+		{"deploy:0", 0},
+		{"deploy:-7", 0},
+		{"deploy:seven", 0},
+		{"deploy:7:", 0},
+		{"deploy:7 ", 0},
+	}
+
+	for _, tt := range tests {
+		got, err := parseApiTokenImportID(tt.importID)
+		if tt.want == 0 {
+			if err == nil {
+				t.Errorf("accepted %q as %d", tt.importID, got)
+			}
+			continue
+		}
+		if err != nil || got != tt.want {
+			t.Errorf("%q: expected %d, got %d (%v)", tt.importID, tt.want, got, err)
+		}
+	}
 }
 
 // TestApiTokenOnSecondPage covers a user with more tokens than one page holds.

@@ -248,16 +248,29 @@ func resourceMyrasecApiTokenDelete(ctx context.Context, d *schema.ResourceData, 
 }
 
 func resourceMyrasecApiTokenImport(ctx context.Context, d *schema.ResourceData, meta any) ([]*schema.ResourceData, error) {
-	_, id, err := parseResourceServiceID(d.Id())
+	id, err := parseApiTokenImportID(d.Id())
 	if err != nil {
-		return nil, fmt.Errorf("error parsing API token ID: [%s]", err.Error())
-	}
-	if id <= 0 {
-		return nil, fmt.Errorf("API token ID must be positive")
+		return nil, err
 	}
 
 	d.SetId(strconv.Itoa(id))
 	return finishImport(ctx, d, meta, resourceMyrasecApiTokenRead)
+}
+
+// parseApiTokenImportID returns the token ID of an import ID in the format <name>:<token_id>.
+// The name of a token may contain colons, so the ID is the part after the last colon.
+func parseApiTokenImportID(importID string) (int, error) {
+	separator := strings.LastIndex(importID, ":")
+	if separator <= 0 {
+		return 0, fmt.Errorf("unexpected format of ID (%s), expected name:ID", importID)
+	}
+
+	id, err := strconv.Atoi(importID[separator+1:])
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("the part after the last colon of the ID (%s) is not a positive API token ID", importID)
+	}
+
+	return id, nil
 }
 
 // buildApiToken returns the writable attributes of the configured API token.

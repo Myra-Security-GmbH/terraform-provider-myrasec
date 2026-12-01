@@ -18,7 +18,7 @@ Importing an existing API token requires the name and the ID of the API token yo
 terraform import myrasec_api_token.example example:0000000
 ```
 
-The format is `<name>:<token_id>`. The name is informational and is refreshed from the API. The token string of an imported API token is not known, see the notes below.
+The format is `<name>:<token_id>`. The name is informational and is refreshed from the API. It may contain colons: the ID is the part after the last colon. The token string of an imported API token is not known, see the notes below.
 
 ## Argument Reference
 
