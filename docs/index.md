@@ -44,10 +44,13 @@ The following arguments are supported in the `provider` block. Most of them can 
 * `api_base_url` (Optional) API base URL with the `%s` placeholder for the API method. It must use `https`. A plain `http` URL is refused unless it points to the local machine or `allow_insecure_http` is set. Default `https://apiv2.myracloud.com/%s`. Environment variable `MYRASEC_API_BASE_URL`.
 * `api_cache_ttl` (Optional) Lifetime of cached API responses in seconds. Default `30`. Environment variable `MYRASEC_API_CACHE_TTL`.
 * `allow_insecure_http` (Optional) Allow a plain `http` API base URL on a host other than the local machine. The API credentials are sent in clear text then, use it for a test endpoint only. Default `false`. Environment variable `MYRASEC_ALLOW_INSECURE_HTTP`.
+* `proxy` (Optional) URL of a proxy for the API requests, for example `http://proxy.example.com:3128`. The scheme is required: `http`, `https`, `socks5` and `socks5h` are supported. The URL can carry the credentials for the proxy (`http://user:password@proxy.example.com:3128`), with reserved characters such as `#`, `/`, `?` or `@` percent-encoded. Only a proxy reached over `https` receives them encrypted. Environment variable `MYRASEC_PROXY`. See [Transport](#transport) for the details and for the behaviour without it.
 
 ## Transport
 
 The provider refuses redirects from `https` to `http` and redirects to another host. Requests that fail with HTTP status 429 are retried, with the delay from the `Retry-After` header when the API sends one. Read requests are also retried on 500, 502, 503 and 504. Write requests are retried on 503 only when the response carries `Retry-After`, and never on 500, 502 and 504, as the API may have applied them already.
+
+Without `proxy` the requests follow the proxy settings of the environment (`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`). A configured `proxy` replaces them for this provider only and `NO_PROXY` is not evaluated. Requests to an API on the local machine (`localhost` or a loopback address) are never sent through a proxy, in both cases.
 
 Lists are read in pages of 250 entries. An import whose final read fails reports the error instead of a resource with an empty ID.
 

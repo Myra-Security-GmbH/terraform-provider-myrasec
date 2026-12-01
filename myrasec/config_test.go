@@ -2,11 +2,13 @@ package myrasec
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -141,6 +143,335 @@ func TestProviderConfigureInsecure(t *testing.T) {
 			}
 			if !tc.wantErr && client == nil {
 				t.Fatal("no client returned")
+			}
+		})
+	}
+}
+
+// proxyPassword stands for the credentials a proxy URL can carry. No message may repeat it.
+const proxyPassword = "proxy-password"
+
+func TestParseProxyURL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		proxy   string
+		wantErr string
+	}{
+		{name: "http", proxy: "http://proxy.example.com:3128"},
+		{name: "https without port", proxy: "https://proxy.example.com"},
+		{name: "upper case scheme", proxy: "HTTP://proxy.example.com:3128"},
+		{name: "credentials", proxy: "http://user:" + proxyPassword + "@proxy.example.com:3128"},
+		{name: "encoded credentials", proxy: "http://user:p%23ss%2Fword@proxy.example.com:3128"},
+		{name: "socks5", proxy: "socks5://proxy.example.com:1080"},
+		{name: "socks5h with IPv6", proxy: "socks5h://[2001:db8::1]:1080"},
+		{name: "highest port", proxy: "http://proxy.example.com:65535"},
+		{name: "host and port only", proxy: "proxy.example.com:3128", wantErr: "scheme"},
+		{name: "localhost and port only", proxy: "localhost:3128", wantErr: "scheme"},
+		{name: "host only", proxy: "proxy.example.com", wantErr: "scheme"},
+		{name: "no scheme", proxy: "//user:" + proxyPassword + "@proxy.example.com:3128", wantErr: "scheme"},
+		{name: "other scheme", proxy: "ftp://user:" + proxyPassword + "@proxy.example.com", wantErr: "scheme"},
+		{name: "no host", proxy: "http://", wantErr: "name a host"},
+		{name: "port without host", proxy: "http://user:" + proxyPassword + "@:3128", wantErr: "name a host"},
+		{name: "port is no number", proxy: "http://user:" + proxyPassword + "@proxy.example.com:port", wantErr: "not a valid URL"},
+		{name: "space in the host", proxy: "http://user:" + proxyPassword + "@proxy example.com", wantErr: "not a valid URL"},
+		{name: "unencoded password", proxy: "http://user:" + proxyPassword + "#1@proxy.example.com:3128", wantErr: "not a valid URL"},
+		{name: "port zero", proxy: "http://user:" + proxyPassword + "@proxy.example.com:0", wantErr: "port"},
+		{name: "port too high", proxy: "http://user:" + proxyPassword + "@proxy.example.com:65536", wantErr: "port"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := parseProxyURL(tc.proxy)
+			if tc.wantErr == "" {
+				if err != nil || u == nil || u.Hostname() == "" {
+					t.Fatalf("parsed %v, error %v", u, err)
+				}
+				return
+			}
+			if err == nil || u != nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("parsed %v, error = %v, want one containing %q", u, err, tc.wantErr)
+			}
+			if strings.Contains(err.Error(), proxyPassword) {
+				t.Fatalf("the error repeats the credentials: %v", err)
+			}
+		})
+	}
+}
+
+// TestConfigValidateProxy covers the check of the provider configuration, which reports
+// an invalid proxy together with every other mistake before a client is built.
+func TestConfigValidateProxy(t *testing.T) {
+	config := Config{APIToken: "token", APIBaseURL: "https://api.example.com/%s", Proxy: "http://user:" + proxyPassword + "@proxy.example.com:3128"}
+	if err := config.validate(); err != nil {
+		t.Fatalf("valid proxy was refused: %v", err)
+	}
+
+	config.Proxy = "user:" + proxyPassword + "@proxy.example.com:3128"
+	config.APIBaseURL = "http://api.example.com/%s"
+	err := config.validate()
+	if err == nil || !strings.Contains(err.Error(), "proxy must be a URL") || !strings.Contains(err.Error(), "plain http") {
+		t.Fatalf("error = %v, want the proxy and the base URL reported", err)
+	}
+	if strings.Contains(err.Error(), proxyPassword) {
+		t.Fatalf("the error repeats the credentials: %v", err)
+	}
+}
+
+// proxyRequest is what a server received for one request of the client.
+type proxyRequest struct {
+	method string
+	// target is the URL of a forwarded request, the host and port of a tunnel (CONNECT) and
+	// the path of a request the server received as the API itself.
+	target string
+	// auth is the Proxy-Authorization header, apiAuth the Authorization header.
+	auth    string
+	apiAuth string
+}
+
+// recordingProxy answers like an HTTP proxy in front of the API. For a plain http API the
+// client sends it the absolute URL of the request, the answer is an empty list. For an https
+// API the client asks for a tunnel, which the proxy refuses: the test has no API to connect.
+type recordingProxy struct {
+	*httptest.Server
+	mu   sync.Mutex
+	seen []proxyRequest
+	// redirectTo makes the proxy answer a forwarded request with a redirect to this URL.
+	redirectTo string
+}
+
+func newRecordingProxy(t *testing.T) *recordingProxy {
+	t.Helper()
+	proxy := &recordingProxy{}
+	proxy.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen := proxyRequest{method: r.Method, auth: r.Header.Get("Proxy-Authorization"), apiAuth: r.Header.Get("Authorization")}
+		switch {
+		case r.Method == http.MethodConnect:
+			seen.target = r.Host
+		case r.URL.IsAbs():
+			seen.target = r.URL.Scheme + "://" + r.URL.Host + r.URL.Path
+		default:
+			seen.target = r.URL.Path
+		}
+		proxy.mu.Lock()
+		proxy.seen = append(proxy.seen, seen)
+		redirectTo := proxy.redirectTo
+		proxy.mu.Unlock()
+
+		if r.Method == http.MethodConnect {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if redirectTo != "" && seen.target != redirectTo {
+			http.Redirect(w, r, redirectTo, http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"error": false, "page": 1, "pageSize": 250, "count": 0, "data": []}`))
+	}))
+	t.Cleanup(proxy.Close)
+	return proxy
+}
+
+// requests returns what the proxy received since the last call and forgets it.
+func (p *recordingProxy) requests() []proxyRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	seen := p.seen
+	p.seen = nil
+	return seen
+}
+
+// TestClientProxy sends a request through the configured client: with a proxy it reaches the
+// proxy, addressed to the API host and with the credentials of the proxy URL.
+func TestClientProxy(t *testing.T) {
+	proxy := newRecordingProxy(t)
+	withCredentials := strings.Replace(proxy.URL, "http://", "http://user:"+proxyPassword+"@", 1)
+	credentials := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:"+proxyPassword))
+
+	for _, tc := range []struct {
+		name     string
+		proxy    string
+		wantAuth string
+	}{
+		{name: "plain", proxy: proxy.URL},
+		{name: "with credentials", proxy: withCredentials, wantAuth: credentials},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The API host does not resolve, only a request through the proxy can succeed.
+			client, err := (Config{APIToken: "token", Language: "en", APIBaseURL: "http://api.example.com/%s", AllowInsecureHTTP: true, Proxy: tc.proxy}).Client()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.ListDomainsContext(context.Background(), nil); err != nil {
+				t.Fatalf("request through the proxy failed: %v", err)
+			}
+			seen := proxy.requests()
+			if len(seen) != 1 || seen[0].method != http.MethodGet || seen[0].target != "http://api.example.com/domains" || seen[0].auth != tc.wantAuth {
+				t.Fatalf("proxy received %+v", seen)
+			}
+		})
+	}
+
+	// The default setup: for an https API the client asks the proxy for a tunnel to the API
+	// host. The credentials of the proxy go with that request, those of the API stay inside
+	// the tunnel.
+	t.Run("https API", func(t *testing.T) {
+		client, err := (Config{APIToken: "secret-api-token", Language: "en", APIBaseURL: "https://api.example.com/%s", Proxy: withCredentials}).Client()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.ListDomainsContext(context.Background(), nil)
+		if err == nil || strings.Contains(err.Error(), proxyPassword) {
+			t.Fatalf("error = %v, want the refused tunnel without the credentials", err)
+		}
+		seen := proxy.requests()
+		if len(seen) == 0 {
+			t.Fatal("the proxy received no request")
+		}
+		for _, request := range seen {
+			if request.method != http.MethodConnect || request.target != "api.example.com:443" || request.auth != credentials || request.apiAuth != "" {
+				t.Fatalf("proxy received %+v", seen)
+			}
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		_, err := (Config{APIToken: "token", Language: "en", APIBaseURL: "https://api.example.com/%s", Proxy: "ftp://user:" + proxyPassword + "@proxy.example.com"}).Client()
+		if err == nil || strings.Contains(err.Error(), proxyPassword) {
+			t.Fatalf("error = %v, want one that does not repeat the credentials", err)
+		}
+	})
+}
+
+// TestClientProxyKeepsRedirectPolicy covers the redirect rules of the API client, which
+// must hold for the HTTP client the provider builds for a proxy as well: a redirect to
+// another host is not followed, the API credentials would go with it.
+func TestClientProxyKeepsRedirectPolicy(t *testing.T) {
+	proxy := newRecordingProxy(t)
+	proxy.redirectTo = "http://other.example.com/domains"
+
+	client, err := (Config{APIToken: "secret-api-token", Language: "en", APIBaseURL: "http://api.example.com/%s", AllowInsecureHTTP: true, Proxy: proxy.URL}).Client()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.ListDomainsContext(context.Background(), nil)
+	if err == nil || !strings.Contains(err.Error(), "different host") {
+		t.Fatalf("error = %v, want the refused redirect", err)
+	}
+	seen := proxy.requests()
+	if len(seen) == 0 {
+		t.Fatal("the proxy received no request")
+	}
+	for _, request := range seen {
+		if request.target != "http://api.example.com/domains" {
+			t.Fatalf("the client followed the redirect: %+v", seen)
+		}
+	}
+}
+
+// TestClientProxyNotForLocalMachine covers an API on the local machine, for which plain
+// http needs no opt-in because the request stays on the machine. A configured proxy must
+// not change that: through it the API credentials would leave the machine.
+func TestClientProxyNotForLocalMachine(t *testing.T) {
+	proxy, api := newRecordingProxy(t), newRecordingProxy(t)
+	localhost := strings.Replace(api.URL, "127.0.0.1", "localhost", 1)
+
+	for _, tc := range []struct {
+		name    string
+		baseURL string
+	}{
+		{name: "loopback address", baseURL: api.URL},
+		{name: "localhost", baseURL: localhost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := Config{APIToken: "secret-api-token", Language: "en", APIBaseURL: tc.baseURL + "/%s", Proxy: proxy.URL}
+			if err := config.validate(); err != nil {
+				t.Fatal(err)
+			}
+			client, err := config.Client()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.ListDomainsContext(context.Background(), nil); err != nil {
+				t.Fatal(err)
+			}
+			if seen := proxy.requests(); len(seen) != 0 {
+				t.Fatalf("the proxy received the request for the local machine: %+v", seen)
+			}
+			seen := api.requests()
+			if len(seen) != 1 || seen[0].target != "/domains" || seen[0].apiAuth != "Bearer secret-api-token" {
+				t.Fatalf("API received %+v", seen)
+			}
+		})
+	}
+}
+
+// TestProviderConfigureProxy covers the provider attribute end to end: the proxy is taken
+// from the configuration or from the environment, the configuration wins, an invalid value
+// fails the provider configuration.
+func TestProviderConfigureProxy(t *testing.T) {
+	proxy, other := newRecordingProxy(t), newRecordingProxy(t)
+	// Without a proxy the request goes to the API itself. The stand-in listens on the local
+	// machine, which the proxy settings of the environment never apply to.
+	api := newRecordingProxy(t)
+
+	if attribute := Provider().Schema["proxy"]; attribute == nil || !attribute.Sensitive || !attribute.Optional {
+		t.Fatalf("proxy attribute %+v, want an optional sensitive one", attribute)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		config  string
+		env     string
+		wantErr string
+		// direct expects the request at the API and none at a proxy.
+		direct bool
+	}{
+		{name: "configuration", config: proxy.URL},
+		{name: "environment", env: proxy.URL},
+		{name: "configuration wins", config: proxy.URL, env: other.URL},
+		{name: "not set", direct: true},
+		{name: "invalid", config: "user:" + proxyPassword + "@proxy.example.com", wantErr: "proxy must be a URL"},
+		{name: "invalid in the environment", env: "ftp://user:" + proxyPassword + "@proxy.example.com", wantErr: "proxy must be a URL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MYRASEC_PROXY", tc.env)
+			// The API host does not resolve, only a request through a proxy reaches a server.
+			raw := map[string]any{
+				"api_token":           "token",
+				"api_base_url":        "http://api.example.com/%s",
+				"allow_insecure_http": true,
+			}
+			if tc.config != "" {
+				raw["proxy"] = tc.config
+			}
+			if tc.direct {
+				raw["api_base_url"] = api.URL + "/%s"
+			}
+
+			d := schema.TestResourceDataRaw(t, Provider().Schema, raw)
+			meta, diags := providerConfigure(context.Background(), d)
+			if tc.wantErr != "" {
+				if !diags.HasError() {
+					t.Fatal("expected the provider configuration to fail")
+				}
+				// The check of the configuration reports it, before a client is built.
+				message := diagnosticsError(diags).Error()
+				if !strings.Contains(message, "Configuration not valid") || !strings.Contains(message, tc.wantErr) || strings.Contains(message, proxyPassword) {
+					t.Fatalf("error = %q", message)
+				}
+				return
+			}
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+
+			_, err := meta.(*myrasec.API).ListDomainsContext(context.Background(), nil)
+			wantProxy, wantAPI := 1, 0
+			if tc.direct {
+				wantProxy, wantAPI = 0, 1
+			}
+			seen, otherSeen, apiSeen := proxy.requests(), other.requests(), api.requests()
+			if err != nil || len(seen) != wantProxy || len(otherSeen) != 0 || len(apiSeen) != wantAPI {
+				t.Fatalf("err=%v, proxy saw %v, other proxy saw %v, API saw %v", err, seen, otherSeen, apiSeen)
 			}
 		})
 	}

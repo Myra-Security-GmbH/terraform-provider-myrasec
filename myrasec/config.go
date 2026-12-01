@@ -3,8 +3,11 @@ package myrasec
 import (
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Myra-Security-GmbH/terraform-provider-myrasec/version"
 
@@ -24,6 +27,7 @@ type Config struct {
 	APIRetryCount     int
 	APIRetrySleep     int
 	AllowInsecureHTTP bool
+	Proxy             string
 }
 
 // validate ...
@@ -47,6 +51,12 @@ func (c Config) validate() error {
 		err = multierror.Append(err, fmt.Errorf("API base URL must be configured for the Myrasec provider"))
 	} else if urlErr := validateAPIBaseURL(c.APIBaseURL, c.AllowInsecureHTTP); urlErr != nil {
 		err = multierror.Append(err, urlErr)
+	}
+
+	if c.Proxy != "" {
+		if _, proxyErr := parseProxyURL(c.Proxy); proxyErr != nil {
+			err = multierror.Append(err, proxyErr)
+		}
 	}
 
 	return err.ErrorOrNil()
@@ -84,6 +94,63 @@ func validateAPIBaseURL(baseURL string, allowInsecureHTTP bool) error {
 	}
 }
 
+// parseProxyURL parses the configured proxy: an absolute URL with a scheme the HTTP client
+// supports, a host and a valid port. The messages never repeat the value, it can carry the
+// credentials for the proxy.
+func parseProxyURL(proxy string) (*url.URL, error) {
+	const example = "for example http://proxy.example.com:3128"
+
+	u, err := url.Parse(proxy)
+	if err != nil {
+		return nil, fmt.Errorf("proxy is not a valid URL, expected %s", example)
+	}
+
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("proxy must be a URL with the scheme http, https, socks5 or socks5h, %s", example)
+	}
+
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("proxy must name a host, %s", example)
+	}
+
+	if port := u.Port(); port != "" {
+		if number, err := strconv.Atoi(port); err != nil || number < 1 || number > 65535 {
+			return nil, fmt.Errorf("proxy must use a port from 1 to 65535, %s", example)
+		}
+	}
+
+	return u, nil
+}
+
+// apiRequestTimeout limits one API request. It is the value the API client sets on the HTTP
+// client it creates itself.
+const apiRequestTimeout = 30 * time.Second
+
+// newProxyHTTPClient returns an HTTP client that sends its requests through the passed proxy.
+// It starts from the default transport to keep its timeouts and connection settings.
+//
+// A request to the local machine never goes through the proxy, like with the proxy settings
+// of the environment. Plain http is accepted for such an API without the opt-in because the
+// request stays on the machine, through a proxy the API credentials would leave it.
+func newProxyHTTPClient(proxyURL *url.URL) (*http.Client, error) {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, fmt.Errorf("can not configure the proxy, the default HTTP transport is a %T", http.DefaultTransport)
+	}
+
+	transport := base.Clone()
+	transport.Proxy = func(r *http.Request) (*url.URL, error) {
+		if isLoopbackHost(r.URL.Hostname()) {
+			return nil, nil
+		}
+		return proxyURL, nil
+	}
+
+	return &http.Client{Timeout: apiRequestTimeout, Transport: transport}, nil
+}
+
 // isLoopbackHost reports whether host names the local machine: localhost or a loopback IP
 func isLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
@@ -118,6 +185,23 @@ func (c Config) Client() (*myrasec.API, error) {
 
 	api.BaseURL = c.APIBaseURL
 	api.SetInsecureHTTP(c.AllowInsecureHTTP)
+
+	// Without a configured proxy the client keeps the default transport, which reads the proxy
+	// from the environment (HTTPS_PROXY, HTTP_PROXY, NO_PROXY).
+	if c.Proxy != "" {
+		proxyURL, err := parseProxyURL(c.Proxy)
+		if err != nil {
+			return nil, err
+		}
+		httpClient, err := newProxyHTTPClient(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		// The API client adds its redirect policy to a client that brings none.
+		if err := api.SetHTTPClient(httpClient); err != nil {
+			return nil, err
+		}
+	}
 
 	if c.APICacheTTL > 0 {
 		api.EnableCaching()
