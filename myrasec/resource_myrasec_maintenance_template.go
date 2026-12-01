@@ -197,6 +197,19 @@ func resourceMyrasecMaintenanceTemplateUpdate(ctx context.Context, d *schema.Res
 		return domainDiag
 	}
 
+	// The state holds only the hash of the content, so a change that leaves the content alone
+	// has none to send. The API refuses a write without content: send the content it holds.
+	if template.Content == "" {
+		current, findDiags := findMaintenanceTemplate(maintenanceTemplateID, meta, domainID)
+		if findDiags.HasError() {
+			return findDiags
+		}
+		if current == nil {
+			return diag.Errorf("maintenance template %d no longer exists, run terraform plan again", maintenanceTemplateID)
+		}
+		template.Content = current.Content
+	}
+
 	template, err = client.UpdateMaintenanceTemplate(template, domainID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
