@@ -56,6 +56,13 @@ func Provider() *schema.Provider {
 				DefaultFunc: schema.EnvDefaultFunc("MYRASEC_API_CACHE_TTL", 30),
 				Description: "API Cache TTL. Keep the default value. No change required.",
 			},
+			"proxy": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Sensitive:   true,
+				DefaultFunc: schema.EnvDefaultFunc("MYRASEC_PROXY", nil),
+				Description: "URL of a proxy for the API requests, for example http://proxy.example.com:3128. The schemes http, https, socks5 and socks5h are supported, the URL can carry the credentials for the proxy. Requests to an API on the local machine are never sent through it. When it is not set the proxy settings of the environment (HTTPS_PROXY, HTTP_PROXY, NO_PROXY) apply.",
+			},
 		},
 		DataSourcesMap: map[string]*schema.Resource{
 			"myrasec_user_groups":                           dataSourceMyrasecUserGroups(),
@@ -63,8 +70,12 @@ func Provider() *schema.Provider {
 			"myrasec_user_group_members":                    dataSourceMyrasecUserGroupMembers(),
 			"myrasec_user_permissions":                      dataSourceMyrasecUserPermissions(),
 			"myrasec_user_group_permissions":                dataSourceMyrasecUserGroupPermissions(),
+			"myrasec_current_user":                          dataSourceMyrasecCurrentUser(),
+			"myrasec_current_user_permissions":              dataSourceMyrasecCurrentUserPermissions(),
 			"myrasec_domains":                               dataSourceMyrasecDomains(),
+			"myrasec_subdomains":                            dataSourceMyrasecSubdomains(),
 			"myrasec_dns_records":                           dataSourceMyrasecDNSRecords(),
+			"myrasec_dns_zone_export":                       dataSourceMyrasecDNSZoneExport(),
 			"myrasec_cache_settings":                        dataSourceMyrasecCacheSettings(),
 			"myrasec_redirects":                             dataSourceMyrasecRedirects(),
 			"myrasec_settings":                              dataSourceMyrasecSettings(),
@@ -132,6 +143,7 @@ func providerConfigure(ctx context.Context, d *schema.ResourceData) (any, diag.D
 		APIRetryCount:     3,
 		APIRetrySleep:     1,
 		AllowInsecureHTTP: d.Get("allow_insecure_http").(bool),
+		Proxy:             d.Get("proxy").(string),
 	}
 
 	var diags diag.Diagnostics

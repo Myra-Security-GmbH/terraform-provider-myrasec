@@ -26,7 +26,8 @@ The following arguments are supported:
 * `waf_rules` A list of WAF rules.
 
 ### rules
-* `id` The ID of the WAF action.
+* `id` The ID of the WAF rule.
+* `uuid` UUID of the WAF rule, assigned by the API.
 * `created` Date of creation.
 * `modified` Date of last modification.
 * `rule_type` The type of the rule.  

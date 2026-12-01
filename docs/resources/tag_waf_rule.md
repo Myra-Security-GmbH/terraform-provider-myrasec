@@ -38,6 +38,7 @@ terraform import myrasec_tag_waf_rule.test_tag_waf_rule 0000000:0000000
 
 The following arguments are supported:
 * `rule_id` (*Computed*) ID of the rule.
+* `uuid` (*Computed*) UUID of the rule, assigned by the API.
 * `created` (*Computed*) Date of creation.
 * `modified` (*Computed*) Date of last modification.
 * `rule_type` (*Computed*) The type of the rule.
