@@ -63,6 +63,16 @@ func dataSourceMyrasecDomains() *schema.Resource {
 							Type:     schema.TypeBool,
 							Computed: true,
 						},
+						"environment": {
+							Type:        schema.TypeString,
+							Computed:    true,
+							Description: "Environment of the domain, `live` or `test`.",
+						},
+						"template": {
+							Type:        schema.TypeString,
+							Computed:    true,
+							Description: "A text the API stores with the domain.",
+						},
 						"verified": {
 							Type:        schema.TypeBool,
 							Computed:    true,
@@ -137,6 +147,8 @@ func dataSourceMyrasecDomainsRead(ctx context.Context, d *schema.ResourceData, m
 			"modified":     modified,
 			"name":         r.Name,
 			"auto_update":  r.AutoUpdate,
+			"environment":  r.Environment,
+			"template":     r.Template,
 			"verified":     !r.IsPendingVerification(),
 			"reversed":     r.Reversed,
 			"paused":       r.Paused,

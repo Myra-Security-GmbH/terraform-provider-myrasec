@@ -84,6 +84,10 @@ func dataSourceMyrasecDNSRecords() *schema.Resource {
 							Type:     schema.TypeBool,
 							Computed: true,
 						},
+						"paused": {
+							Type:     schema.TypeBool,
+							Computed: true,
+						},
 						"enabled": {
 							Type:     schema.TypeBool,
 							Computed: true,
@@ -240,6 +244,7 @@ func dataSourceMyrasecDNSRecordsRead(ctx context.Context, d *schema.ResourceData
 			"alternative_cname":        r.AlternativeCNAME,
 			"alternative_cname_dnssec": r.AlternativeCNAMEDNSSEC,
 			"active":                   r.Active,
+			"paused":                   r.Paused,
 			"enabled":                  r.Enabled,
 			"priority":                 r.Priority,
 			"port":                     r.Port,

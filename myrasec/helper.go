@@ -10,9 +10,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
@@ -494,4 +496,88 @@ func parseCompositeIntID(id string, parts int) ([]int, error) {
 		result[i] = n
 	}
 	return result, nil
+}
+
+// configuredString returns the value the configuration sets for a string attribute. The second
+// result is false when the configuration leaves the attribute out, when its value is not known
+// yet or when there is no configuration at all, as on destroy.
+func configuredString(config cty.Value, attribute string) (string, bool) {
+	if config.IsNull() || !config.IsKnown() || !config.Type().IsObjectType() || !config.Type().HasAttribute(attribute) {
+		return "", false
+	}
+
+	value := config.GetAttr(attribute)
+	if value.IsNull() || !value.IsKnown() || value.Type() != cty.String {
+		return "", false
+	}
+
+	return value.AsString(), true
+}
+
+// planEmptyStrings plans the removal of a value for optional and computed string attributes.
+// The SDK reads an empty string in the configuration of such an attribute as "not set" and
+// plans no change, so a value the API holds could never be removed through Terraform. The SDK
+// has no way to plan an empty string for a computed attribute either: the change is planned
+// as a value that is known after the apply. keptString sends the empty string then.
+func planEmptyStrings(attributes ...string) schema.CustomizeDiffFunc {
+	return func(ctx context.Context, d *schema.ResourceDiff, meta any) error {
+		for _, attribute := range attributes {
+			value, set := configuredString(d.GetRawConfig(), attribute)
+			if !set || value != "" {
+				continue
+			}
+			if old, _ := d.GetChange(attribute); old.(string) == "" {
+				continue
+			}
+			if err := d.SetNewComputed(attribute); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+}
+
+// plannedStringKnown reports whether the plan of the running apply holds a value for the
+// attribute. It is false for a value that is planned as known after the apply and when there
+// is no plan at all, as on destroy.
+func plannedStringKnown(d *schema.ResourceData, attribute string) bool {
+	plan := d.GetRawPlan()
+	if plan.IsNull() || !plan.IsKnown() || !plan.Type().IsObjectType() || !plan.Type().HasAttribute(attribute) {
+		return false
+	}
+
+	return plan.GetAttr(attribute).IsKnown()
+}
+
+// keptString returns the value to send for an optional and computed string attribute. That
+// is the planned value: the one the configuration sets, otherwise the one the API reported.
+// The plan decides and not the configuration, because Terraform plans an attribute listed in
+// ignore_changes with its stored value but still passes the written configuration to the
+// apply. The configuration is only read for a removal planned by planEmptyStrings: the plan
+// holds no value for it and the SDK reports the stored value while it applies.
+func keptString(d *schema.ResourceData, attribute string) string {
+	if !plannedStringKnown(d, attribute) {
+		if value, set := configuredString(d.GetRawConfig(), attribute); set {
+			return value
+		}
+	}
+
+	return d.Get(attribute).(string)
+}
+
+// stringMaxCharacters validates the length of a string in characters, which is how the API
+// counts. validation.StringLenBetween counts bytes and refuses a text with umlauts too early.
+func stringMaxCharacters(limit int) func(any, string) ([]string, []error) {
+	return func(i any, k string) ([]string, []error) {
+		value, ok := i.(string)
+		if !ok {
+			return nil, []error{fmt.Errorf("expected type of %s to be string", k)}
+		}
+		if length := utf8.RuneCountInString(value); length > limit {
+			return nil, []error{fmt.Errorf("expected %s to hold %d characters at most, got %d", k, limit, length)}
+		}
+
+		return nil, nil
+	}
 }

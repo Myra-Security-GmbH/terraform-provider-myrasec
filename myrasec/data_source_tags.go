@@ -62,6 +62,10 @@ func dataSourceMyrasecTags() *schema.Resource {
 							Type:     schema.TypeBool,
 							Computed: true,
 						},
+						"comment": {
+							Type:     schema.TypeString,
+							Computed: true,
+						},
 						"assignments": {
 							Type:     schema.TypeList,
 							Computed: true,
@@ -137,6 +141,7 @@ func dataSourceMyrasecTagsRead(ctx context.Context, d *schema.ResourceData, meta
 			"type":     res.Type,
 			"sort":     res.Sort,
 			"global":   res.Global,
+			"comment":  res.Comment,
 		}
 
 		assignments := make([]any, 0)

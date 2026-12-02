@@ -68,6 +68,12 @@ func resourceMyrasecTag() *schema.Resource {
 				Computed:    true,
 				Description: "Identifies global tags",
 			},
+			"comment": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Computed:    true,
+				Description: "A comment to describe this tag. Without the attribute the tag keeps the comment it has, an empty string removes it.",
+			},
 			"assignments": {
 				Type:     schema.TypeSet,
 				Optional: true,
@@ -138,6 +144,7 @@ func resourceMyrasecTag() *schema.Resource {
 				},
 			},
 		},
+		CustomizeDiff: planEmptyStrings("comment"),
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(30 * time.Second),
 			Update: schema.DefaultTimeout(30 * time.Second),
@@ -310,10 +317,11 @@ func findTag(tagId int, meta any) (*myrasec.Tag, diag.Diagnostics) {
 // buildTag ...
 func buildTag(d *schema.ResourceData) (*myrasec.Tag, error) {
 	tag := &myrasec.Tag{
-		Name:   d.Get("name").(string),
-		Type:   d.Get("type").(string),
-		Sort:   d.Get("sort").(int),
-		Global: d.Get("global").(bool),
+		Name:    d.Get("name").(string),
+		Type:    d.Get("type").(string),
+		Sort:    d.Get("sort").(int),
+		Global:  d.Get("global").(bool),
+		Comment: keptString(d, "comment"),
 	}
 
 	if d.Get("tag_id").(int) > 0 {
@@ -386,6 +394,7 @@ func setTagData(d *schema.ResourceData, tag *myrasec.Tag) {
 	d.Set("type", tag.Type)
 	d.Set("sort", tag.Sort)
 	d.Set("global", tag.Global)
+	d.Set("comment", tag.Comment)
 	d.Set("created", tag.Created.Format(time.RFC3339))
 	d.Set("modified", tag.Modified.Format(time.RFC3339))
 

@@ -13,7 +13,9 @@ import (
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/customdiff"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
 
 // resourceMyrasecDomain ...
@@ -75,6 +77,20 @@ func resourceMyrasecDomain() *schema.Resource {
 				Computed:    true,
 				Description: "Whether domain ownership is verified. Unverified domains are not published. Defaults to true if the API does not return verification status.",
 			},
+			"environment": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				Computed:     true,
+				ValidateFunc: validation.StringInSlice([]string{myrasec.DomainEnvironmentLive, myrasec.DomainEnvironmentTest}, false),
+				Description:  "Environment of the domain, `live` or `test`. Without the attribute the domain keeps the environment it has.",
+			},
+			"template": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				Computed:     true,
+				ValidateFunc: stringMaxCharacters(128),
+				Description:  "A text the API stores with the domain. Without the attribute the domain keeps the value it has, an empty string removes it.",
+			},
 			"paused": {
 				Type:        schema.TypeBool,
 				Optional:    true,
@@ -89,14 +105,17 @@ func resourceMyrasecDomain() *schema.Resource {
 				Deprecated:  "Attribute `paused_until` is deprecated and has no effect anymore",
 			},
 		},
-		CustomizeDiff: func(ctx context.Context, d *schema.ResourceDiff, i any) error {
-			currentDomainName, newDomainName := d.GetChange("name")
-			if currentDomainName != "" && currentDomainName != newDomainName {
-				return fmt.Errorf("it's not allowed to change domain name")
-			}
+		CustomizeDiff: customdiff.All(
+			func(ctx context.Context, d *schema.ResourceDiff, i any) error {
+				currentDomainName, newDomainName := d.GetChange("name")
+				if currentDomainName != "" && currentDomainName != newDomainName {
+					return fmt.Errorf("it's not allowed to change domain name")
+				}
 
-			return nil
-		},
+				return nil
+			},
+			planEmptyStrings("template"),
+		),
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(30 * time.Second),
 			Update: schema.DefaultTimeout(30 * time.Second),
@@ -147,9 +166,42 @@ func resourceMyrasecDomainCreate(ctx context.Context, d *schema.ResourceData, me
 	if diags.HasError() {
 		d.Set("verified", !resp.IsPendingVerification())
 		diags = append(diags, domainVerificationDiagnostics(resp)...)
+		return diags
 	}
-	return diags
+	if d.Id() == "" {
+		return diags
+	}
 
+	return append(diags, applyDomainEnvironment(ctx, d, client, domain.Environment)...)
+
+}
+
+// applyDomainEnvironment sets the configured environment of a domain that was just created.
+// The API reads the environment on update only, a new domain always starts as "live".
+// A failure is a warning: the domain exists. An error would mark it as tainted, so the
+// next apply would destroy it. The state keeps the environment the domain has and the next
+// plan shows the change that is still open.
+func applyDomainEnvironment(ctx context.Context, d *schema.ResourceData, client *myrasec.API, environment string) diag.Diagnostics {
+	if environment == "" || environment == d.Get("environment").(string) {
+		return nil
+	}
+
+	domain, err := buildDomain(d)
+	if err == nil {
+		domain.Environment = environment
+		domain, err = client.UpdateDomainContext(ctx, domain)
+	}
+	if err != nil {
+		return diag.Diagnostics{{
+			Severity: diag.Warning,
+			Summary:  "Domain created, but its environment is not set",
+			Detail:   fmt.Sprintf("The domain was created with the environment %q. Setting it to %q failed, apply again to set it.\n%s", d.Get("environment").(string), environment, formatError(err)),
+		}}
+	}
+
+	setDomainData(d, domain)
+
+	return nil
 }
 
 // resourceMyrasecDomainRead ...
@@ -290,9 +342,11 @@ func resourceMyrasecDomainImport(ctx context.Context, d *schema.ResourceData, me
 // buildDomain ...
 func buildDomain(d *schema.ResourceData) (*myrasec.Domain, error) {
 	domain := &myrasec.Domain{
-		Name:       d.Get("name").(string),
-		AutoUpdate: d.Get("auto_update").(bool),
-		AutoDNS:    false,
+		Name:        d.Get("name").(string),
+		AutoUpdate:  d.Get("auto_update").(bool),
+		AutoDNS:     false,
+		Environment: d.Get("environment").(string),
+		Template:    keptString(d, "template"),
 	}
 
 	if d.Get("domain_id").(int) > 0 {
@@ -387,6 +441,8 @@ func setDomainData(d *schema.ResourceData, domain *myrasec.Domain) {
 	d.Set("domain_id", domain.ID)
 	d.Set("name", domain.Name)
 	d.Set("auto_update", domain.AutoUpdate)
+	d.Set("environment", domain.Environment)
+	d.Set("template", domain.Template)
 	d.Set("reversed", domain.Reversed)
 	d.Set("verified", !domain.IsPendingVerification())
 	d.Set("created", domain.Created.Format(time.RFC3339))
