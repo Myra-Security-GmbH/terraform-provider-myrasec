@@ -33,6 +33,7 @@ The following arguments are supported:
 * `type` (**Required**) Type of the tag. Valid types are: `CACHE`, `CONFIG`, `WAF` and `INFORMATION`.
 * `sort` order in which WAF tags are processed
 * `global` (*Computed*) Identifies global tags.
+* `comment` (Optional) A comment to describe this tag. Without the attribute the tag keeps the comment it has, an empty string removes it. Terraform shows the removal as `(known after apply)` in the plan.
 * `assignments` (**Required**) The domain/subDomain the tag is assigned to.
 * `assignments.type` (**Required**) the type of the assignment. Valid types are: `domain`, `subdomain`.
 * `assignments.title` (*Computed*) The domain name or subdomain name depending on the type.

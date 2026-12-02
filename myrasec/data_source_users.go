@@ -66,12 +66,39 @@ func userDataSchema() map[string]*schema.Schema {
 			Type:        schema.TypeBool,
 			Computed:    true,
 		},
+		"organization_id": {
+			Description: "ID of the organization the user belongs to, 0 for a user without an organization.",
+			Type:        schema.TypeInt,
+			Computed:    true,
+		},
+		"organization_name": {
+			Description: "Name of the organization the user belongs to.",
+			Type:        schema.TypeString,
+			Computed:    true,
+		},
+		"is_indirect_customer": {
+			Description: "Whether the organization of the user is a sub-organization of another customer.",
+			Type:        schema.TypeBool,
+			Computed:    true,
+		},
+		"agent": {
+			Description: "Whether the user is a support agent.",
+			Type:        schema.TypeBool,
+			Computed:    true,
+		},
+		"deleted": {
+			Description: "Whether the user account is marked as deleted.",
+			Type:        schema.TypeBool,
+			Computed:    true,
+		},
 	}
 }
 
 func userData(u myrasec.User) map[string]any {
 	return map[string]any{"id": u.ID, "login": u.Login, "email": u.Email, "firstname": u.Firstname, "lastname": u.Lastname,
 		"active": u.Active, "locked": u.Locked, "tfa_enabled": u.TfaEnabled, "tfa_required": u.TfaRequired,
+		"organization_id": u.OrganizationID, "organization_name": u.OrganizationName, "is_indirect_customer": u.IsIndirectCustomer,
+		"agent": bool(u.Agent), "deleted": u.Deleted,
 		"created": formatDateTime(u.Created), "modified": formatDateTime(u.Modified)}
 }
 

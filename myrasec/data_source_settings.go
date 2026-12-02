@@ -133,6 +133,10 @@ func dataSourceMyrasecSettings() *schema.Resource {
 							Type:     schema.TypeString,
 							Computed: true,
 						},
+						"host_header": {
+							Type:     schema.TypeString,
+							Computed: true,
+						},
 						"hsts": {
 							Type:     schema.TypeBool,
 							Computed: true,
@@ -371,6 +375,7 @@ func dataSourceMyrasecSettingsRead(ctx context.Context, d *schema.ResourceData, 
 		"enable_origin_sni":               settings.EnableOriginSNI,
 		"enforce_cache_ttl":               settings.EnforceCacheTTL,
 		"forwarded_for_replacement":       settings.ForwardedForReplacement,
+		"host_header":                     settings.ProxyHostHeader,
 		"hsts":                            settings.HSTS,
 		"hsts_include_subdomains":         settings.HSTSIncludeSubdomains,
 		"hsts_max_age":                    settings.HSTSMaxAge,

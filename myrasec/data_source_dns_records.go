@@ -6,6 +6,7 @@ import (
 	"context"
 	"log"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -83,6 +84,10 @@ func dataSourceMyrasecDNSRecords() *schema.Resource {
 							Type:     schema.TypeBool,
 							Computed: true,
 						},
+						"paused": {
+							Type:     schema.TypeBool,
+							Computed: true,
+						},
 						"enabled": {
 							Type:     schema.TypeBool,
 							Computed: true,
@@ -126,6 +131,18 @@ func dataSourceMyrasecDNSRecords() *schema.Resource {
 						"identificationnumber": {
 							Type:     schema.TypeInt,
 							Computed: true,
+						},
+						"endpoints_ipv4": {
+							Type:        schema.TypeList,
+							Computed:    true,
+							Description: "Myra IPv4 addresses the record is served from while it is protected, sorted.",
+							Elem:        &schema.Schema{Type: schema.TypeString},
+						},
+						"endpoints_ipv6": {
+							Type:        schema.TypeList,
+							Computed:    true,
+							Description: "Myra IPv6 addresses the record is served from while it is protected, sorted.",
+							Elem:        &schema.Schema{Type: schema.TypeString},
 						},
 						"upstream_options": {
 							Type:     schema.TypeList,
@@ -227,6 +244,7 @@ func dataSourceMyrasecDNSRecordsRead(ctx context.Context, d *schema.ResourceData
 			"alternative_cname":        r.AlternativeCNAME,
 			"alternative_cname_dnssec": r.AlternativeCNAMEDNSSEC,
 			"active":                   r.Active,
+			"paused":                   r.Paused,
 			"enabled":                  r.Enabled,
 			"priority":                 r.Priority,
 			"port":                     r.Port,
@@ -237,6 +255,8 @@ func dataSourceMyrasecDNSRecordsRead(ctx context.Context, d *schema.ResourceData
 			"encryption":               r.Encryption,
 			"hash_type":                r.HashType,
 			"identificationnumber":     r.IdentificationNumber,
+			"endpoints_ipv4":           sortedEndpoints(r.Endpoints["ipv4"]),
+			"endpoints_ipv6":           sortedEndpoints(r.Endpoints["ipv6"]),
 		}
 
 		if r.UpstreamOptions != nil && r.UpstreamOptions.ID != 0 {
@@ -358,4 +378,12 @@ type recordFilter struct {
 	domainName string
 	name       string
 	regex      *regexp.Regexp
+}
+
+// sortedEndpoints returns a sorted copy of the passed addresses. The API does not return
+// them in a fixed order, which would show up as a change in everything built from the list.
+func sortedEndpoints(addresses []string) []string {
+	sorted := slices.Clone(addresses)
+	slices.Sort(sorted)
+	return sorted
 }

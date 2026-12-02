@@ -88,6 +88,11 @@ func resourceMyrasecWAFRule() *schema.Resource {
 				Computed:    true,
 				Description: "ID of the WAF rule.",
 			},
+			"uuid": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "UUID of the WAF rule, assigned by the API.",
+			},
 			"modified": {
 				Type:        schema.TypeString,
 				Computed:    true,
@@ -106,6 +111,7 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			"expire_date": {
 				Type:             schema.TypeString,
 				Optional:         true,
+				ValidateFunc:     validateDateTime,
 				DiffSuppressFunc: suppressEquivalentDateTime,
 				Description:      "Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation.",
 			},
@@ -548,7 +554,7 @@ func buildWAFRule(d *schema.ResourceData) (*myrasec.WAFRule, error) {
 		}
 	}
 	date := d.Get("expire_date").(string)
-	expireDate, err := types.ParseDate(date)
+	expireDate, err := parseDateTime(date)
 	if err != nil {
 		return nil, err
 	}
@@ -677,6 +683,7 @@ func findWAFRule(wafRuleID int, meta any, subDomainName string, domainID int) (*
 func setWAFRuleData(d *schema.ResourceData, rule *myrasec.WAFRule, domainID int) {
 	d.SetId(strconv.Itoa(rule.ID))
 	d.Set("rule_id", rule.ID)
+	d.Set("uuid", rule.Uuid)
 	d.Set("created", rule.Created.Format(time.RFC3339))
 	d.Set("modified", rule.Modified.Format(time.RFC3339))
 	d.Set("subdomain_name", rule.SubDomainName)

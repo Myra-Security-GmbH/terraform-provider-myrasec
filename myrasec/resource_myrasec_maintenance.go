@@ -86,13 +86,24 @@ func resourceMyrasecMaintenance() *schema.Resource {
 			},
 			"content": {
 				Type:         schema.TypeString,
-				Required:     true,
-				Description:  "HTML content of the maintenance.",
+				Optional:     true,
+				Description:  "HTML content of the maintenance. Exactly one of content and content_from is required.",
 				ValidateFunc: validation.NoZeroValues,
+				ExactlyOneOf: []string{"content", "content_from"},
 				DiffSuppressFunc: func(k, oldValue, newValue string, d *schema.ResourceData) bool {
 					oldHash := d.Get("content_hash")
 					newHash := createContentHash(newValue)
 					return oldHash == newHash
+				},
+			},
+			"content_from": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				Description:  "Subdomain name whose maintenance page is copied, taken from its maintenance with the latest start. The API copies the content when the maintenance is created and when this value changes. A later change of that page is not taken over.",
+				ValidateFunc: validation.NoZeroValues,
+				ExactlyOneOf: []string{"content", "content_from"},
+				DiffSuppressFunc: func(k, oldValue, newValue string, d *schema.ResourceData) bool {
+					return sameContentSource(oldValue, newValue)
 				},
 			},
 			"content_hash": {
@@ -115,6 +126,16 @@ func resourceMyrasecMaintenance() *schema.Resource {
 			Update: schema.DefaultTimeout(30 * time.Second),
 		},
 		CustomizeDiff: func(ctx context.Context, rd *schema.ResourceDiff, i any) error {
+			// A new content_from makes the API copy the content again, its hash is known only
+			// after the apply.
+			oldFrom, newFrom := rd.GetChange("content_from")
+			copyAgain := newFrom.(string) != "" && !sameContentSource(oldFrom.(string), newFrom.(string))
+			if rd.Id() != "" && (copyAgain || !rd.NewValueKnown("content_from")) {
+				if err := rd.SetNewComputed("content_hash"); err != nil {
+					return err
+				}
+			}
+
 			startString := rd.Get("start")
 			endStringOld, endStringNew := rd.GetChange("end")
 
@@ -158,6 +179,8 @@ func resourceMyrasecMaintenanceCreate(ctx context.Context, d *schema.ResourceDat
 		})
 		return diags
 	}
+
+	maintenance.ContentFrom = d.Get("content_from").(string)
 
 	domainID, subDomainName, diags := findSubdomainNameAndDomainID(d, meta)
 	if diags.HasError() {
@@ -230,6 +253,11 @@ func resourceMyrasecMaintenanceUpdate(ctx context.Context, d *schema.ResourceDat
 
 	log.Printf("[INFO] Updating maintenance: %v", maintenanceID)
 
+	// Without d.Partial a failed update would store the planned values as the new state. The
+	// API never returns content_from, so no refresh would bring the previous value back and
+	// the copy that failed would not be planned again.
+	d.Partial(true)
+
 	maintenance, err := buildMaintenance(d)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -245,6 +273,25 @@ func resourceMyrasecMaintenanceUpdate(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
+	// The API copies the content of content_from while it writes. Only a changed content_from
+	// is sent, an unchanged one would copy that page again with every update.
+	if oldFrom, newFrom := d.GetChange("content_from"); !sameContentSource(oldFrom.(string), newFrom.(string)) {
+		maintenance.ContentFrom = newFrom.(string)
+	}
+
+	// The state holds only the hash of the content, so a change that leaves the content alone
+	// has none to send. The API refuses a write without content: send the content it holds.
+	if maintenance.Content == "" && maintenance.ContentFrom == "" {
+		current, findDiags := findMaintenance(maintenanceID, meta, subDomainName, domainID)
+		if findDiags.HasError() {
+			return findDiags
+		}
+		if current == nil {
+			return diag.Errorf("maintenance %d no longer exists, run terraform plan again", maintenanceID)
+		}
+		maintenance.Content = current.Content
+	}
+
 	maintenance, err = client.UpdateMaintenance(maintenance, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -255,6 +302,7 @@ func resourceMyrasecMaintenanceUpdate(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
+	d.Partial(false)
 	setMaintenanceData(d, maintenance, domainID)
 
 	return diags
@@ -337,6 +385,12 @@ func resourceMyrasecMaintenanceImport(ctx context.Context, d *schema.ResourceDat
 	d.Set("subdomain_name", maintenance.FQDN)
 
 	return finishImport(ctx, d, meta, resourceMyrasecMaintenanceRead)
+}
+
+// sameContentSource reports whether two values of content_from name the same subdomain. The
+// letter case and a trailing dot make no difference.
+func sameContentSource(a, b string) bool {
+	return strings.EqualFold(myrasec.RemoveTrailingDot(a), myrasec.RemoveTrailingDot(b))
 }
 
 // buildMaintenance

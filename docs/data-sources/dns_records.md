@@ -40,6 +40,7 @@ The following arguments are supported:
 * `alternative_cname_dnssec` The alternative CNAME in the DNSSEC-signed zone (`ax4z-s.com`) that points to the record. Empty when no signed alias exists, for example on reverse mapping domains.
 * `active` Define wether this subdomain should be protected by Myra or not.
 * `enabled` Define wether this DNS record is enabled or not.
+* `paused` Whether the subdomain of this DNS record is paused. Only reported for `A`, `AAAA` and `CNAME` records.
 * `priority` Priority of MX records.
 * `port` Port for SRV records.
 * `weight` Weight for SRV records.  
@@ -49,6 +50,8 @@ The following arguments are supported:
 * `hash_type` Hash type for DS records.  
 * `identificationnumber` ID (key tag) for DS records.  
 * `comment` A comment to describe this DNS record.
+* `endpoints_ipv4` List of the Myra IPv4 addresses the record is served from while it is protected (`active = true`), sorted as text to keep the order stable (`198.51.100.10` comes before `198.51.100.9`). Filled for every `A`, `AAAA` and `CNAME` record, also for one that is not protected. Empty for every other record type.
+* `endpoints_ipv6` List of the Myra IPv6 addresses, sorted like `endpoints_ipv4`. Only filled when `ipv6_active` is enabled in the settings that apply to the subdomain, empty otherwise.
 * `upstream_options` Loadbalancing settings.
 * `upstream_options.upstream_id` ID of the upstream settings.
 * `upstream_options.created` Date of creation.

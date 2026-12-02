@@ -49,6 +49,7 @@ The following arguments are supported:
 * `alternative_cname_dnssec` (*Computed*) The alternative CNAME in the DNSSEC-signed zone (`ax4z-s.com`) that points to the record. Empty when no signed alias exists, for example on reverse mapping domains.
 * `active` (Optional) Define whether this subdomain should be protected by Myra or not. Default `true`.
 * `enabled` (Optional) Define whether this DNS record is enabled or not. Default `true`.
+* `paused` (Optional) Define whether the subdomain of this DNS record is paused. Only used for `A`, `AAAA` and `CNAME` records, ignored for every other record type. Without the attribute the record keeps the value it has. The value belongs to the subdomain: an update applies it to every `A`, `AAAA` and `CNAME` record with the same name, so set the same value on each of them.
 * `priority` (Optional) Priority of MX records.
 * `port` (Optional) Port for SRV records.
 * `weight` (Optional) Weight for SRV records.  
@@ -67,3 +68,5 @@ The following arguments are supported:
 * `upstream_options.fail_timeout` (Optional) Double usage: 1. Time period in which the max_fails must occur until the upstream is deactivated. 2. Time period the upstream is deactivated until it is reactivated. The time during which the specified number of unsuccessful attempts "Max fails" to communicate with the server should happen to consider the server unavailable. Also the period of time the server will be considered unavailable. Default `"1"`.
 * `upstream_options.max_fails` (Optional) The number of unsuccessful attempts to communicate with the server that should happen in the duration set by "Fail timeout" to consider the server unavailable. Also the server is considered unavailable for the duration set by "Fail timeout". By default, the number of unsuccessful attempts is set to 1. Setting the value to zero disables the accounting of attempts. What is considered an unsuccessful attempt is defined by the "Next upstream error handling". Default `100`.
 * `upstream_options.weight` (Optional) Weight defines the count of requests a upstream handles before the next upstream is selected. Default `1`.
+
+The Myra IP addresses a record is served from are only available from the data source `myrasec_dns_records` (`endpoints_ipv4` and `endpoints_ipv6`): the API returns them with the list of records only.

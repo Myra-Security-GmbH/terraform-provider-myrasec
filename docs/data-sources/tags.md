@@ -33,6 +33,7 @@ The following argument is supported
 * `assignments` List of the domain/subdomain assignments
 * `sort` Order in which `WAF` tags are processed
 * `global` Identifies global tags.
+* `comment` A comment to describe this tag.
 
 ### tagAssignments
 * `id` The ID of the assignment

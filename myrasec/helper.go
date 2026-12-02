@@ -10,9 +10,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
@@ -279,21 +281,58 @@ func findInPages[T any](params map[string]string, id func(T) int, fetch func(map
 	return found, err
 }
 
+// compactOffsetDateTime is the layout the API uses for dates: RFC3339 with the time zone
+// offset written without the colon (+0100).
+const compactOffsetDateTime = "2006-01-02T15:04:05Z0700"
+
+// parseDateTime parses a configured date. Besides RFC3339 it accepts the form the API itself
+// returns, where the offset has no colon, so a value copied from the API is a valid
+// configuration. An empty value is an unset date and returns nil.
+func parseDateTime(value string) (*types.DateTime, error) {
+	if value == "" {
+		return nil, nil
+	}
+
+	for _, layout := range []string{time.RFC3339, compactOffsetDateTime} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return &types.DateTime{Time: parsed}, nil
+		}
+	}
+
+	return nil, fmt.Errorf("invalid date %q: expected RFC3339 like 2027-01-01T12:00:00+01:00, the offset may also be written without the colon (+0100)", value)
+}
+
+// validateDateTime is a ValidateFunc for optional date attributes: it rejects a value that
+// parseDateTime does not accept at plan time, an empty value is an unset date.
+func validateDateTime(i any, k string) ([]string, []error) {
+	value, ok := i.(string)
+	if !ok {
+		return nil, []error{fmt.Errorf("expected type of %q to be string", k)}
+	}
+
+	if _, err := parseDateTime(value); err != nil {
+		return nil, []error{fmt.Errorf("%q: %w", k, err)}
+	}
+
+	return nil, nil
+}
+
 // suppressEquivalentDateTime is a DiffSuppressFunc for date attributes: the API reports a date
 // in its own time zone offset, so a configured value naming the same instant in another offset
-// (or with a different precision) is not a change.
+// (with or without the colon) is not a change. Dates are sent and read back in whole seconds,
+// so a configured fraction of a second is not a change either.
 func suppressEquivalentDateTime(_, oldValue, newValue string, _ *schema.ResourceData) bool {
-	oldDate, err := types.ParseDate(oldValue)
+	oldDate, err := parseDateTime(oldValue)
 	if err != nil || oldDate == nil {
 		return false
 	}
 
-	newDate, err := types.ParseDate(newValue)
+	newDate, err := parseDateTime(newValue)
 	if err != nil || newDate == nil {
 		return false
 	}
 
-	return oldDate.Equal(newDate.Time)
+	return oldDate.Truncate(time.Second).Equal(newDate.Truncate(time.Second))
 }
 
 // parseResourceServiceID splits the passed id (format like string:integer) to separate values
@@ -373,6 +412,27 @@ func isNotFoundError(err error) bool {
 	return false
 }
 
+// isStaleVersionError reports whether the API refused a write because the record changed
+// after the version the request carried. The message depends on the API language.
+func isStaleVersionError(err error) bool {
+	var apiErr *myrasec.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+
+	for _, v := range apiErr.Violations {
+		if v == nil {
+			continue
+		}
+		switch strings.TrimSpace(v.Message) {
+		case "api.error.already-modified", "The record has been edited in the meantime.", "Der Datensatz wurde zwischenzeitlich bearbeitet.":
+			return true
+		}
+	}
+
+	return false
+}
+
 // formatDateTime formats the passed date as RFC3339 and returns an empty string for a nil date
 func formatDateTime(dt *types.DateTime) string {
 	if dt == nil {
@@ -436,4 +496,88 @@ func parseCompositeIntID(id string, parts int) ([]int, error) {
 		result[i] = n
 	}
 	return result, nil
+}
+
+// configuredString returns the value the configuration sets for a string attribute. The second
+// result is false when the configuration leaves the attribute out, when its value is not known
+// yet or when there is no configuration at all, as on destroy.
+func configuredString(config cty.Value, attribute string) (string, bool) {
+	if config.IsNull() || !config.IsKnown() || !config.Type().IsObjectType() || !config.Type().HasAttribute(attribute) {
+		return "", false
+	}
+
+	value := config.GetAttr(attribute)
+	if value.IsNull() || !value.IsKnown() || value.Type() != cty.String {
+		return "", false
+	}
+
+	return value.AsString(), true
+}
+
+// planEmptyStrings plans the removal of a value for optional and computed string attributes.
+// The SDK reads an empty string in the configuration of such an attribute as "not set" and
+// plans no change, so a value the API holds could never be removed through Terraform. The SDK
+// has no way to plan an empty string for a computed attribute either: the change is planned
+// as a value that is known after the apply. keptString sends the empty string then.
+func planEmptyStrings(attributes ...string) schema.CustomizeDiffFunc {
+	return func(ctx context.Context, d *schema.ResourceDiff, meta any) error {
+		for _, attribute := range attributes {
+			value, set := configuredString(d.GetRawConfig(), attribute)
+			if !set || value != "" {
+				continue
+			}
+			if old, _ := d.GetChange(attribute); old.(string) == "" {
+				continue
+			}
+			if err := d.SetNewComputed(attribute); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+}
+
+// plannedStringKnown reports whether the plan of the running apply holds a value for the
+// attribute. It is false for a value that is planned as known after the apply and when there
+// is no plan at all, as on destroy.
+func plannedStringKnown(d *schema.ResourceData, attribute string) bool {
+	plan := d.GetRawPlan()
+	if plan.IsNull() || !plan.IsKnown() || !plan.Type().IsObjectType() || !plan.Type().HasAttribute(attribute) {
+		return false
+	}
+
+	return plan.GetAttr(attribute).IsKnown()
+}
+
+// keptString returns the value to send for an optional and computed string attribute. That
+// is the planned value: the one the configuration sets, otherwise the one the API reported.
+// The plan decides and not the configuration, because Terraform plans an attribute listed in
+// ignore_changes with its stored value but still passes the written configuration to the
+// apply. The configuration is only read for a removal planned by planEmptyStrings: the plan
+// holds no value for it and the SDK reports the stored value while it applies.
+func keptString(d *schema.ResourceData, attribute string) string {
+	if !plannedStringKnown(d, attribute) {
+		if value, set := configuredString(d.GetRawConfig(), attribute); set {
+			return value
+		}
+	}
+
+	return d.Get(attribute).(string)
+}
+
+// stringMaxCharacters validates the length of a string in characters, which is how the API
+// counts. validation.StringLenBetween counts bytes and refuses a text with umlauts too early.
+func stringMaxCharacters(limit int) func(any, string) ([]string, []error) {
+	return func(i any, k string) ([]string, []error) {
+		value, ok := i.(string)
+		if !ok {
+			return nil, []error{fmt.Errorf("expected type of %s to be string", k)}
+		}
+		if length := utf8.RuneCountInString(value); length > limit {
+			return nil, []error{fmt.Errorf("expected %s to hold %d characters at most, got %d", k, limit, length)}
+		}
+
+		return nil, nil
+	}
 }
