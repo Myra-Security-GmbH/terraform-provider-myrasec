@@ -8,6 +8,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"strconv"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -247,9 +250,14 @@ func TestSSLCertificateRejectedSaveNamesTheSentIntermediateAndKeepsItsWarnings(t
 	]}`
 	client := domainTestClient(t, sslCertificateSaveHandler(t, http.MethodPost, "/domain/1/certificates", http.StatusBadRequest, rejected))
 	d := newSSLCertificateResourceData(t)
+	first, second := testIntermediatePEM(t, "First Test Intermediate"), testIntermediatePEM(t, "Second Test Intermediate")
+	knownSubjects := map[string]string{
+		first:  "CN=First Test Intermediate,O=Myra Test",
+		second: "CN=Second Test Intermediate,O=Myra Test",
+	}
 	if err := d.Set("intermediate", []any{
-		map[string]any{"certificate": testIntermediatePEM(t, "First Test Intermediate")},
-		map[string]any{"certificate": testIntermediatePEM(t, "Second Test Intermediate")},
+		map[string]any{"certificate": first},
+		map[string]any{"certificate": second},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -257,9 +265,12 @@ func TestSSLCertificateRejectedSaveNamesTheSentIntermediateAndKeepsItsWarnings(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	subject := sentIntermediateSubject(1, sent.Intermediates)
-	if !strings.Contains(subject, "Test Intermediate") {
-		t.Fatalf("subject of the second sent intermediate = %q", subject)
+	if len(sent.Intermediates) != 2 {
+		t.Fatalf("sent intermediates = %d, want 2", len(sent.Intermediates))
+	}
+	subject, otherSubject := knownSubjects[sent.Intermediates[1].Cert], knownSubjects[sent.Intermediates[0].Cert]
+	if subject == "" || otherSubject == "" || subject == otherSubject {
+		t.Fatalf("sent intermediates are not the two configured ones: %q, %q", otherSubject, subject)
 	}
 
 	diags := resourceMyrasecSSLCertificateCreate(context.Background(), d, client)
@@ -270,6 +281,9 @@ func TestSSLCertificateRejectedSaveNamesTheSentIntermediateAndKeepsItsWarnings(t
 	wantError := "intermediate \"" + subject + "\": Intermediate certificate 2 has expired. [INTERMEDIATE_EXPIRED]"
 	if diags[0].Severity != diag.Error || diags[0].Detail != wantError || !diags[0].AttributePath.Equals(cty.GetAttrPath("intermediate")) {
 		t.Errorf("error = %q on %v, want %q on intermediate", diags[0].Detail, diags[0].AttributePath, wantError)
+	}
+	if strings.Contains(diags[0].Detail, otherSubject) {
+		t.Errorf("error %q names the other sent intermediate %q", diags[0].Detail, otherSubject)
 	}
 	if diags[1].Severity != diag.Warning || diags[1].Detail != "key: The key is short. [KEY_WEAK]" || !diags[1].AttributePath.Equals(cty.GetAttrPath("key")) {
 		t.Errorf("warning = %q on %v, want the key warning", diags[1].Detail, diags[1].AttributePath)
@@ -289,6 +303,8 @@ func TestLocateSSLCertificateFinding(t *testing.T) {
 		{path: "intermediates", attribute: "intermediate", label: "intermediate"},
 		{path: "intermediates[3].cert", parameters: map[string]any{"subject": "CN=From The API"}, attribute: "intermediate", label: `intermediate "CN=From The API"`},
 		{path: "intermediates[3].cert", attribute: "intermediate", label: "intermediate 4"},
+		{path: "intermediates[3].cert", parameters: map[string]any{"index": float64(3), "block": float64(1)}, attribute: "intermediate", label: "intermediate 4, certificate 2"},
+		{path: "intermediates[3].cert", parameters: map[string]any{"block": float64(1), "subject": "CN=From The API"}, attribute: "intermediate", label: `intermediate "CN=From The API"`},
 		{path: "id", attribute: "", label: "id"},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
@@ -320,5 +336,79 @@ func TestSSLCertificateRejectedSaveWithoutViolationsKeepsItsWarnings(t *testing.
 	}
 	if d.Id() != "" {
 		t.Errorf("a rejected create stored the ID %q", d.Id())
+	}
+}
+
+func TestLocateSSLCertificateFindingInAnIntermediateBundle(t *testing.T) {
+	bundle := testIntermediatePEM(t, "Bundle Member One") + testIntermediatePEM(t, "Bundle Member Two") + testIntermediatePEM(t, "Bundle Member Three")
+	sent := []myrasec.SSLIntermediate{
+		{Certificate: &myrasec.Certificate{Cert: testIntermediatePEM(t, "Single Intermediate")}},
+		{Certificate: &myrasec.Certificate{Cert: bundle}},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		parameters map[string]any
+		label      string
+	}{
+		{name: "second member", parameters: map[string]any{"index": float64(1), "block": float64(1), "subject": "/O=Myra Test/CN=Bundle Member Two"}, label: `intermediate "CN=Bundle Member Two,O=Myra Test"`},
+		{name: "third member", parameters: map[string]any{"index": float64(1), "block": float64(2)}, label: `intermediate "CN=Bundle Member Three,O=Myra Test"`},
+		{name: "first member", parameters: map[string]any{"index": float64(1), "block": float64(0)}, label: `intermediate "CN=Bundle Member One,O=Myra Test"`},
+		{name: "no block names the first member", parameters: map[string]any{"index": float64(1)}, label: `intermediate "CN=Bundle Member One,O=Myra Test"`},
+		{name: "member beyond the bundle falls back to the API subject", parameters: map[string]any{"block": float64(5), "subject": "/CN=Gone"}, label: `intermediate "/CN=Gone"`},
+		{name: "member beyond the bundle without subject names the position", parameters: map[string]any{"block": float64(5)}, label: "intermediate 2, certificate 6"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := locateSSLCertificateFinding("intermediates[1].cert", tc.parameters, sent)
+			if got.attribute != "intermediate" || got.label != tc.label {
+				t.Errorf("locate = %+v, want label %q on intermediate", got, tc.label)
+			}
+		})
+	}
+}
+
+func TestSSLCertificateSaveErrorDiagnostics(t *testing.T) {
+	rejected := &myrasec.APIError{
+		StatusCode:   http.StatusBadRequest,
+		ErrorMessage: "The certificate could not be saved.",
+		Violations: []*myrasec.Violation{
+			{Path: "cert", Message: "The certificate has expired.", Code: "LEAF_EXPIRED"},
+			{Path: "key", Message: "The key does not match.", Code: "KEY_MISMATCH"},
+		},
+		Warnings: []*myrasec.Warning{
+			{Path: "intermediates", Message: "The chain has no intermediate certificate.", Code: "CHAIN_INTERMEDIATE_MISSING"},
+		},
+	}
+	full := diag.Diagnostics{
+		{Severity: diag.Error, Summary: "Error saving", Detail: "certificate: The certificate has expired. [LEAF_EXPIRED]", AttributePath: cty.GetAttrPath("certificate")},
+		{Severity: diag.Error, Summary: "Error saving", Detail: "key: The key does not match. [KEY_MISMATCH]", AttributePath: cty.GetAttrPath("key")},
+		{Severity: diag.Error, Summary: "Error saving", Detail: "The certificate could not be saved."},
+		{Severity: diag.Warning, Summary: "SSL certificate check warning", Detail: "intermediate: The chain has no intermediate certificate. [CHAIN_INTERMEDIATE_MISSING]", AttributePath: cty.GetAttrPath("intermediate")},
+	}
+	plain := errors.New("connection refused")
+
+	for _, tc := range []struct {
+		name        string
+		err         error
+		want        diag.Diagnostics
+		timestamped bool
+	}{
+		{name: "violations, error message and warnings", err: rejected, want: full},
+		{name: "wrapped API error", err: fmt.Errorf("saving: %w", rejected), want: full},
+		{name: "plain error", err: plain, want: diag.Diagnostics{{Severity: diag.Error, Summary: "Error saving", Detail: ": connection refused"}}, timestamped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sslCertificateSaveErrorDiagnostics("Error saving", tc.err, nil)
+			if len(got) != len(tc.want) {
+				t.Fatalf("diagnostics = %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				g, w := got[i], tc.want[i]
+				detailMatches := g.Detail == w.Detail || (tc.timestamped && strings.HasSuffix(g.Detail, w.Detail))
+				if g.Severity != w.Severity || g.Summary != w.Summary || !detailMatches || !g.AttributePath.Equals(w.AttributePath) {
+					t.Errorf("diagnostic %d = %+v, want %+v", i, g, w)
+				}
+			}
+		})
 	}
 }

@@ -25,7 +25,9 @@ type sslCertificateFinding struct {
 // locateSSLCertificateFinding maps a field path of the API (cert, key, intermediates,
 // intermediates[n].cert) to the Terraform attribute. intermediate is a set, so the n of the API is
 // the order the provider sent the blocks in, not the order of the configuration: the label names the
-// sent intermediate by its subject instead.
+// sent intermediate by its subject instead. An intermediate that holds several PEM certificates gets
+// the parameter block from the API, the position of the certificate in it counted from 0; the label
+// then names that certificate, not the first one.
 func locateSSLCertificateFinding(path string, parameters map[string]any, sent []myrasec.SSLIntermediate) sslCertificateFinding {
 	switch path {
 	case "":
@@ -44,26 +46,52 @@ func locateSSLCertificateFinding(path string, parameters map[string]any, sent []
 	}
 
 	index, _ := strconv.Atoi(match[1])
-	subject := sentIntermediateSubject(index, sent)
+	block, inBundle := sslFindingBlock(parameters)
+	subject := sentIntermediateSubject(index, block, sent)
 	if subject == "" {
 		if s, ok := parameters["subject"].(string); ok {
 			subject = s
 		}
 	}
-	if subject == "" {
-		return sslCertificateFinding{attribute: "intermediate", label: fmt.Sprintf("intermediate %d", index+1)}
+	if subject != "" {
+		return sslCertificateFinding{attribute: "intermediate", label: fmt.Sprintf("intermediate %q", subject)}
+	}
+	if inBundle {
+		return sslCertificateFinding{attribute: "intermediate", label: fmt.Sprintf("intermediate %d, certificate %d", index+1, block+1)}
 	}
 
-	return sslCertificateFinding{attribute: "intermediate", label: fmt.Sprintf("intermediate %q", subject)}
+	return sslCertificateFinding{attribute: "intermediate", label: fmt.Sprintf("intermediate %d", index+1)}
 }
 
-func sentIntermediateSubject(index int, sent []myrasec.SSLIntermediate) string {
+func sslFindingBlock(parameters map[string]any) (int, bool) {
+	switch v := parameters["block"].(type) {
+	case float64:
+		if v >= 0 && v == float64(int(v)) {
+			return int(v), true
+		}
+	case int:
+		if v >= 0 {
+			return v, true
+		}
+	}
+
+	return 0, false
+}
+
+func sentIntermediateSubject(index, position int, sent []myrasec.SSLIntermediate) string {
 	if index < 0 || index >= len(sent) || sent[index].Certificate == nil {
 		return ""
 	}
 
-	block, _ := pem.Decode([]byte(sent[index].Cert))
-	if block == nil {
+	var block *pem.Block
+	rest := []byte(sent[index].Cert)
+	for i := 0; i <= position; i++ {
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			return ""
+		}
+	}
+	if block.Type != "CERTIFICATE" {
 		return ""
 	}
 

@@ -70,7 +70,7 @@ A blocking result fails the apply with one error per result, on the attribute it
 
 A warning, for example `intermediate: ... [CHAIN_INTERMEDIATE_MISSING]` or `certificate: ... [LEAF_EXPIRES_SOON]`, does not fail the apply. It is shown as a warning diagnostic of the apply that sent the material. A refresh or a later apply without changes reads the stored certificate only and shows no warning again, so a warning never causes a new diff.
 
-A result on one intermediate names it by its subject, for example `intermediate "CN=Example Intermediate CA,O=Example": ... [INTERMEDIATE_WRONG_KEY]`. `intermediate` is a set, so the provider does not send the blocks in the order of the configuration; the subject tells which block is meant. When the subject cannot be read, the result shows the position in the order sent (`intermediate 2`).
+A result on one intermediate names it by its subject, for example `intermediate "CN=Example Intermediate CA,O=Example": ... [INTERMEDIATE_WRONG_KEY]`. `intermediate` is a set, so the provider does not send the blocks in the order of the configuration; the subject tells which block is meant. An intermediate may hold several PEM certificates; a result on one of them names that certificate by its subject, not the first one. When the subject cannot be read, the result shows the position in the order sent (`intermediate 2`), and for a certificate inside such an intermediate also its position there (`intermediate 2, certificate 3`).
 
 ## Import example
 Importing an existing SSL certificate requires the domain name and the ID of the certificate you want to import.
