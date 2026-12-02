@@ -153,6 +153,19 @@ func findDomainBySubdomainName(meta any, subDomainName string) (*myrasec.Domain,
 	return domain, diags
 }
 
+// findDomainByExactName returns the domain with exactly the passed name, nil when the domain
+// list of the credentials holds none. The search of the API ignores the letter case. It also
+// finds the parent domains of the searched name and the domains below it, so the name is
+// compared here.
+func findDomainByExactName(ctx context.Context, client *myrasec.API, domainName string) (*myrasec.Domain, error) {
+	wanted := myrasec.RemoveTrailingDot(domainName)
+	return findInPages(map[string]string{"search": wanted}, func(row myrasec.Domain) int { return row.ID }, func(params map[string]string) ([]myrasec.Domain, error) {
+		return client.ListDomainsContext(ctx, params)
+	}, func(row myrasec.Domain) bool {
+		return strings.EqualFold(row.Name, wanted)
+	})
+}
+
 // lookupDiagnostics converts the error of a single object lookup into diagnostics. A missing
 // object is a warning, the caller drops the resource from the state so the next apply
 // recreates it. Every other error (authorization, network, server) is an error: the state is

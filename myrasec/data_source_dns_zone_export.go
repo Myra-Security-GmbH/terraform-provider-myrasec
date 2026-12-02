@@ -84,14 +84,7 @@ func dataSourceMyrasecDNSZoneExportRead(ctx context.Context, d *schema.ResourceD
 
 // exportDNSZone looks up the domain with exactly the passed name and returns its zone
 func exportDNSZone(ctx context.Context, client *myrasec.API, domainName string, ipTarget string, format string) (string, error) {
-	// The search of the API ignores the letter case. It also finds the parent domains of
-	// the searched name and the domains below it, so the name is compared here.
-	wanted := myrasec.RemoveTrailingDot(domainName)
-	domain, err := findInPages(map[string]string{"search": wanted}, func(row myrasec.Domain) int { return row.ID }, func(params map[string]string) ([]myrasec.Domain, error) {
-		return client.ListDomainsContext(ctx, params)
-	}, func(row myrasec.Domain) bool {
-		return strings.EqualFold(row.Name, wanted)
-	})
+	domain, err := findDomainByExactName(ctx, client, domainName)
 	if err != nil {
 		return "", err
 	}
