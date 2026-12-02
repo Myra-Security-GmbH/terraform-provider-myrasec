@@ -39,6 +39,8 @@ type replicationZoneAPI struct {
 	privileged bool
 	// refuseUpdates answers every update with a refusal.
 	refuseUpdates bool
+	// readStatus answers the read of a single zone with this status when it is set.
+	readStatus int
 }
 
 func (a *replicationZoneAPI) count(request string) int {
@@ -244,6 +246,10 @@ func (a *replicationZoneAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
+		if a.readStatus != 0 {
+			accessError(w, a.readStatus, "refused")
+			return
+		}
 		accessResponse(w, []any{a.view(row)})
 	case http.MethodDelete:
 		if r.ContentLength > 0 {
@@ -350,8 +356,30 @@ func TestReplicationDNSZoneSchema(t *testing.T) {
 		t.Error("zone_name has to replace the zone and tsig_key has to be sensitive")
 	}
 
+	// The longest name the API accepts has 253 characters, its labels have 63 at most.
+	label := strings.Repeat("a", 63)
+	longest := label + "." + label + "." + label + "." + strings.Repeat("b", 61)
+
 	refused := []map[string]any{
+		{"zone_name": ""},
 		{"zone_name": " "},
+		{"zone_name": "."},
+		{"zone_name": "example"},
+		{"zone_name": "example..com"},
+		{"zone_name": ".example.com"},
+		{"zone_name": " example.com"},
+		{"zone_name": "example.com "},
+		{"zone_name": "example.com. "},
+		{"zone_name": "example.com\n"},
+		{"zone_name": "-www.example.com"},
+		{"zone_name": "www-.example.com"},
+		{"zone_name": "www_1.example.com"},
+		{"zone_name": "*.example.com"},
+		{"zone_name": "example.c0m"},
+		{"zone_name": "example.c"},
+		{"zone_name": "192.0.2.1"},
+		{"zone_name": label + "a.example.com"},
+		{"zone_name": longest + "b"},
 		{"replication_method": "ixfr"},
 		{"replication_method": "NOTIFY"},
 		{"masters": []any{}},
@@ -372,6 +400,65 @@ func TestReplicationDNSZoneSchema(t *testing.T) {
 		if diags := r.Validate(terraform.NewResourceConfigRaw(config)); diags.HasError() {
 			t.Errorf("refused %s: %v", method, diags)
 		}
+	}
+
+	// The name is checked the way it is sent: the case stays, trailing dots are removed.
+	for _, name := range []string{"example.com", "Example.COM", "example.com.", "EXAMPLE.Com.", "example.com..", "a.b-c.example.org", "1.example.net", "xn--bcher-kva.example.com", label + ".example.com", longest, longest + "."} {
+		config := replicationZoneConfig(map[string]any{"zone_name": name})
+		if diags := r.Validate(terraform.NewResourceConfigRaw(config)); diags.HasError() {
+			t.Errorf("refused the name %s: %v", name, diags)
+		}
+	}
+
+	// A name that is not known yet cannot be checked.
+	config := replicationZoneConfig(map[string]any{"zone_name": unknownVariableValue})
+	if diags := r.Validate(terraform.NewResourceConfigRaw(config)); diags.HasError() {
+		t.Errorf("refused a name that is not known yet: %v", diags)
+	}
+}
+
+// TestReplicationDNSZoneNameCheckedBeforeThePlan covers another zone_name the API would
+// refuse. Terraform deletes the zone and only then creates the new one, so the refusal of the
+// API would come after the zone is gone. Terraform asks the provider to validate the
+// configuration before it plans: the name has to fail there, without a request to the API.
+func TestReplicationDNSZoneNameCheckedBeforeThePlan(t *testing.T) {
+	api := &replicationZoneAPI{t: t}
+	api.add(8, "example.com", nil)
+	p := newProtocolResource(t, "myrasec_replication_dns_zone", domainTestClient(t, api))
+	state := p.read(p.object(map[string]any{"id": "8"}))
+
+	validate := func(name string) []string {
+		config := replicationZoneValue(p, name, []string{"192.0.2.1"}, nil)
+		resp, err := p.server.ValidateResourceTypeConfig(context.Background(), &tfprotov5.ValidateResourceTypeConfigRequest{TypeName: p.name, Config: p.encode(config)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return replicationZoneProtocolErrors(resp.Diagnostics)
+	}
+
+	for _, name := range []string{"example..com", "example", "example.c0m"} {
+		if failed := validate(name); len(failed) != 1 || !strings.Contains(failed[0], "zone_name must be a fully qualified domain name") {
+			t.Errorf("the name %s: errors %v, want one for zone_name", name, failed)
+		}
+	}
+
+	// A valid other name passes and replaces the zone.
+	if failed := validate("example.org"); len(failed) != 0 {
+		t.Fatalf("the name example.org is refused: %v", failed)
+	}
+	config := replicationZoneValue(p, "example.org", []string{"192.0.2.1"}, nil)
+	resp, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+		TypeName: p.name, PriorState: p.encode(state), ProposedNewState: p.encode(p.proposed(state, config)), Config: p.encode(config), PriorPrivate: p.private,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed := replicationZoneProtocolErrors(resp.Diagnostics); len(failed) != 0 || len(resp.RequiresReplace) == 0 {
+		t.Fatalf("another valid name does not replace the zone: %v %v", failed, resp.RequiresReplace)
+	}
+
+	if len(api.rows) != 1 || !slices.Equal(api.requests, []string{"GET " + replicationZonesPath + "/8"}) {
+		t.Errorf("the checks reached the API: %v, zones %v", api.requests, api.rows)
 	}
 }
 
@@ -537,10 +624,36 @@ func TestReplicationDNSZoneTSIGRules(t *testing.T) {
 		}
 	}
 
-	// Values that are only known at apply time cannot be checked in the plan.
-	unknown := replicationZoneConfig(map[string]any{"tsig_key_name": "transfer", "tsig_key_algorithm": "hmac-sha256", "tsig_key": unknownVariableValue})
-	if _, err := planReplicationZone(client, nil, unknown); err != nil {
-		t.Errorf("a secret that is not known yet is refused: %v", err)
+	// A value that is only known at apply time can turn out set or empty. The plan is
+	// refused when neither passes the rules, whatever the other unknown values are.
+	unknown := unknownVariableValue
+	for _, tc := range []struct {
+		name       string
+		attributes map[string]any
+		want       string
+	}{
+		{"an unknown secret", map[string]any{"tsig_key_name": "transfer", "tsig_key_algorithm": "hmac-sha256", "tsig_key": unknown}, ""},
+		{"an unknown key", map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": unknown, "tsig_key": unknown}, ""},
+		{"an unknown name and algorithm", map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": unknown}, ""},
+		{"an unknown name alone", map[string]any{"tsig_key_name": unknown}, ""},
+		{"an unknown algorithm alone", map[string]any{"tsig_key_algorithm": unknown}, ""},
+		{"an unknown name with an algorithm and a secret", map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": "hmac-sha256", "tsig_key": "secret-one"}, ""},
+		{"an unknown algorithm with a secret and no name", map[string]any{"tsig_key_algorithm": unknown, "tsig_key": "secret-one"}, "need a tsig_key_name"},
+		{"an unknown secret with an algorithm and no name", map[string]any{"tsig_key_algorithm": "hmac-sha256", "tsig_key": unknown}, "need a tsig_key_name"},
+		{"an unknown secret with a name and no algorithm", map[string]any{"tsig_key_name": "transfer", "tsig_key": unknown}, "tsig_key_algorithm is required"},
+		{"an unknown algorithm with a name and no secret", map[string]any{"tsig_key_name": "transfer", "tsig_key_algorithm": unknown}, "tsig_key is required when a TSIG key is added"},
+		{"an unknown name with an algorithm and no secret", map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": "hmac-sha256"}, "tsig_key is required when a TSIG key is added"},
+		{"an unknown name with a secret and no algorithm", map[string]any{"tsig_key_name": unknown, "tsig_key": "secret-one"}, "tsig_key_algorithm is required"},
+	} {
+		for prior, state := range map[string]*terraform.InstanceState{"new zone": nil, "zone without a key": plain} {
+			_, err := planReplicationZone(client, state, replicationZoneConfig(tc.attributes))
+			if tc.want == "" && err != nil {
+				t.Errorf("%s, %s: refused with %v", tc.name, prior, err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("%s, %s: got %v, want an error with %q", tc.name, prior, err, tc.want)
+			}
+		}
 	}
 
 	if len(api.requests) != 1 {
@@ -706,6 +819,39 @@ func TestReplicationDNSZoneUpdateReadsFresh(t *testing.T) {
 	}
 }
 
+// TestReplicationDNSZoneUpdateReadFails covers the read an update starts with when the API
+// refuses it or fails: the update reports it, sends nothing and leaves the state the
+// resource returns as it was, the secret included. What Terraform stores after a failed
+// update is covered by TestReplicationDNSZoneRefusedUpdateOverTheProtocol.
+func TestReplicationDNSZoneUpdateReadFails(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusInternalServerError} {
+		api := &replicationZoneAPI{t: t}
+		client := domainTestClient(t, api)
+
+		state, err := applyReplicationZone(t, client, nil, replicationZoneConfig(replicationZoneKey("secret-one")))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		api.readStatus = status
+		config := replicationZoneConfig(replicationZoneKey("secret-two"))
+		config["masters"] = []any{"192.0.2.2"}
+		next, err := applyReplicationZone(t, client, state, config)
+		if err == nil || !strings.Contains(err.Error(), "loading replication DNS zone 7") {
+			t.Fatalf("status %d: expected the failed read, got %v", status, err)
+		}
+		if strings.Contains(err.Error(), "secret-") {
+			t.Fatalf("status %d: the error holds the secret: %v", status, err)
+		}
+		if api.count("PUT "+replicationZonesPath+"/7") != 0 {
+			t.Fatalf("status %d: the update was sent: %v", status, api.requests)
+		}
+		if next == nil || next.ID != "7" || next.Attributes["tsig_key"] != "secret-one" || !reflect.DeepEqual(replicationZoneMasters(next), []string{"192.0.2.1", "2001:db8::1"}) {
+			t.Fatalf("status %d: state after the failed read %v", status, next)
+		}
+	}
+}
+
 // TestReplicationDNSZoneKeyWithoutName checks the request itself, whatever the plan let
 // through: without a key name no part of a key is sent, the secret least of all.
 func TestReplicationDNSZoneKeyWithoutName(t *testing.T) {
@@ -818,10 +964,12 @@ func TestReplicationDNSZoneRefusedUpdateOverTheProtocol(t *testing.T) {
 }
 
 // TestReplicationDNSZoneReplacedWithoutSecret covers another zone_name for a zone that is
-// managed without its secret. Terraform deletes the zone and only then asks for the plan of
-// the new one, which is refused for the missing secret: the zone and its secret would be
-// gone. So the plan of the replacement itself has to refuse it. The test speaks the provider
-// protocol: the plan of the SDK the other tests call plans the new zone in the same step.
+// managed without its secret. The new zone cannot take over the stored secret, so the plan
+// refuses the replacement and names the reason. That matters most while parts of the key are
+// not known yet: Terraform plans the new zone once more during the apply, after it deleted
+// the old one. A refusal there leaves no zone at all. So a part that is not known yet counts
+// as set. The test speaks the provider protocol: the plan of the SDK the other tests call
+// plans the new zone in the same step.
 func TestReplicationDNSZoneReplacedWithoutSecret(t *testing.T) {
 	api := &replicationZoneAPI{t: t}
 	api.add(8, "Example.com", map[string]any{"tsigKeyName": "transfer", "tsigKeyAlgorithm": "hmac-sha256", "secret": "stored-secret"})
@@ -829,22 +977,42 @@ func TestReplicationDNSZoneReplacedWithoutSecret(t *testing.T) {
 	state := p.read(p.object(map[string]any{"id": "8"}))
 
 	key := map[string]any{"tsig_key_name": "transfer", "tsig_key_algorithm": "hmac-sha256"}
+	unknown := tftypes.UnknownValue
 	for _, tc := range []struct {
 		name     string
 		zoneName any
+		// key overwrites parts of the key above.
+		key      map[string]any
 		secret   any
 		refused  bool
 		replaced bool
+		// assumed tells that the refusal says it took a part of the key as set.
+		assumed bool
 	}{
 		{name: "the same name", zoneName: "Example.com"},
 		{name: "another case and a trailing dot", zoneName: "example.COM."},
 		{name: "another name", zoneName: "example.org", refused: true},
-		{name: "a name that is not known yet", zoneName: tftypes.UnknownValue, refused: true},
+		{name: "a name that is not known yet", zoneName: unknown, refused: true},
 		{name: "another name with the secret", zoneName: "example.org", secret: "secret-one", replaced: true},
-		{name: "a name that is not known yet with the secret", zoneName: tftypes.UnknownValue, secret: "secret-one", replaced: true},
+		{name: "a name that is not known yet with the secret", zoneName: unknown, secret: "secret-one", replaced: true},
+		// A part of the key that is not known yet counts as set and a key needs the secret.
+		// Left to the plan during the apply the refusal would come after Terraform deleted
+		// the zone.
+		{name: "another name, the algorithm not known yet", zoneName: "example.org", key: map[string]any{"tsig_key_algorithm": unknown}, refused: true, assumed: true},
+		{name: "a name and an algorithm that are not known yet", zoneName: unknown, key: map[string]any{"tsig_key_algorithm": unknown}, refused: true, assumed: true},
+		{name: "another name, the key name not known yet", zoneName: "example.org", key: map[string]any{"tsig_key_name": unknown}, refused: true, assumed: true},
+		// Only a key name and an algorithm that both turn out empty would need no secret.
+		// That cannot be told before the zone is deleted.
+		{name: "another name, key name and algorithm not known yet", zoneName: "example.org", key: map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": unknown}, refused: true, assumed: true},
+		{name: "the same name, the algorithm not known yet", zoneName: "Example.com", key: map[string]any{"tsig_key_algorithm": unknown}},
+		{name: "the same name, the key name not known yet", zoneName: "Example.com", key: map[string]any{"tsig_key_name": unknown}},
+		// A secret that is not known yet can still turn out set.
+		{name: "another name, algorithm and secret not known yet", zoneName: "example.org", key: map[string]any{"tsig_key_algorithm": unknown}, secret: unknown, replaced: true},
+		{name: "another name, the whole key not known yet", zoneName: "example.org", key: map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": unknown}, secret: unknown, replaced: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attributes := maps.Clone(key)
+			maps.Copy(attributes, tc.key)
 			if tc.secret != nil {
 				attributes["tsig_key"] = tc.secret
 			}
@@ -860,6 +1028,9 @@ func TestReplicationDNSZoneReplacedWithoutSecret(t *testing.T) {
 			if tc.refused != (len(failed) == 1 && strings.Contains(failed[0], "tsig_key is required when zone_name changes")) || (!tc.refused && len(failed) != 0) {
 				t.Errorf("errors of the plan = %v, want a refusal: %v", failed, tc.refused)
 			}
+			if tc.refused && len(failed) == 1 && strings.Contains(failed[0], "count as set") != tc.assumed {
+				t.Errorf("the refusal %q names an assumed value, want %v", failed[0], tc.assumed)
+			}
 			replaced := false
 			for _, attribute := range resp.RequiresReplace {
 				replaced = replaced || attribute.Equal(tftypes.NewAttributePath().WithAttributeName("zone_name"))
@@ -868,6 +1039,92 @@ func TestReplicationDNSZoneReplacedWithoutSecret(t *testing.T) {
 				t.Errorf("the plan replaces the zone: %v, want %v (%v)", replaced, tc.replaced, resp.RequiresReplace)
 			}
 		})
+	}
+
+	for _, request := range api.requests {
+		if !strings.HasPrefix(request, "GET ") {
+			t.Errorf("a plan sent %s", request)
+		}
+	}
+}
+
+// TestReplicationDNSZoneReplacedWithUnknownKey covers a zone without a key that gets another
+// zone_name together with a key whose parts are not known yet. It also covers the plans
+// Terraform asks for when it is told to replace a zone.
+func TestReplicationDNSZoneReplacedWithUnknownKey(t *testing.T) {
+	api := &replicationZoneAPI{t: t}
+	api.add(8, "example.com", nil)
+	p := newProtocolResource(t, "myrasec_replication_dns_zone", domainTestClient(t, api))
+	state := p.read(p.object(map[string]any{"id": "8"}))
+	none := tftypes.NewValue(p.schema.ValueType(), nil)
+	unknown := tftypes.UnknownValue
+
+	plan := func(prior tftypes.Value, name string, attributes map[string]any) ([]string, bool) {
+		t.Helper()
+		config := replicationZoneValue(p, name, []string{"192.0.2.1"}, attributes)
+		resp, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+			TypeName: p.name, PriorState: p.encode(prior), ProposedNewState: p.encode(p.proposed(prior, config)), Config: p.encode(config), PriorPrivate: p.private,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		replaced := false
+		for _, attribute := range resp.RequiresReplace {
+			replaced = replaced || attribute.Equal(tftypes.NewAttributePath().WithAttributeName("zone_name"))
+		}
+		return replicationZoneProtocolErrors(resp.Diagnostics), replaced
+	}
+
+	for _, tc := range []struct {
+		name       string
+		zoneName   string
+		attributes map[string]any
+		// want is a part of the refusal, empty for a plan that passes.
+		want     string
+		replaced bool
+	}{
+		{name: "another name without a key", zoneName: "example.org", replaced: true},
+		{name: "another name, key name and algorithm not known yet", zoneName: "example.org", attributes: map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": unknown}, want: "tsig_key is required when a TSIG key is added to the zone"},
+		{name: "another name, the key name not known yet", zoneName: "example.org", attributes: map[string]any{"tsig_key_name": unknown}, want: "tsig_key_algorithm is required with a tsig_key_name"},
+		{name: "another name, the algorithm not known yet", zoneName: "example.org", attributes: map[string]any{"tsig_key_algorithm": unknown}, want: "need a tsig_key_name"},
+		{name: "another name, key name and algorithm not known yet, with the secret", zoneName: "example.org", attributes: map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": unknown, "tsig_key": "secret-one"}, replaced: true},
+		{name: "another name, the whole key not known yet", zoneName: "example.org", attributes: map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": unknown, "tsig_key": unknown}, replaced: true},
+		// Nothing is deleted before the plan during the apply, which checks the values.
+		{name: "the same name, key name and algorithm not known yet", zoneName: "example.com", attributes: map[string]any{"tsig_key_name": unknown, "tsig_key_algorithm": unknown}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failed, replaced := plan(state, tc.zoneName, tc.attributes)
+			if tc.want == "" && len(failed) != 0 {
+				t.Errorf("the plan is refused: %v", failed)
+			}
+			if tc.want != "" && (len(failed) != 1 || !strings.Contains(failed[0], tc.want) || !strings.Contains(failed[0], "count as set")) {
+				t.Errorf("errors of the plan = %v, want one with %q that names the assumed values", failed, tc.want)
+			}
+			if replaced != tc.replaced {
+				t.Errorf("the plan replaces the zone: %v, want %v", replaced, tc.replaced)
+			}
+		})
+	}
+
+	// A replacement Terraform is told to do (-replace) and a tainted zone: Terraform asks
+	// for the plan of a new zone, without the old state, before it deletes anything. A zone
+	// that is managed without its secret is refused there.
+	api.add(9, "example.net", map[string]any{"tsigKeyName": "transfer", "tsigKeyAlgorithm": "hmac-sha256", "secret": "stored-secret"})
+	keyed := p.read(p.object(map[string]any{"id": "9"}))
+	key := map[string]any{"tsig_key_name": "transfer", "tsig_key_algorithm": "hmac-sha256"}
+	if failed, replaced := plan(keyed, "example.net", key); len(failed) != 0 || replaced {
+		t.Errorf("the plan of the unchanged zone: errors %v, replaced %v", failed, replaced)
+	}
+	failed, _ := plan(none, "example.net", key)
+	if len(failed) != 1 || !strings.Contains(failed[0], "tsig_key is required when a TSIG key is added to the zone") || strings.Contains(failed[0], "count as set") {
+		t.Errorf("the plan of the new zone without the secret: errors %v, want the missing secret", failed)
+	}
+	// With the secret it passes. So does a key that is not known yet: the provider cannot
+	// tell this plan from the one of a new zone.
+	for _, attributes := range []map[string]any{replicationZoneKey("secret-one"), {"tsig_key_name": unknown, "tsig_key_algorithm": unknown}} {
+		if failed, _ := plan(none, "example.net", attributes); len(failed) != 0 {
+			t.Errorf("the plan of the new zone with %v is refused: %v", attributes, failed)
+		}
 	}
 
 	for _, request := range api.requests {

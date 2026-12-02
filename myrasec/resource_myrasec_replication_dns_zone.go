@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,11 +61,11 @@ func resourceMyrasecReplicationDNSZone() *schema.Resource {
 				Computed:    true,
 			},
 			"zone_name": {
-				Description:  "Fully qualified name of the zone, e.g. example.com. The name of a zone cannot be changed, a new name replaces the zone.",
+				Description:  "Fully qualified name of the zone, e.g. example.com: at least two labels of letters, digits and hyphens, the last one of letters only. The name of a zone cannot be changed, a new name replaces the zone.",
 				Type:         schema.TypeString,
 				Required:     true,
 				ForceNew:     true,
-				ValidateFunc: validation.StringIsNotWhiteSpace,
+				ValidateFunc: validateReplicationDNSZoneName,
 				DiffSuppressFunc: func(k, oldValue, newValue string, d *schema.ResourceData) bool {
 					return normalizeDomainName(oldValue) == normalizeDomainName(newValue)
 				},
@@ -110,22 +111,87 @@ func resourceMyrasecReplicationDNSZone() *schema.Resource {
 	}
 }
 
+// replicationDNSZoneNamePattern follows the name check of the API: at least two labels of
+// letters, digits and hyphens, each of at most 63 characters and with no hyphen at either
+// end, the last label of at least two letters.
+var replicationDNSZoneNamePattern = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`)
+
+// replicationDNSZoneNameLength is the longest zone name the API accepts.
+const replicationDNSZoneNameLength = 253
+
+// validateReplicationDNSZoneName checks the name the way it is sent, without trailing dots.
+// The API checks it as well, but for a zone that is replaced that is too late: Terraform has
+// deleted the old zone before the create of the new one is refused.
+func validateReplicationDNSZoneName(value any, key string) ([]string, []error) {
+	name, ok := value.(string)
+	if !ok {
+		return nil, []error{fmt.Errorf("expected %s to be a string", key)}
+	}
+
+	name = myrasec.RemoveTrailingDot(name)
+	if len(name) > replicationDNSZoneNameLength || !replicationDNSZoneNamePattern.MatchString(name) {
+		return nil, []error{fmt.Errorf("%s must be a fully qualified domain name like example.com: at least two labels of letters, digits and hyphens, each of at most 63 characters and without a hyphen at its start or end, the last label of at least two letters, at most %d characters in all", key, replicationDNSZoneNameLength)}
+	}
+
+	return nil, nil
+}
+
 // validateReplicationDNSZoneDiff checks that the three parts of the TSIG key fit together.
 // The API does not check on update that a key has a secret, so a key without one is refused
 // here: the zone would be stored with a key name the transfers cannot be signed with.
 func validateReplicationDNSZoneDiff(d *schema.ResourceDiff) error {
-	// A value interpolated from another resource is unknown until apply and reads as empty.
-	// The check runs again in the apply-time plan, when the values are known.
-	for _, attribute := range []string{"tsig_key_name", "tsig_key_algorithm", "tsig_key"} {
-		if !d.NewValueKnown(attribute) {
-			return nil
+	// Another zone_name replaces the zone. A name that is not known yet reads as empty, it
+	// replaces the zone as well. The names are compared like the diff of zone_name compares
+	// them: HasChange reports another case as a change.
+	oldName, newName := d.GetChange("zone_name")
+	replaced := d.Id() != "" && normalizeDomainName(oldName.(string)) != normalizeDomainName(newName.(string))
+
+	// A value interpolated from another resource is unknown until apply, where Terraform
+	// asks for the plan again. It can turn out set or empty, so the rules are tried with
+	// both and the plan is only refused when no outcome passes them.
+	//
+	// For a zone that is replaced the plan during the apply comes too late: Terraform has
+	// deleted the old zone by then. So an unknown value counts as set there, which is what
+	// the value of another resource most likely turns out to be. The plan is refused when
+	// the key is not valid with it.
+	assumed := false
+	outcomes := func(attribute string) []string {
+		if d.NewValueKnown(attribute) {
+			return []string{d.Get(attribute).(string)}
+		}
+		if replaced {
+			assumed = true
+			return []string{"unknown"}
+		}
+		return []string{"unknown", ""}
+	}
+
+	// The first outcome takes every unknown value as set. Its refusal is the one reported.
+	var refusal error
+	for _, name := range outcomes("tsig_key_name") {
+		for _, algorithm := range outcomes("tsig_key_algorithm") {
+			for _, secret := range outcomes("tsig_key") {
+				err := checkReplicationDNSZoneKey(d, replaced, name, algorithm, secret)
+				if err == nil {
+					return nil
+				}
+				if refusal == nil {
+					refusal = err
+				}
+			}
 		}
 	}
 
-	name := d.Get("tsig_key_name").(string)
-	algorithm := d.Get("tsig_key_algorithm").(string)
-	secret := d.Get("tsig_key").(string)
+	if assumed {
+		return fmt.Errorf("%w. Parts of the TSIG key that are not known yet count as set for a zone that is replaced: Terraform deletes the old zone before they are known", refusal)
+	}
 
+	return refusal
+}
+
+// checkReplicationDNSZoneKey checks one outcome of the three parts of the TSIG key against
+// the zone of the plan. replaced tells that the plan gives the zone another zone_name.
+func checkReplicationDNSZoneKey(d *schema.ResourceDiff, replaced bool, name string, algorithm string, secret string) error {
 	if name == "" {
 		if algorithm != "" || secret != "" {
 			return errors.New("tsig_key_algorithm and tsig_key need a tsig_key_name")
@@ -148,13 +214,11 @@ func validateReplicationDNSZoneDiff(d *schema.ResourceDiff) error {
 		return errors.New("tsig_key is required when a TSIG key is added to the zone")
 	}
 
-	// Another zone_name replaces the zone. Terraform deletes the zone before it plans the
-	// new one. The new one cannot take over a secret the API never returns, so the
-	// replacement is refused here, while the zone still exists. A name that is not known
-	// yet reads as empty, it replaces the zone as well. The names are compared like the
-	// diff of zone_name compares them: HasChange reports another case as a change.
-	oldName, newName := d.GetChange("zone_name")
-	if normalizeDomainName(oldName.(string)) != normalizeDomainName(newName.(string)) {
+	// A replaced zone is a new zone, it cannot take over a secret the API never returns.
+	// Terraform asks for the plan of the new zone right after this one, without the state
+	// of the old zone. That plan is refused like the plan of any new zone with a key and
+	// no secret. The refusal here names the reason.
+	if replaced {
 		return errors.New("tsig_key is required when zone_name changes: the zone is replaced and the new zone cannot take over the stored secret")
 	}
 
@@ -292,8 +356,10 @@ func buildReplicationDNSZone(d *schema.ResourceData) *myrasec.ReplicationDNSZone
 		TSIGKeyName:       d.Get("tsig_key_name").(string),
 	}
 
-	// The secret is sent with every update of a zone with a key and not only when it
-	// changed: a key that was removed outside of Terraform comes back with its secret.
+	// A configured secret is sent with every update of a zone with a key and not only when
+	// it changed: a key that was removed outside of Terraform comes back with its secret. A
+	// zone that is managed without the secret, after an import for example, sends none and
+	// the API keeps the one it stores.
 	if zone.TSIGKeyName != "" {
 		zone.TSIGKeyAlgorithm = d.Get("tsig_key_algorithm").(string)
 		zone.TSIGKey = d.Get("tsig_key").(string)
