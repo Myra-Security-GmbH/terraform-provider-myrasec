@@ -115,7 +115,7 @@ func resourceMyrasecDNSRecord() *schema.Resource {
 				Optional:         true,
 				Computed:         true,
 				DiffSuppressFunc: suppressUnlessProxiedRecordType,
-				Description:      "Define whether the subdomain of this DNS record is paused. Only used for `A`, `AAAA` and `CNAME` records. Without the attribute the record keeps the value it has.",
+				Description:      "Define whether the subdomain of this DNS record is paused. Only used for `A`, `AAAA` and `CNAME` records, every other record type reports `false`. Without the attribute the record keeps the value it has.",
 			},
 			"enabled": {
 				Type:        schema.TypeBool,
@@ -266,11 +266,19 @@ func resourceMyrasecDNSRecord() *schema.Resource {
 	}
 }
 
-// proxiedRecordTypes are the record types the API keeps the active and the paused flag for
+// proxiedRecordTypes are the record types the active and the paused flag have an effect for.
+// The API treats the two flags differently for every other record type:
+//   - active: the API takes the submitted value over for the types listed here only.
+//   - paused: the API stores the submitted value for every record type. Its answers hold the
+//     stored value for the types listed here only, for every other type they hold false.
+//
+// The provider plans no change of either flag for another type (suppressUnlessProxiedRecordType)
+// and does not send paused for it (buildDNSRecord). The resource and the DNS records data
+// source report what the API answers, so paused is false for every other type.
 var proxiedRecordTypes = []string{"A", "AAAA", "CNAME"}
 
-// suppressUnlessProxiedRecordType drops the change of an attribute the API only keeps for
-// A, AAAA and CNAME records when the record has another type
+// suppressUnlessProxiedRecordType drops the planned change of the active or the paused flag
+// of a record whose type is not listed in proxiedRecordTypes
 func suppressUnlessProxiedRecordType(k string, old string, new string, d *schema.ResourceData) bool {
 	rt, ok := d.GetOk("record_type")
 	if !ok {
@@ -626,8 +634,9 @@ func buildDNSRecord(d *schema.ResourceData) (*myrasec.DNSRecord, error) {
 		IdentificationNumber: d.Get("identificationnumber").(int),
 	}
 
-	// The API stores the flag for every record type and reports it for these types only.
-	// Sending it for another type would store a value nobody can read or reset.
+	// The API stores paused for every record type and reports the stored value for these
+	// types only, see proxiedRecordTypes. A value sent for another type would be stored
+	// without an answer of the API that shows it, so it is left out.
 	if StringInSlice(record.RecordType, proxiedRecordTypes) {
 		record.Paused = d.Get("paused").(bool)
 	}

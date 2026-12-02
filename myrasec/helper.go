@@ -555,7 +555,10 @@ func plannedStringKnown(d *schema.ResourceData, attribute string) bool {
 // The plan decides and not the configuration, because Terraform plans an attribute listed in
 // ignore_changes with its stored value but still passes the written configuration to the
 // apply. The configuration is only read for a removal planned by planEmptyStrings: the plan
-// holds no value for it and the SDK reports the stored value while it applies.
+// holds no value for it and the SDK reports the stored value while it applies. A value
+// Terraform does not know while it plans, a reference to another resource for example,
+// needs no such step: Terraform plans again during the apply and that plan holds the
+// resolved value.
 func keptString(d *schema.ResourceData, attribute string) string {
 	if !plannedStringKnown(d, attribute) {
 		if value, set := configuredString(d.GetRawConfig(), attribute); set {
