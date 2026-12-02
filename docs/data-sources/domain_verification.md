@@ -42,15 +42,15 @@ The following arguments are supported:
 * `domain_id` ID of the domain.
 * `verified` Whether the domain is verified.
 * `blocker` Why the domain is not verified, empty for a verified domain:
-  * `foreign_parent` The nearest verified domain above the name belongs to another organization.
-  * `foreign_child` A verified domain or DNS zone of another organization exists below the name.
-  * `name_conflict` The name itself is a DNS record in a verified domain of another organization.
-  * `record_conflict` A DNS record of the domain collides with a record of a verified domain of another organization.
+  * `foreign_parent` The nearest domain or replication DNS zone above the name belongs to another organization. A domain counts when it is verified and also when the Myra support revoked its verification.
+  * `foreign_child` A domain or replication DNS zone of another organization exists below the name. A domain counts when it is verified and also when the Myra support revoked its verification.
+  * `name_conflict` Another organization already uses the name itself in a verified domain: as the name of a DNS record or of a subdomain that has DNS records.
+  * `record_conflict` Another organization already uses the name of a DNS record of the domain: as the name of a verified domain, of a DNS record in it or of a subdomain in it that has DNS records.
   * `manual_revoked` The Myra support revoked the verification. Only the support can verify the domain again.
   * `needs_review` The domain has no TXT record value to publish. The Myra support has to verify it.
 * `record_names` Names at which the TXT record may be published, in the order they are checked. One of them is enough. Empty for a domain that was verified when it was created.
 * `record_value` Value of the TXT record. Empty for a domain that was verified when it was created. A domain that is not verified and has no value can only be verified by the Myra support.
-* `conflicting_names` For the blockers `name_conflict` and `record_conflict`: the DNS record names of the domain that another organization holds too. They have to be resolved before a check can verify the domain.
+* `conflicting_names` For the blockers `name_conflict` and `record_conflict`: the names another organization already uses. With `name_conflict` that is the domain name itself, with `record_conflict` the names of the DNS records of the domain that collide. A listed name does not have to be a DNS record of the other organization: it can also be the name of its domain or of one of its subdomains. The list can be empty for `name_conflict` as long as no check has compared the names. The names have to be resolved before a check can verify the domain.
 * `parent_ns_at_myra` Whether the parent zone is delegated to the Myra name servers, as seen by the last check that could determine its name servers. `true` tells that the TXT record belongs in DNS records managed at Myra. `false` as long as no check has determined the name servers: `false` alone does not say that the zone is hosted at an external DNS provider.
 * `last_checked_at` Time of the last check for the TXT record. Empty until the first check.
 * `last_check_result` Result of the last check: `not_checked`, `not_found`, `wrong_value`, `dns_error` or `found`. Empty for a domain that was verified when it was created.

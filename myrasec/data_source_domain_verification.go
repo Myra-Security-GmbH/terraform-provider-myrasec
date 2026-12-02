@@ -53,7 +53,7 @@ func dataSourceMyrasecDomainVerification() *schema.Resource {
 				Computed:    true,
 			},
 			"conflicting_names": {
-				Description: "For the blockers name_conflict and record_conflict: the DNS record names of the domain that another organization holds too. They have to be resolved before a check can verify the domain.",
+				Description: "For the blockers name_conflict and record_conflict: the names another organization already uses in a verified domain, as the name of the domain, of a DNS record or of a subdomain. The domain name itself for name_conflict, the names of the colliding DNS records of the domain for record_conflict. They have to be resolved before a check can verify the domain.",
 				Type:        schema.TypeList,
 				Computed:    true,
 				Elem:        &schema.Schema{Type: schema.TypeString},
