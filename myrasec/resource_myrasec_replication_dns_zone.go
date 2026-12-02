@@ -111,9 +111,10 @@ func resourceMyrasecReplicationDNSZone() *schema.Resource {
 	}
 }
 
-// replicationDNSZoneNamePattern follows the name check of the API: at least two labels of
-// letters, digits and hyphens, each of at most 63 characters and with no hyphen at either
-// end, the last label of at least two letters.
+// replicationDNSZoneNamePattern follows the name check of the API: at least two labels. The
+// labels before the last one hold letters, digits and hyphens, at most 63 characters each and
+// no hyphen at either end. The last label holds at least two letters and nothing else. It has
+// no limit of its own: only the length of the whole name bounds it.
 var replicationDNSZoneNamePattern = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`)
 
 // replicationDNSZoneNameLength is the longest zone name the API accepts.
@@ -130,7 +131,7 @@ func validateReplicationDNSZoneName(value any, key string) ([]string, []error) {
 
 	name = myrasec.RemoveTrailingDot(name)
 	if len(name) > replicationDNSZoneNameLength || !replicationDNSZoneNamePattern.MatchString(name) {
-		return nil, []error{fmt.Errorf("%s must be a fully qualified domain name like example.com: at least two labels of letters, digits and hyphens, each of at most 63 characters and without a hyphen at its start or end, the last label of at least two letters, at most %d characters in all", key, replicationDNSZoneNameLength)}
+		return nil, []error{fmt.Errorf("%s must be a fully qualified domain name like example.com of at most %d characters: the labels before the last one hold letters, digits and hyphens, at most 63 characters each and no hyphen at the start or end, the last label holds at least two letters and nothing else", key, replicationDNSZoneNameLength)}
 	}
 
 	return nil, nil

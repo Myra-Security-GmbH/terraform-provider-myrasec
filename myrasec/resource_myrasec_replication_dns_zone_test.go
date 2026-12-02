@@ -356,9 +356,12 @@ func TestReplicationDNSZoneSchema(t *testing.T) {
 		t.Error("zone_name has to replace the zone and tsig_key has to be sensitive")
 	}
 
-	// The longest name the API accepts has 253 characters, its labels have 63 at most.
+	// The longest name the API accepts has 253 characters. Its labels before the last one
+	// have 63 at most, the last one is only bound by the length of the whole name.
 	label := strings.Repeat("a", 63)
 	longest := label + "." + label + "." + label + "." + strings.Repeat("b", 61)
+	longLast := "example." + strings.Repeat("b", 64)
+	longestLast := "example." + strings.Repeat("b", 245)
 
 	refused := []map[string]any{
 		{"zone_name": ""},
@@ -380,6 +383,8 @@ func TestReplicationDNSZoneSchema(t *testing.T) {
 		{"zone_name": "192.0.2.1"},
 		{"zone_name": label + "a.example.com"},
 		{"zone_name": longest + "b"},
+		{"zone_name": longestLast + "b"},
+		{"zone_name": label + "a." + longLast},
 		{"replication_method": "ixfr"},
 		{"replication_method": "NOTIFY"},
 		{"masters": []any{}},
@@ -403,7 +408,7 @@ func TestReplicationDNSZoneSchema(t *testing.T) {
 	}
 
 	// The name is checked the way it is sent: the case stays, trailing dots are removed.
-	for _, name := range []string{"example.com", "Example.COM", "example.com.", "EXAMPLE.Com.", "example.com..", "a.b-c.example.org", "1.example.net", "xn--bcher-kva.example.com", label + ".example.com", longest, longest + "."} {
+	for _, name := range []string{"example.com", "Example.COM", "example.com.", "EXAMPLE.Com.", "example.com..", "a.b-c.example.org", "1.example.net", "xn--bcher-kva.example.com", label + ".example.com", longest, longest + ".", longLast, longestLast} {
 		config := replicationZoneConfig(map[string]any{"zone_name": name})
 		if diags := r.Validate(terraform.NewResourceConfigRaw(config)); diags.HasError() {
 			t.Errorf("refused the name %s: %v", name, diags)
