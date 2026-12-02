@@ -299,6 +299,8 @@ func TestLocateSSLCertificateFinding(t *testing.T) {
 	}{
 		{path: "", attribute: "", label: ""},
 		{path: "cert", attribute: "certificate", label: "certificate"},
+		{path: "cert", parameters: map[string]any{"block": float64(2)}, attribute: "certificate", label: "certificate, chain certificate 2"},
+		{path: "cert", parameters: map[string]any{"block": float64(0)}, attribute: "certificate", label: "certificate"},
 		{path: "key", attribute: "key", label: "key"},
 		{path: "intermediates", attribute: "intermediate", label: "intermediate"},
 		{path: "intermediates[3].cert", parameters: map[string]any{"subject": "CN=From The API"}, attribute: "intermediate", label: `intermediate "CN=From The API"`},
@@ -360,6 +362,32 @@ func TestLocateSSLCertificateFindingInAnIntermediateBundle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := locateSSLCertificateFinding("intermediates[1].cert", tc.parameters, sent)
+			if got.attribute != "intermediate" || got.label != tc.label {
+				t.Errorf("locate = %+v, want label %q on intermediate", got, tc.label)
+			}
+		})
+	}
+}
+
+func TestLocateSSLCertificateFindingAfterAnUnreadableBlock(t *testing.T) {
+	damaged := "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"
+	privateKey := "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+	sent := []myrasec.SSLIntermediate{{Certificate: &myrasec.Certificate{
+		Cert: damaged + testIntermediatePEM(t, "Bundle Member One") + privateKey + testIntermediatePEM(t, "Bundle Member Two"),
+	}}}
+
+	for _, tc := range []struct {
+		name       string
+		parameters map[string]any
+		label      string
+	}{
+		{name: "unreadable first block", parameters: map[string]any{"index": float64(0), "block": float64(0)}, label: "intermediate 1, certificate 1"},
+		{name: "member after the unreadable block", parameters: map[string]any{"index": float64(0), "block": float64(1)}, label: `intermediate "CN=Bundle Member One,O=Myra Test"`},
+		{name: "key block keeps its position", parameters: map[string]any{"index": float64(0), "block": float64(2)}, label: "intermediate 1, certificate 3"},
+		{name: "member after the key block", parameters: map[string]any{"index": float64(0), "block": float64(3), "subject": "/O=Myra Test/CN=Bundle Member Two"}, label: `intermediate "CN=Bundle Member Two,O=Myra Test"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := locateSSLCertificateFinding("intermediates[0].cert", tc.parameters, sent)
 			if got.attribute != "intermediate" || got.label != tc.label {
 				t.Errorf("locate = %+v, want label %q on intermediate", got, tc.label)
 			}

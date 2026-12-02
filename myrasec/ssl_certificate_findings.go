@@ -15,6 +15,8 @@ import (
 
 var sslIntermediatePathPattern = regexp.MustCompile(`^intermediates\[(\d+)\]`)
 
+var sslPEMBoundaryPattern = regexp.MustCompile(`(?i)-+ *BEGIN\b`)
+
 // sslCertificateFinding is one violation or warning of the API's certificate check, located on the
 // Terraform attribute it belongs to.
 type sslCertificateFinding struct {
@@ -26,13 +28,17 @@ type sslCertificateFinding struct {
 // intermediates[n].cert) to the Terraform attribute. intermediate is a set, so the n of the API is
 // the order the provider sent the blocks in, not the order of the configuration: the label names the
 // sent intermediate by its subject instead. An intermediate that holds several PEM certificates gets
-// the parameter block from the API, the position of the certificate in it counted from 0; the label
-// then names that certificate, not the first one.
+// the parameter block from the API, the position of the certificate in it counted from 0 over every
+// BEGIN marker, readable or not; the label then names that certificate, not the first one. On cert,
+// block is the position of a chain certificate after the leaf (block 0).
 func locateSSLCertificateFinding(path string, parameters map[string]any, sent []myrasec.SSLIntermediate) sslCertificateFinding {
 	switch path {
 	case "":
 		return sslCertificateFinding{}
 	case "cert":
+		if block, ok := sslFindingBlock(parameters); ok && block > 0 {
+			return sslCertificateFinding{attribute: "certificate", label: fmt.Sprintf("certificate, chain certificate %d", block)}
+		}
 		return sslCertificateFinding{attribute: "certificate", label: "certificate"}
 	case "key":
 		return sslCertificateFinding{attribute: "key", label: "key"}
@@ -83,15 +89,18 @@ func sentIntermediateSubject(index, position int, sent []myrasec.SSLIntermediate
 		return ""
 	}
 
-	var block *pem.Block
-	rest := []byte(sent[index].Cert)
-	for i := 0; i <= position; i++ {
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			return ""
-		}
+	cert := sent[index].Cert
+	starts := sslPEMBoundaryPattern.FindAllStringIndex(cert, -1)
+	if position < 0 || position >= len(starts) {
+		return ""
 	}
-	if block.Type != "CERTIFICATE" {
+	end := len(cert)
+	if position+1 < len(starts) {
+		end = starts[position+1][0]
+	}
+
+	block, _ := pem.Decode([]byte(cert[starts[position][0]:end]))
+	if block == nil || block.Type != "CERTIFICATE" {
 		return ""
 	}
 
