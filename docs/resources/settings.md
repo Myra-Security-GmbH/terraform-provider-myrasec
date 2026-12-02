@@ -17,6 +17,40 @@ resource "myrasec_settings" "settings" {
 }
 ```
 
+### CSP nonce
+
+```hcl
+variable "csp_nonce_psk" {
+  type      = string
+  sensitive = true
+}
+
+# Turn the CSP nonce on for every subdomain of the domain
+resource "myrasec_settings" "general_domain" {
+  subdomain_name = "ALL-0000"
+  csp_nonce      = true
+  csp_nonce_psk  = var.csp_nonce_psk
+}
+
+# Inherits the PSK from the general domain and only sets the toggle
+resource "myrasec_settings" "www" {
+  subdomain_name = "www.example.com"
+  csp_nonce      = true
+}
+
+# Explicitly turned off for one subdomain
+resource "myrasec_settings" "static" {
+  subdomain_name = "static.example.com"
+  csp_nonce      = false
+}
+```
+
+* **Enable:** set `csp_nonce = true` where the PSK is set or inherited. The origin sends the PSK in its `Content-Security-Policy` header and in its nonce attributes.
+* **Rotate:** change only `csp_nonce_psk`; the plan shows a change of `csp_nonce_psk` and nothing else. Serve a policy without the PSK on the origin first, clear the cache, apply the new PSK, wait until the configuration is deployed and only then send the new PSK from the origin. A PSK that was ever delivered unchanged to a visitor must not be used again.
+* **Disable:** set `csp_nonce = false`, or remove `csp_nonce` and `csp_nonce_psk` from the configuration to inherit the values of the general domain again.
+
+An attribute that is not in the configuration is not sent to the API, so values inherited from the general domain are never stored on the subdomain. A value that is stored on the subdomain outside Terraform shows up in the plan after the next refresh and is removed on apply, like every other setting. The API refuses `csp_nonce = true` without an effective PSK, together with Caching 3.x or with a manual inject of the CSP nonce configuration, and the removal of a PSK that subdomains still use. Where the CSP nonce is not available for the account, the API answers `Unknown attribute`.
+
 ## Import example
 Importing existing settings requires the subdomain for the settings you want to import.
 ```hcl
@@ -47,6 +81,8 @@ The following arguments are supported:
 * `cdn` (Optional) Use subdomain as Content Delivery Node (CDN). Default `false`. **Deprecated.**
 * `client_max_body_size` (Optional) Sets the maximum allowed size of the client request body, specified in the “Content-Length” request header field. Maximum 5120MB. Default `10`.
 * `cookie_name` (Optional) This value is required when `balancing_method` is set to `cookie_based`.
+* `csp_nonce` (Optional) Replace the placeholder `csp_nonce_psk` in the `Content-Security-Policy` header and in the body of text responses over HTTPS with a new random nonce on every delivery. Only responses whose `Content-Security-Policy` header contains the placeholder are changed. Requires an effective `csp_nonce_psk`, set on the subdomain or inherited from the general domain. Not supported together with Caching 3.x.
+* `csp_nonce_psk` (Optional, Sensitive) The placeholder the origin sends instead of a nonce. It starts and ends with `!` and contains 8 to 126 lowercase letters, digits, `_`, `,` or `-` in between. Use a randomly generated value of at least 32 characters. Anyone who knows it can get a valid nonce for injected markup, so keep it secret; Terraform stores it in the state like every other setting.
 * `diffie_hellman_exchange` (Optional) The Diffie-Hellman key exchange parameter length. Valid values are: `1024`, `2048` or `4096`. Default `2048`.
 * `disable_forwarded_for` (Optional) Disable the forwarded for replacement.
 * `enable_origin_sni` (Optional) Enable or disable origin SNI. Default `true`.

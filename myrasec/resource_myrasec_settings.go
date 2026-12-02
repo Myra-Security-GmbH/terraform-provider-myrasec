@@ -170,6 +170,18 @@ func resourceMyrasecSettings() *schema.Resource {
 				Optional:    true,
 				Description: "Specifies the cookie name when balancing_method is cookie_based",
 			},
+			settingsCSPNonce: {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Description: "If true, the CDN replaces the placeholder csp_nonce_psk in the Content-Security-Policy header and in the response body with a new random nonce on every delivery. Only text responses over HTTPS whose Content-Security-Policy header contains the placeholder are changed. Requires an effective csp_nonce_psk on this level or inherited from the general domain. Not supported together with Caching 3.x.",
+			},
+			settingsCSPNoncePSK: {
+				Type:         schema.TypeString,
+				Optional:     true,
+				Sensitive:    true,
+				ValidateFunc: validateCSPNoncePSK,
+				Description:  "The placeholder the origin uses instead of a nonce. Format: `!` followed by 8 to 126 characters of a-z, 0-9, `_`, `,` or `-`, followed by `!`. Use a randomly generated value of at least 32 characters. Remove the attribute to inherit the value of the general domain.",
+			},
 			"diffie_hellman_exchange": {
 				Type:         schema.TypeInt,
 				Required:     false,
@@ -747,6 +759,9 @@ func buildSettings(d *schema.ResourceData, clean bool) (map[string]any, error) {
 		}
 		// Preserve an unmanaged certificate/key pair together.
 		if (name == settingsPrivateKey || name == settingsCertificate) && certificatePairUnmanaged(d, clean) {
+			continue
+		}
+		if isCSPNonceSetting(name) && cspNonceSettingOmitted(d, name, clean) {
 			continue
 		}
 		value, ok := d.GetOk(name)
