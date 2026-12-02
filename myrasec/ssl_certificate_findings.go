@@ -94,11 +94,16 @@ func (f sslCertificateFinding) diagnostic(severity diag.Severity, summary, messa
 
 // sslCertificateSaveErrorDiagnostics reports a rejected save with one error per blocking result of
 // the API, on the Terraform attribute it belongs to, followed by the warnings of the same check.
-// Other errors keep the plain error text.
+// Other errors keep the plain error text; an API error without violations keeps it too, followed
+// by its warnings.
 func sslCertificateSaveErrorDiagnostics(summary string, err error, sent []myrasec.SSLIntermediate) diag.Diagnostics {
 	var apiErr *myrasec.APIError
-	if !errors.As(err, &apiErr) || len(apiErr.Violations) == 0 {
+	if !errors.As(err, &apiErr) {
 		return diag.Diagnostics{{Severity: diag.Error, Summary: summary, Detail: formatError(err)}}
+	}
+	if len(apiErr.Violations) == 0 {
+		diags := diag.Diagnostics{{Severity: diag.Error, Summary: summary, Detail: formatError(err)}}
+		return append(diags, sslCertificateWarningDiagnostics("SSL certificate check warning", apiErr.Warnings, sent)...)
 	}
 
 	var diags diag.Diagnostics

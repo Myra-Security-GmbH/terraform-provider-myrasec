@@ -299,3 +299,26 @@ func TestLocateSSLCertificateFinding(t *testing.T) {
 		})
 	}
 }
+
+func TestSSLCertificateRejectedSaveWithoutViolationsKeepsItsWarnings(t *testing.T) {
+	const rejected = `{"error": true, "errorMessage": "The certificate could not be saved.", "data": [], "violationList": [], "warningList": [
+		{"propertyPath": "cert", "message": "The certificate is self-signed.", "code": "LEAF_SELF_SIGNED"}
+	]}`
+	client := domainTestClient(t, sslCertificateSaveHandler(t, http.MethodPost, "/domain/1/certificates", http.StatusOK, rejected))
+	d := newSSLCertificateResourceData(t)
+
+	diags := resourceMyrasecSSLCertificateCreate(context.Background(), d, client)
+
+	if len(diags) != 2 {
+		t.Fatalf("diagnostics = %v, want the error and the warning", diags)
+	}
+	if diags[0].Severity != diag.Error || !strings.Contains(diags[0].Detail, "The certificate could not be saved.") {
+		t.Errorf("error = %q, want the error message of the API", diags[0].Detail)
+	}
+	if diags[1].Severity != diag.Warning || diags[1].Detail != "certificate: The certificate is self-signed. [LEAF_SELF_SIGNED]" || !diags[1].AttributePath.Equals(cty.GetAttrPath("certificate")) {
+		t.Errorf("warning = %q on %v, want the self-signed warning on certificate", diags[1].Detail, diags[1].AttributePath)
+	}
+	if d.Id() != "" {
+		t.Errorf("a rejected create stored the ID %q", d.Id())
+	}
+}
