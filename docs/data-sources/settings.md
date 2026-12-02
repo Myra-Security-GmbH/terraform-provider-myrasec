@@ -43,7 +43,7 @@ The following arguments are supported:
 * `cdn` (Optional) Use subdomain as Content Delivery Node (CDN). Default `false`. **Deprecated.**
 * `client_max_body_size` (Optional) Sets the maximum allowed size of the client request body, specified in the “Content-Length” request header field. Maximum 5120MB. Default `10`.
 * `cookie_name` (Optional) This value is required when `balancing_method` is set to `cookie_based`.
-* `csp_nonce` (Computed) Replace the placeholder (`csp_nonce_psk`) in the `Content-Security-Policy` header and in the body of text responses with a new random nonce on every delivery. `false` when the feature is not enabled on the API.
+* `csp_nonce` (Computed) Whether the CDN replaces the placeholder (`csp_nonce_psk`) with a new random nonce on every delivery. Only text responses over HTTPS whose `Content-Security-Policy` header contains the placeholder are changed, in that header and in the body. Every other response is delivered unchanged, placeholder included. Not supported together with Caching 3.x (Brotli). `false` when the feature is not enabled on the API.
 * `csp_nonce_psk` (Computed, Sensitive) Returns `"<redacted>"` when a placeholder for the CSP nonce is set, otherwise `""` (also when the feature is not enabled on the API). Never returns the placeholder itself.
 * `diffie_hellman_exchange` (Optional) The Diffie-Hellman key exchange parameter length. Valid values are: `1024`, `2048` or `4096`. Default `2048`.
 * `disable_forwarded_for` (Optional) Disable the forwarded for replacement.

@@ -22,13 +22,15 @@ func resourceMyrasecTagSettings() *schema.Resource {
 		UpdateContext: resourceMyrasecTagSettingsUpdate,
 		DeleteContext: resourceMyrasecTagSettingsDelete,
 		Importer: &schema.ResourceImporter{
-			StateContext: schema.ImportStatePassthroughContext,
+			StateContext: resourceMyrasecTagSettingsImport,
 		},
 		Schema: map[string]*schema.Schema{
 			"tag_id": {
-				Type:        schema.TypeInt,
-				Required:    true,
-				Description: "The tagID for the settings",
+				Type:     schema.TypeInt,
+				Required: true,
+				// The settings of another tag are another object: the old tag has to be reset.
+				ForceNew:    true,
+				Description: "The tagID for the settings. A change replaces the resource.",
 			},
 			"access_log": {
 				Type:        schema.TypeBool,
@@ -541,7 +543,7 @@ func resourceMyrasecTagSettingsCreate(ctx context.Context, d *schema.ResourceDat
 	}
 
 	// A create has no prior state that tells which feature settings the tag stores.
-	current, err := client.ListTagSettingsMap(tag.ID)
+	current, err := client.ListTagSettingsMapContext(ctx, tag.ID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -565,6 +567,19 @@ func resourceMyrasecTagSettingsCreate(ctx context.Context, d *schema.ResourceDat
 	d.SetId(strconv.FormatInt(time.Now().Unix(), 10))
 
 	return resourceMyrasecTagSettingsRead(ctx, d, meta)
+}
+
+// resourceMyrasecTagSettingsImport takes the tag from the import ID. The read only knows the
+// tag from tag_id: without it the import would read no tag and the first plan would replace
+// the resource.
+func resourceMyrasecTagSettingsImport(ctx context.Context, d *schema.ResourceData, meta any) ([]*schema.ResourceData, error) {
+	ids, err := parseCompositeIntID(d.Id(), 1)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing the tag ID: [%s]", err.Error())
+	}
+	d.Set("tag_id", ids[0])
+
+	return []*schema.ResourceData{d}, nil
 }
 
 // resourceMyrasecTagSettingsRead ...
@@ -633,20 +648,6 @@ func resourceMyrasecTagSettingsUpdate(ctx context.Context, d *schema.ResourceDat
 	// in the state: the read only writes what the tag stores.
 	d.Partial(true)
 
-	// After a change of the tag the prior state describes another level.
-	if d.HasChange("tag_id") {
-		current, err := client.ListTagSettingsMap(tag.ID)
-		if err != nil {
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Error,
-				Summary:  "Error fetching tag settings",
-				Detail:   formatError(err),
-			})
-			return diags
-		}
-		resetStoredFeatureSettings(settings, settingsLevel(current, "settings"))
-	}
-
 	_, err = client.UpdateTagSettingsPartial(settings, tag.ID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -669,7 +670,7 @@ func resourceMyrasecTagSettingsDelete(ctx context.Context, d *schema.ResourceDat
 
 	var diags diag.Diagnostics
 
-	// The ID is a Unix timestamp after create and update, but whatever was passed after an
+	// The ID is a Unix timestamp after create and update, but the ID of the tag after an
 	// import. The destroy resets the settings of tag_id, so it does not parse the ID.
 	log.Printf("[INFO] Deleting tag settings: %v", d.Id())
 

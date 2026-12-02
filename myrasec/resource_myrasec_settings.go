@@ -37,6 +37,9 @@ func resourceMyrasecSettings() *schema.Resource {
 			"subdomain_name": {
 				Type:     schema.TypeString,
 				Required: true,
+				// The settings of another subdomain are another object: the old level has to
+				// be reset and the domain of the new one looked up.
+				ForceNew: true,
 				StateFunc: func(i any) string {
 					name := i.(string)
 					if myrasec.IsGeneralDomainName(name) {
@@ -44,10 +47,13 @@ func resourceMyrasecSettings() *schema.Resource {
 					}
 					return strings.ToLower(name)
 				},
+				// Another spelling of the same name must not replace the resource: the
+				// destroy would reset the settings that are in use. The state function
+				// leaves the case of ALL-<id> as it is, so the case is ignored here.
 				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
-					return myrasec.RemoveTrailingDot(old) == myrasec.RemoveTrailingDot(new)
+					return strings.EqualFold(myrasec.RemoveTrailingDot(old), myrasec.RemoveTrailingDot(new))
 				},
-				Description: "The Subdomain for the Settings.",
+				Description: "The Subdomain for the Settings. A change replaces the resource.",
 			},
 			"domain_id": {
 				Type:        schema.TypeInt,
@@ -600,7 +606,7 @@ func resourceMyrasecSettingsCreate(ctx context.Context, d *schema.ResourceData, 
 	}
 
 	// A create has no prior state that tells which feature settings the level stores.
-	current, err := client.ListSettingsFull(domainID, subDomainName, nil)
+	current, err := client.ListSettingsFullContext(ctx, domainID, subDomainName, nil)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -706,20 +712,6 @@ func resourceMyrasecSettingsUpdate(ctx context.Context, d *schema.ResourceData, 
 	// sets, available_attributes included: the SDK takes a set from the plan also when the
 	// update failed. The next refresh reads them back.
 	d.Partial(true)
-
-	// After a change of the subdomain the prior state describes another level.
-	if d.HasChange("subdomain_name") {
-		current, err := client.ListSettingsFull(domainID, subDomainName, nil)
-		if err != nil {
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Error,
-				Summary:  "Error fetching settings",
-				Detail:   formatError(err),
-			})
-			return diags
-		}
-		resetStoredFeatureSettings(settings, settingsLevel(current, "domain"))
-	}
 
 	_, err = client.UpdateSettingsPartial(settings, domainID, subDomainName)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"maps"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/go-cty/cty"
 	ctyjson "github.com/hashicorp/go-cty/cty/json"
@@ -24,17 +26,21 @@ import (
 var featureSettingNames = []string{"authorization_caching", "csp_nonce", "csp_nonce_psk", "ignore_jsessionid_cookie", "keep_image_metadata"}
 
 // featureSettingsAPI stands in for the settings routes of two levels: the general domain
-// level of domain 1 and tag 7 share one, the subdomain www.example.com and tag 8 the one a
-// resource can be moved to. It stores what a write sends and answers a read with the stored
-// values. With the features switched off it behaves like an API installation without them: a
-// read leaves the feature settings out and a write that names one is refused as a whole,
-// also when the value is null.
+// level of domain 1 and tag 7 share one, the subdomain www.example.net of domain 2 and tag 8
+// the one a resource is replaced on. It stores what a write sends and answers a read with the
+// stored values. With the features switched off it behaves like an API installation without
+// them: a read leaves the feature settings out and a write that names one is refused as a
+// whole, also when the value is null.
 type featureSettingsAPI struct {
 	t       *testing.T
 	enabled bool
 	level   map[string]any
-	moved   map[string]any
+	other   map[string]any
 	writes  []map[string]any
+	// readStatus answers the read of a level with this status when it is set.
+	readStatus int
+	// onRead runs before the read of a level is answered.
+	onRead func(r *http.Request)
 }
 
 func (a *featureSettingsAPI) visible(level map[string]any) map[string]any {
@@ -77,27 +83,42 @@ func (a *featureSettingsAPI) write(w http.ResponseWriter, r *http.Request, level
 
 func (a *featureSettingsAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings") {
+		if a.onRead != nil {
+			a.onRead(r)
+		}
+		if a.readStatus != 0 {
+			accessError(w, a.readStatus, "refused")
+			return
+		}
+	}
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/domain/1/ALL-1/settings":
 		_ = json.NewEncoder(w).Encode(map[string]any{"domain": a.visible(a.level), "parent": map[string]any{}})
 	case r.Method == http.MethodPost && r.URL.Path == "/domain/1/ALL-1/settings":
 		a.write(w, r, a.level)
-	case r.Method == http.MethodGet && r.URL.Path == "/domain/1/www.example.com/settings":
-		_ = json.NewEncoder(w).Encode(map[string]any{"domain": a.visible(a.moved), "parent": map[string]any{}})
-	case r.Method == http.MethodPost && r.URL.Path == "/domain/1/www.example.com/settings":
-		a.write(w, r, a.moved)
+	case r.Method == http.MethodGet && r.URL.Path == "/domain/2/www.example.net/settings":
+		_ = json.NewEncoder(w).Encode(map[string]any{"domain": a.visible(a.other), "parent": map[string]any{}})
+	case r.Method == http.MethodPost && r.URL.Path == "/domain/2/www.example.net/settings":
+		a.write(w, r, a.other)
+	// The lookup of the domain of a subdomain name. There is no route for www.example.net
+	// below domain 1: a write under the domain of the old level fails the test.
+	case r.Method == http.MethodGet && (r.URL.Path == "/subdomains" || r.URL.Path == "/domain/2/subdomains"):
+		accessResponse(w, []any{map[string]any{"id": 2, "label": "www.example.net", "value": "www.example.net.", "domainName": "example.net"}})
+	case r.Method == http.MethodGet && r.URL.Path == "/domains":
+		accessResponse(w, []any{map[string]any{"id": 2, "name": "example.net"}})
 	case r.Method == http.MethodGet && r.URL.Path == "/tags/7":
 		accessResponse(w, []any{map[string]any{"id": 7, "name": "settings", "type": "CONFIG", "assignments": []any{}}})
 	case r.Method == http.MethodGet && r.URL.Path == "/tags/8":
-		accessResponse(w, []any{map[string]any{"id": 8, "name": "moved", "type": "CONFIG", "assignments": []any{}}})
+		accessResponse(w, []any{map[string]any{"id": 8, "name": "other", "type": "CONFIG", "assignments": []any{}}})
 	case r.Method == http.MethodGet && r.URL.Path == "/tag/7/settings":
 		_ = json.NewEncoder(w).Encode(map[string]any{"settings": a.visible(a.level), "default_values": map[string]any{}})
 	case r.Method == http.MethodPut && r.URL.Path == "/tag/7/settings":
 		a.write(w, r, a.level)
 	case r.Method == http.MethodGet && r.URL.Path == "/tag/8/settings":
-		_ = json.NewEncoder(w).Encode(map[string]any{"settings": a.visible(a.moved), "default_values": map[string]any{}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"settings": a.visible(a.other), "default_values": map[string]any{}})
 	case r.Method == http.MethodPut && r.URL.Path == "/tag/8/settings":
-		a.write(w, r, a.moved)
+		a.write(w, r, a.other)
 	default:
 		a.t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		http.NotFound(w, r)
@@ -195,16 +216,19 @@ func (run *featureSettingsRun) destroy() {
 
 type featureSettingsVariant struct {
 	name     string
+	typeName string
 	resource func() *schema.Resource
-	base     map[string]any
-	// moved names the second level of the API.
-	moved map[string]any
+	// key is the attribute that names the level, base holds it for the first level of the
+	// API and other for the second one.
+	key   string
+	base  map[string]any
+	other map[string]any
 }
 
 func featureSettingsVariants() []featureSettingsVariant {
 	return []featureSettingsVariant{
-		{"subdomain", resourceMyrasecSettings, map[string]any{"subdomain_name": "ALL-1"}, map[string]any{"subdomain_name": "www.example.com"}},
-		{"tag", resourceMyrasecTagSettings, map[string]any{"tag_id": 7}, map[string]any{"tag_id": 8}},
+		{"subdomain", "myrasec_settings", resourceMyrasecSettings, "subdomain_name", map[string]any{"subdomain_name": "ALL-1"}, map[string]any{"subdomain_name": "www.example.net"}},
+		{"tag", "myrasec_tag_settings", resourceMyrasecTagSettings, "tag_id", map[string]any{"tag_id": 7}, map[string]any{"tag_id": 8}},
 	}
 }
 
@@ -385,37 +409,237 @@ func TestFeatureSettingsLifecycle(t *testing.T) {
 	}
 }
 
-// TestFeatureSettingsMovedLevel covers a change of subdomain_name or tag_id. It is an update
-// that writes to another level while the prior state describes the old one. So the update
-// reads the new level: it resets what that level stores and names nothing else.
-func TestFeatureSettingsMovedLevel(t *testing.T) {
+// TestFeatureSettingsReplacedLevel covers a change of subdomain_name or tag_id over the
+// provider protocol. The settings of another subdomain or tag are another object, so the
+// plan replaces the resource. The destroy resets the old level. The create has no prior
+// state: it looks up the domain of the new name, resets what the new level stores and names
+// nothing else.
+func TestFeatureSettingsReplacedLevel(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		for _, v := range featureSettingsVariants() {
 			t.Run(v.name+map[bool]string{true: "/features on", false: "/features off"}[enabled], func(t *testing.T) {
-				api := &featureSettingsAPI{t: t, enabled: enabled, level: map[string]any{}, moved: map[string]any{"csp_nonce": true}}
-				run := newFeatureSettingsRun(t, v, api)
-				if enabled {
-					// Stored on the old level only: the prior state lists it.
-					run.config["authorization_caching"] = true
-				}
-				run.applied()
+				api := &featureSettingsAPI{t: t, enabled: enabled, level: map[string]any{}, other: map[string]any{"csp_nonce": true}}
+				p := newProtocolResource(t, v.typeName, domainTestClient(t, api))
 
-				delete(run.config, "authorization_caching")
-				maps.Copy(run.config, v.moved)
-				run.applied()
+				values := maps.Clone(v.base)
+				values["only_https"] = true
+				if enabled {
+					// Stored on the old level only.
+					values["authorization_caching"] = true
+				}
+				none := tftypes.NewValue(p.schema.ValueType(), nil)
+				config := p.object(values)
+				state := p.apply(none, p.plan(none, config), config)
+
+				delete(values, "authorization_caching")
+				maps.Copy(values, v.other)
+				config = p.object(values)
+				resp, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+					TypeName: p.name, PriorState: p.encode(state), ProposedNewState: p.encode(p.proposed(state, config)), Config: p.encode(config), PriorPrivate: p.private,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.decode("plan", resp.PlannedState, resp.Diagnostics)
+				replaced := false
+				for _, path := range resp.RequiresReplace {
+					replaced = replaced || strings.Contains(path.String(), v.key)
+				}
+				if !replaced {
+					t.Fatalf("the plan does not replace the resource because of %s: %v", v.key, resp.RequiresReplace)
+				}
+
+				// Terraform destroys the old object and plans the new one without a prior state.
+				if destroyed := p.apply(state, none, none); !destroyed.IsNull() {
+					t.Errorf("the destroy left a state: %s", destroyed)
+				}
+				if len(api.level) != 0 {
+					t.Errorf("the old level still stores %v", api.level)
+				}
+				state = p.apply(none, p.plan(none, config), config)
 
 				want, level := []string{}, map[string]any{"only_https": true, "csp_nonce": true}
 				if enabled {
 					want, level = []string{"csp_nonce"}, map[string]any{"only_https": true}
 				}
 				if named := namedFeatureSettings(api.lastWrite()); !slices.Equal(named, want) {
-					t.Errorf("the update names %v, want %v", named, want)
+					t.Errorf("the create names %v, want %v", named, want)
 				}
-				if !reflect.DeepEqual(api.moved, level) {
-					t.Errorf("the new level stores %v, want %v", api.moved, level)
+				if !reflect.DeepEqual(api.other, level) {
+					t.Errorf("the new level stores %v, want %v", api.other, level)
+				}
+				if len(api.level) != 0 {
+					t.Errorf("the create wrote to the old level: %v", api.level)
+				}
+				if names := p.changed(state, p.plan(state, config)); len(names) != 0 {
+					t.Errorf("the plan after the replacement still changes %v", names)
 				}
 			})
 		}
+	}
+}
+
+// TestSettingsLevelSpelling covers another spelling of the level a settings resource is on:
+// a trailing dot and another case name the same subdomain. Such a change must not replace
+// the resource, the destroy would reset the settings that are in use.
+func TestSettingsLevelSpelling(t *testing.T) {
+	for _, tc := range []struct{ name, stored, spelled string }{
+		{"general domain", "ALL-1", "all-1."},
+		{"subdomain", "www.example.net", "WWW.Example.net."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &featureSettingsAPI{t: t, level: map[string]any{}, other: map[string]any{}}
+			p := newProtocolResource(t, "myrasec_settings", domainTestClient(t, api))
+
+			none := tftypes.NewValue(p.schema.ValueType(), nil)
+			config := p.object(map[string]any{"subdomain_name": tc.stored, "only_https": true})
+			state := p.apply(none, p.plan(none, config), config)
+			written := len(api.writes)
+
+			// plan fails the test when the resource is replaced.
+			config = p.object(map[string]any{"subdomain_name": tc.spelled, "only_https": true})
+			planned := p.plan(state, config)
+			if names := p.changed(state, planned); len(names) != 0 {
+				t.Errorf("the plan for %q changes %v", tc.spelled, names)
+			}
+			if got := valueText(t, p.attributes(planned)["subdomain_name"]); got != tc.stored {
+				t.Errorf("subdomain_name in the plan = %q, want %q", got, tc.stored)
+			}
+			if len(api.writes) != written {
+				t.Errorf("the plan wrote to the API: %v", api.writes[written:])
+			}
+		})
+	}
+}
+
+// TestSettingsImportKeepsTheLevel covers the plan after an import. The import has to fill
+// the attribute that names the level: with another value in the state the first plan would
+// replace the resource and the destroy would reset the imported settings.
+func TestSettingsImportKeepsTheLevel(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		typeName string
+		id       string
+		key      string
+		level    any
+	}{
+		{"subdomain", "myrasec_settings", "ALL-1", "subdomain_name", "ALL-1"},
+		{"tag", "myrasec_tag_settings", "7", "tag_id", 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &featureSettingsAPI{t: t, enabled: true, level: map[string]any{"only_https": true, "authorization_caching": true}}
+			p := newProtocolResource(t, tc.typeName, domainTestClient(t, api))
+
+			resp, err := p.server.ImportResourceState(context.Background(), &tfprotov5.ImportResourceStateRequest{TypeName: p.name, ID: tc.id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(resp.ImportedResources) != 1 {
+				t.Fatalf("the import returned %d resources: %v", len(resp.ImportedResources), resp.Diagnostics)
+			}
+			p.private = resp.ImportedResources[0].Private
+			state := p.read(p.decode("import", resp.ImportedResources[0].State, resp.Diagnostics))
+
+			// plan fails the test when the resource is replaced.
+			config := p.object(map[string]any{tc.key: tc.level, "only_https": true, "authorization_caching": true})
+			if names := p.changed(state, p.plan(state, config)); len(names) != 0 {
+				t.Errorf("the plan after the import changes %v", names)
+			}
+			if len(api.writes) != 0 {
+				t.Errorf("the import wrote to the API: %v", api.writes)
+			}
+		})
+	}
+}
+
+// TestTagSettingsImportID covers import IDs that name no tag. The read knows the tag only
+// from tag_id, so the import refuses what it cannot take the tag from.
+func TestTagSettingsImportID(t *testing.T) {
+	for _, id := range []string{"settings", "0", "-7", "+7", " 7", "7:1", "7.0"} {
+		api := &featureSettingsAPI{t: t, level: map[string]any{}}
+		p := newProtocolResource(t, "myrasec_tag_settings", domainTestClient(t, api))
+
+		resp, err := p.server.ImportResourceState(context.Background(), &tfprotov5.ImportResourceStateRequest{TypeName: p.name, ID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused := false
+		for _, diagnostic := range resp.Diagnostics {
+			refused = refused || (diagnostic.Severity == tfprotov5.DiagnosticSeverityError && strings.Contains(diagnostic.Summary+diagnostic.Detail, "error parsing the tag ID"))
+		}
+		if !refused || len(resp.ImportedResources) != 0 {
+			t.Errorf("the import ID %q was not refused: %v", id, resp.Diagnostics)
+		}
+	}
+}
+
+// TestFeatureSettingsCreateReadFails covers the read a create starts with when the API
+// refuses it or fails. The create reports it, writes nothing and stores no resource: a write
+// that does not know what the level stores would leave its feature settings behind.
+func TestFeatureSettingsCreateReadFails(t *testing.T) {
+	for _, v := range featureSettingsVariants() {
+		for _, status := range []int{http.StatusForbidden, http.StatusInternalServerError} {
+			t.Run(fmt.Sprintf("%s/%d", v.name, status), func(t *testing.T) {
+				api := &featureSettingsAPI{t: t, enabled: true, level: map[string]any{"csp_nonce": true}, readStatus: status}
+				run := newFeatureSettingsRun(t, v, api)
+
+				diags := run.apply()
+				if !diags.HasError() {
+					t.Fatal("the create succeeded although the read of the level failed")
+				}
+				if summary := diags[0].Summary; !strings.HasPrefix(summary, "Error fetching") || !strings.Contains(summary, "settings") {
+					t.Errorf("the error is not the one of the read: %s: %s", summary, diags[0].Detail)
+				}
+				if len(api.writes) != 0 {
+					t.Errorf("the create wrote without the read: %v", api.writes)
+				}
+				if run.state != nil && run.state.ID != "" {
+					t.Errorf("the failed create stored the resource %s", run.state.ID)
+				}
+				if !reflect.DeepEqual(api.level, map[string]any{"csp_nonce": true}) {
+					t.Errorf("the level changed: %v", api.level)
+				}
+			})
+		}
+	}
+}
+
+// TestFeatureSettingsCreateReadCancelled covers a run that is cancelled while the create
+// reads the level. The API holds its answer until the provider has given up the request, so a
+// read that does not follow the context of the run never returns here in time.
+func TestFeatureSettingsCreateReadCancelled(t *testing.T) {
+	for _, v := range featureSettingsVariants() {
+		t.Run(v.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			api := &featureSettingsAPI{t: t, enabled: true, level: map[string]any{"csp_nonce": true}}
+			reads := 0
+			api.onRead = func(r *http.Request) {
+				reads++
+				cancel()
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Error("the read was not given up when the run was cancelled")
+				}
+			}
+			run := newFeatureSettingsRun(t, v, api)
+
+			state, diags := run.r.Apply(ctx, run.state, run.plan(), run.meta)
+			if !diags.HasError() || !strings.Contains(diags[0].Detail, context.Canceled.Error()) {
+				t.Fatalf("the create did not end with the cancelled run: %v", diags)
+			}
+			if reads != 1 {
+				t.Errorf("reads of the level = %d, want 1", reads)
+			}
+			if len(api.writes) != 0 {
+				t.Errorf("the cancelled create wrote: %v", api.writes)
+			}
+			if state != nil && state.ID != "" {
+				t.Errorf("the cancelled create stored the resource %s", state.ID)
+			}
+		})
 	}
 }
 
@@ -532,6 +756,13 @@ func TestFeatureSettingsPayload(t *testing.T) {
 				// Every other setting is still named, as null when it is not configured.
 				if value, named := payload["image_optimization"]; !named || value != nil {
 					t.Errorf("image_optimization = %#v (named %t), want null", value, named)
+				}
+				// The one exception is the certificate and key pair: nothing here configures
+				// or stores it, so the resource does not manage it and leaves it out.
+				for _, name := range []string{settingsCertificate, settingsPrivateKey} {
+					if value, named := payload[name]; named {
+						t.Errorf("%s = %#v, want it left out", name, value)
+					}
 				}
 			})
 		}
@@ -676,6 +907,7 @@ func TestFeatureSettingsRefresh(t *testing.T) {
 // TestFeatureSettingsDataSources checks that both settings data sources expose the feature
 // settings and that an answer without them reads as the zero values. The placeholder is
 // never handed out: Terraform does not treat a value nested in a computed list as sensitive.
+// An empty placeholder is no placeholder and must not read as a redacted one.
 func TestFeatureSettingsDataSources(t *testing.T) {
 	stored := map[string]any{
 		"authorization_caching":    true,
@@ -684,7 +916,9 @@ func TestFeatureSettingsDataSources(t *testing.T) {
 		"ignore_jsessionid_cookie": true,
 		"keep_image_metadata":      []any{"exif", "xmp"},
 	}
-	for _, settings := range []map[string]any{stored, {}} {
+	emptied := maps.Clone(stored)
+	emptied["csp_nonce_psk"] = ""
+	for _, settings := range []map[string]any{stored, emptied, {}} {
 		client := domainTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
@@ -718,9 +952,15 @@ func TestFeatureSettingsDataSources(t *testing.T) {
 					t.Errorf("%s: %s = %#v, want %t", tc.name, name, got, isStored)
 				}
 			}
-			wantPSK := map[bool]string{true: redactedPrivateKey, false: ""}[isStored]
+			wantPSK := ""
+			if placeholder, _ := settings["csp_nonce_psk"].(string); placeholder != "" {
+				wantPSK = redactedPrivateKey
+			}
 			if got := d.Get("settings.0.csp_nonce_psk"); got != wantPSK {
 				t.Errorf("%s: csp_nonce_psk = %#v, want %q", tc.name, got, wantPSK)
+			}
+			if got := d.State().Attributes["settings.0.csp_nonce_psk"]; got != wantPSK {
+				t.Errorf("%s: csp_nonce_psk in the state = %#v, want %q", tc.name, got, wantPSK)
 			}
 			for name, value := range d.State().Attributes {
 				if strings.Contains(value, "placeholder-1") {

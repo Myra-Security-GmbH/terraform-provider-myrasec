@@ -17,9 +17,11 @@ const featureSettingsNote = " Only available when the feature is enabled on the 
 // featureSettingsSchema returns the settings of features that are not enabled on every API
 // installation, for both settings resources. Where a feature is off, the API leaves its
 // setting out of every answer and refuses a request that names it, also with the value null.
-// Every other setting that is not configured is sent as null to restore inheritance. These
-// are not: they are only sent when they are configured or when the level stores a value that
-// has to be removed (see dropUnstoredFeatureResets and resetStoredFeatureSettings).
+// Every other setting that is not configured is sent as null to restore inheritance, apart
+// from a certificate and key pair the resource does not manage (see certificatePairUnmanaged).
+// The settings here are not: they are only sent when they are configured or when the level
+// stores a value that has to be removed (see dropUnstoredFeatureResets and
+// resetStoredFeatureSettings).
 func featureSettingsSchema() map[string]*schema.Schema {
 	return map[string]*schema.Schema{
 		"authorization_caching": {
@@ -32,7 +34,7 @@ func featureSettingsSchema() map[string]*schema.Schema {
 			Type:        schema.TypeBool,
 			Required:    false,
 			Optional:    true,
-			Description: "Replace the placeholder (csp_nonce_psk) in the Content-Security-Policy header and in the body of text responses with a new random nonce on every delivery. Requires a csp_nonce_psk on this or an inherited level." + featureSettingsNote,
+			Description: "Replace the placeholder (csp_nonce_psk) with a new random nonce on every delivery. Only text responses over HTTPS whose Content-Security-Policy header contains the placeholder are changed, in that header and in the body. Every other response is delivered unchanged, placeholder included. Requires a csp_nonce_psk on this or an inherited level. Not supported together with Caching 3.x (Brotli)." + featureSettingsNote,
 		},
 		settingsCSPNoncePSK: {
 			Sensitive:    true,
@@ -40,7 +42,7 @@ func featureSettingsSchema() map[string]*schema.Schema {
 			Required:     false,
 			Optional:     true,
 			ValidateFunc: validateCSPNoncePSK,
-			Description:  "The placeholder the origin sends instead of a nonce: \"!\", 8 to 126 characters of a-z, 0-9, \"_\", \",\" or \"-\", \"!\". Whoever knows it can make the CDN insert a valid nonce. The API returns it on read, so it is stored in the Terraform state." + featureSettingsNote,
+			Description:  "The placeholder the origin sends instead of a nonce: \"!\", 8 to 126 characters of a-z, 0-9, \"_\", \",\" or \"-\", \"!\". Use at least 32 random characters. Whoever knows it can make the CDN insert a valid nonce: replace a placeholder that reached a visitor unchanged and never use it again. The API returns it on read, so it is stored in the Terraform state." + featureSettingsNote,
 		},
 		"ignore_jsessionid_cookie": {
 			Type:        schema.TypeBool,
@@ -65,9 +67,8 @@ var keepImageMetadataValues = []string{"exif", "icc", "xmp"}
 
 // dropUnstoredFeatureResets removes the feature settings the payload would reset although
 // the level does not store them. The available_attributes of the prior state list what the
-// last read found on the level, so a value that was stored is still reset. A create and an
-// update that moves the resource to another level have no prior state of their level and
-// are completed by resetStoredFeatureSettings.
+// last read found on the level, so a value that was stored is still reset. A create has no
+// prior state of its level and is completed by resetStoredFeatureSettings.
 func dropUnstoredFeatureResets(d *schema.ResourceData, payload map[string]any) {
 	prior, _ := d.GetChange("available_attributes")
 	stored, _ := prior.(*schema.Set)
@@ -83,9 +84,8 @@ func dropUnstoredFeatureResets(d *schema.ResourceData, payload map[string]any) {
 }
 
 // resetStoredFeatureSettings makes the payload reset exactly the feature settings the level
-// stores and the configuration does not name. A create and an update that moves the resource
-// to another level use it with the level they read before the write, so they replace these
-// settings like all others.
+// stores and the configuration does not name. A create uses it with the level it read before
+// the write, so it replaces these settings like all others.
 func resetStoredFeatureSettings(payload map[string]any, level map[string]any) {
 	for name := range featureSettingsSchema() {
 		if value, sent := payload[name]; sent && value != nil {
