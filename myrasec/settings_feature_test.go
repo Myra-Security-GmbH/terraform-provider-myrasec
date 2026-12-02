@@ -14,6 +14,8 @@ import (
 
 	"github.com/hashicorp/go-cty/cty"
 	ctyjson "github.com/hashicorp/go-cty/cty/json"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
@@ -730,5 +732,90 @@ func TestFeatureSettingsDataSources(t *testing.T) {
 				t.Errorf("%s: keep_image_metadata = %v", tc.name, metadata.List())
 			}
 		}
+	}
+}
+
+// TestFeatureSettingsRefusedUpdateOverTheProtocol runs a refused update the way Terraform
+// does. The other tests call the functions of the resource and do not see what the SDK does
+// with the state afterwards: it takes every set from the plan also when the update failed,
+// available_attributes included. So only the settings that are no set keep their value.
+// The refresh before the next plan rebuilds available_attributes. Once the refused settings
+// left the configuration the next request names none of them.
+func TestFeatureSettingsRefusedUpdateOverTheProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resource string
+		level    map[string]any
+		// replanned names the changes of the plan after the refresh. The read of the tag
+		// settings only writes what the tag stores, so the refused set stays in its state.
+		replanned []string
+	}{
+		{"subdomain", "myrasec_settings", map[string]any{"subdomain_name": "ALL-1"}, []string{"authorization_caching", "keep_image_metadata", "only_https"}},
+		{"tag", "myrasec_tag_settings", map[string]any{"tag_id": 7}, []string{"authorization_caching", "only_https"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &featureSettingsAPI{t: t, level: map[string]any{}}
+			p := newProtocolResource(t, tc.resource, domainTestClient(t, api))
+
+			values := maps.Clone(tc.level)
+			values["only_https"] = true
+			none := tftypes.NewValue(p.schema.ValueType(), nil)
+			config := p.object(values)
+			state := p.apply(none, p.plan(none, config), config)
+
+			// The API has the features switched off and refuses the whole request.
+			values["only_https"] = false
+			values["authorization_caching"] = true
+			values["keep_image_metadata"] = []tftypes.Value{tftypes.NewValue(tftypes.String, "exif")}
+			config = p.object(values)
+			resp, err := p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+				TypeName: p.name, PriorState: p.encode(state), PlannedState: p.encode(p.plan(state, config)), Config: p.encode(config), PlannedPrivate: p.private,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			refused := false
+			for _, diagnostic := range resp.Diagnostics {
+				refused = refused || (diagnostic.Severity == tfprotov5.DiagnosticSeverityError && strings.Contains(diagnostic.Detail, "Unknown attribute"))
+			}
+			if !refused {
+				t.Fatalf("expected the refusal of the API, got %v", resp.Diagnostics)
+			}
+			state, err = resp.NewState.Unmarshal(p.schema.ValueType())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.private = resp.Private
+
+			stored := p.attributes(state)
+			if got := valueText(t, stored["only_https"]); got != "true" {
+				t.Errorf("only_https after the refused update = %s, want the value before it", got)
+			}
+			if got := valueText(t, stored["authorization_caching"]); got == "true" {
+				t.Error("the refused authorization_caching reached the state")
+			}
+
+			state = p.read(state)
+			changed := p.changed(state, p.plan(state, config))
+			for _, name := range tc.replanned {
+				if !slices.Contains(changed, name) {
+					t.Errorf("the plan after the refused update does not change %s: %v", name, changed)
+				}
+			}
+
+			delete(values, "authorization_caching")
+			delete(values, "keep_image_metadata")
+			config = p.object(values)
+			state = p.apply(state, p.plan(state, config), config)
+			if named := namedFeatureSettings(api.lastWrite()); len(named) != 0 {
+				t.Errorf("the request after the refused update names %v", named)
+			}
+			if api.level["only_https"] != false {
+				t.Errorf("only_https on the level = %v, want false", api.level["only_https"])
+			}
+			if names := p.changed(state, p.plan(state, config)); len(names) != 0 {
+				t.Errorf("the plan after the apply still changes %v", names)
+			}
+		})
 	}
 }

@@ -701,8 +701,10 @@ func resourceMyrasecSettingsUpdate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
-	// A refused update must leave the state as it was: with the planned values in it the
-	// next plan would be empty although the API holds none of them.
+	// A refused update must not store the planned values: with them in the state the next
+	// plan would be empty although the API holds none of them. That does not cover the
+	// sets, available_attributes included: the SDK takes a set from the plan also when the
+	// update failed. The next refresh reads them back.
 	d.Partial(true)
 
 	// After a change of the subdomain the prior state describes another level.
