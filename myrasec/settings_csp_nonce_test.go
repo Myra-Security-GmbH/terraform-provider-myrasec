@@ -398,3 +398,143 @@ func TestSettingsDataSourceCSPNonce(t *testing.T) {
 		})
 	}
 }
+
+func TestSetTagSettingsDataSkipsSubdomainOnlySettings(t *testing.T) {
+	d := resourceMyrasecTagSettings().Data(&terraform.InstanceState{ID: "1"})
+	response := map[string]any{"settings": map[string]any{"only_https": true, settingsCSPNonce: true, settingsCSPNoncePSK: "!vectors,valid-example-0002!"}}
+	setTagSettingsData(d, &response, 1)
+	tracked := d.Get("available_attributes").(*schema.Set)
+	if !tracked.Contains("only_https") {
+		t.Errorf("available_attributes = %v, want only_https", tracked.List())
+	}
+	for _, name := range []string{settingsCSPNonce, settingsCSPNoncePSK} {
+		if tracked.Contains(name) {
+			t.Errorf("available_attributes tracks %s, which the tag settings resource has no attribute for", name)
+		}
+	}
+}
+
+type cspNonceSettingsServer struct {
+	t      *testing.T
+	domain map[string]any
+	parent map[string]any
+	writes []map[string]any
+}
+
+func (s *cspNonceSettingsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path != "/domain/1/ALL-1/settings" {
+		s.t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		http.NotFound(w, r)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		_ = json.NewEncoder(w).Encode(map[string]any{"domain": s.domain, "parent": s.parent})
+	case http.MethodPost:
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			s.t.Errorf("update body: %v", err)
+		}
+		s.writes = append(s.writes, body)
+		for name, value := range body {
+			if value == nil {
+				delete(s.domain, name)
+			} else {
+				s.domain[name] = value
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": false, "data": []any{map[string]any{}}})
+	default:
+		s.t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		http.NotFound(w, r)
+	}
+}
+
+func TestSettingsCSPNonceImportUpdateDestroy(t *testing.T) {
+	const psk = "!vectors,valid-example-0002!"
+	tests := []struct {
+		name     string
+		domain   map[string]any
+		explicit bool
+	}{
+		{"explicit values on the level", map[string]any{"only_https": true, settingsCSPNonce: true, settingsCSPNoncePSK: psk}, true},
+		{"inherited values only", map[string]any{"only_https": true}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := &cspNonceSettingsServer{t: t, domain: tt.domain, parent: map[string]any{settingsCSPNonce: true, settingsCSPNoncePSK: psk}}
+			client := domainTestClient(t, srv)
+			r := resourceMyrasecSettings()
+			ctx := context.Background()
+
+			imported := r.Data(&terraform.InstanceState{ID: "ALL-1"})
+			if diags := resourceMyrasecSettingsRead(ctx, imported, client); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if got := imported.Get("available_attributes").(*schema.Set).Contains(settingsCSPNoncePSK); got != tt.explicit {
+				t.Fatalf("imported available_attributes tracks the PSK = %v, want %v", got, tt.explicit)
+			}
+			cleanPayload, err := buildSettings(imported, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{settingsCSPNonce, settingsCSPNoncePSK} {
+				if value, ok := cleanPayload[name]; ok != tt.explicit || value != nil {
+					t.Errorf("destroy right after the import sends %s = %#v (present %v), want present %v as null", name, value, ok, tt.explicit)
+				}
+			}
+
+			config := map[string]any{"subdomain_name": "ALL-1", "only_https": true}
+			state := imported.State()
+			rawBytes, _ := json.Marshal(config)
+			var raw ctyjson.SimpleJSONValue
+			if err := raw.UnmarshalJSON(rawBytes); err != nil {
+				t.Fatal(err)
+			}
+			value, err := r.CoreConfigSchema().CoerceValue(raw.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.RawConfig = value
+			diff, err := r.Diff(ctx, state, terraform.NewResourceConfigRaw(config), client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff != nil && !diff.Empty() {
+				var diags diag.Diagnostics
+				state, diags = r.Apply(ctx, state, diff, client)
+				if diags.HasError() {
+					t.Fatal(diags)
+				}
+			}
+			if tt.explicit {
+				if len(srv.writes) != 1 {
+					t.Fatalf("updates = %d, want 1", len(srv.writes))
+				}
+				for _, name := range []string{settingsCSPNonce, settingsCSPNoncePSK} {
+					if value, ok := srv.writes[0][name]; !ok || value != nil {
+						t.Errorf("update after removal sends %s = %#v (present %v), want null", name, value, ok)
+					}
+				}
+			} else if len(srv.writes) != 0 {
+				t.Fatalf("inherited values planned an update: %#v", srv.writes)
+			}
+
+			srv.domain[settingsCSPNonce] = true
+			state.RawConfig = cty.NullVal(r.CoreConfigSchema().ImpliedType())
+			writes := len(srv.writes)
+			if _, diags := r.Apply(ctx, state, &terraform.InstanceDiff{Destroy: true}, client); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if len(srv.writes) != writes+1 {
+				t.Fatalf("destroy writes = %d, want 1", len(srv.writes)-writes)
+			}
+			for _, name := range []string{settingsCSPNonce, settingsCSPNoncePSK} {
+				if _, ok := srv.writes[writes][name]; ok {
+					t.Errorf("destroy of untracked settings sends %s", name)
+				}
+			}
+		})
+	}
+}

@@ -732,7 +732,7 @@ func setTagSettingsData(d *schema.ResourceData, settingsData any, tagId int) {
 
 	settings, _ := settingsData.(*map[string]any)
 
-	resource := resourceMyrasecSettings().Schema
+	resource := resourceMyrasecTagSettings().Schema
 	availableAttributes := privateKeyAvailableAttributes(d)
 	for k, v := range (*settings)["settings"].(map[string]any) {
 		if k == settingsPrivateKey || (k == settingsCertificate && !trackCertificate) {
