@@ -104,22 +104,18 @@ func resourceMyrasecDNSRecord() *schema.Resource {
 				Description: "The alternative CNAME in the DNSSEC-signed zone that points to the record. Empty when no signed alias exists.",
 			},
 			"active": {
-				Type:     schema.TypeBool,
-				Optional: true,
-				Default:  true,
-				DiffSuppressFunc: func(k string, old string, new string, d *schema.ResourceData) bool {
-					rt, ok := d.GetOk("record_type")
-					if !ok {
-						return false
-					}
-
-					if StringInSlice(rt.(string), []string{"A", "AAAA", "CNAME"}) {
-						return false
-					}
-
-					return true
-				},
-				Description: "Define wether this subdomain should be protected by Myra or not.",
+				Type:             schema.TypeBool,
+				Optional:         true,
+				Default:          true,
+				DiffSuppressFunc: suppressUnlessProxiedRecordType,
+				Description:      "Define wether this subdomain should be protected by Myra or not.",
+			},
+			"paused": {
+				Type:             schema.TypeBool,
+				Optional:         true,
+				Computed:         true,
+				DiffSuppressFunc: suppressUnlessProxiedRecordType,
+				Description:      "Define whether the subdomain of this DNS record is paused. Only used for `A`, `AAAA` and `CNAME` records. Without the attribute the record keeps the value it has.",
 			},
 			"enabled": {
 				Type:        schema.TypeBool,
@@ -268,6 +264,20 @@ func resourceMyrasecDNSRecord() *schema.Resource {
 			customdiff.ComputedIf("alternative_cname_dnssec", nameChanged),
 		),
 	}
+}
+
+// proxiedRecordTypes are the record types the API keeps the active and the paused flag for
+var proxiedRecordTypes = []string{"A", "AAAA", "CNAME"}
+
+// suppressUnlessProxiedRecordType drops the change of an attribute the API only keeps for
+// A, AAAA and CNAME records when the record has another type
+func suppressUnlessProxiedRecordType(k string, old string, new string, d *schema.ResourceData) bool {
+	rt, ok := d.GetOk("record_type")
+	if !ok {
+		return false
+	}
+
+	return !StringInSlice(rt.(string), proxiedRecordTypes)
 }
 
 // dnsRecordNamesEqual reports whether two record names address the same record, ignoring case,
@@ -616,6 +626,12 @@ func buildDNSRecord(d *schema.ResourceData) (*myrasec.DNSRecord, error) {
 		IdentificationNumber: d.Get("identificationnumber").(int),
 	}
 
+	// The API stores the flag for every record type and reports it for these types only.
+	// Sending it for another type would store a value nobody can read or reset.
+	if StringInSlice(record.RecordType, proxiedRecordTypes) {
+		record.Paused = d.Get("paused").(bool)
+	}
+
 	if d.Get("record_id").(int) > 0 {
 		record.ID = d.Get("record_id").(int)
 	} else {
@@ -729,6 +745,7 @@ func setDNSRecordData(d *schema.ResourceData, record *myrasec.DNSRecord, domainN
 	d.Set("alternative_cname", record.AlternativeCNAME)
 	d.Set("alternative_cname_dnssec", record.AlternativeCNAMEDNSSEC)
 	d.Set("active", record.Active)
+	d.Set("paused", record.Paused)
 	d.Set("enabled", record.Enabled)
 	d.Set("priority", record.Priority)
 	d.Set("port", record.Port)
