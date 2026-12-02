@@ -733,6 +733,21 @@ func setTagSettingsData(d *schema.ResourceData, settingsData any, tagId int) {
 	settings, _ := settingsData.(*map[string]any)
 
 	resource := resourceMyrasecSettings().Schema
+
+	// Reset attributes before setting them, retaining the configured private key. The API
+	// leaves out what the tag does not store, so a setting that was removed from the tag
+	// would otherwise keep its last value in the state. Only attributes that hold a value
+	// are reset: resetting the others would turn every set that was never configured from
+	// null into an empty set.
+	for name := range resourceMyrasecTagSettings().Schema {
+		if name == settingsPrivateKey || name == "tag_id" || name == "available_attributes" {
+			continue
+		}
+		if _, ok := d.GetOk(name); ok {
+			d.Set(name, nil)
+		}
+	}
+
 	availableAttributes := privateKeyAvailableAttributes(d)
 	for k, v := range (*settings)["settings"].(map[string]any) {
 		if k == settingsPrivateKey || (k == settingsCertificate && !trackCertificate) {
