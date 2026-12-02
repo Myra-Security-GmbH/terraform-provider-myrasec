@@ -514,6 +514,9 @@ func resourceMyrasecSettings() *schema.Resource {
 		},
 		CustomizeDiff: resourceCustomizeDiffSettings,
 	}
+	for name, attribute := range featureSettingsSchema() {
+		r.Schema[name] = attribute
+	}
 	r.StateUpgraders = certificatePairStateUpgraders(r)
 	return r
 }
@@ -548,7 +551,9 @@ func resourceCustomizeDiffSettings(ctx context.Context, d *schema.ResourceDiff, 
 
 func isNullValue(t *schema.Schema, d *schema.ResourceDiff, name string) bool {
 	// Empty certificate/key overrides are managed values and must remain in state metadata.
-	if name == settingsCertificate || name == settingsPrivateKey {
+	// The same holds for an empty keep_image_metadata: it keeps no metadata, the API stores it
+	// and returns it as [].
+	if name == settingsCertificate || name == settingsPrivateKey || name == settingsKeepImageMetadata {
 		return d.GetRawConfig().GetAttr(name).IsNull()
 	}
 	isNullValue := false
@@ -593,6 +598,18 @@ func resourceMyrasecSettingsCreate(ctx context.Context, d *schema.ResourceData, 
 	if diags.HasError() {
 		return diags
 	}
+
+	// A create has no prior state that tells which feature settings the level stores.
+	current, err := client.ListSettingsFull(domainID, subDomainName, nil)
+	if err != nil {
+		diags = append(diags, diag.Diagnostic{
+			Severity: diag.Error,
+			Summary:  "Error fetching settings",
+			Detail:   formatError(err),
+		})
+		return diags
+	}
+	resetStoredFeatureSettings(settings, settingsLevel(current, "domain"))
 
 	_, err = client.UpdateSettingsPartial(settings, domainID, subDomainName)
 	if err != nil {
@@ -684,6 +701,24 @@ func resourceMyrasecSettingsUpdate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
+	// A refused update must leave the state as it was: with the planned values in it the
+	// next plan would be empty although the API holds none of them.
+	d.Partial(true)
+
+	// After a change of the subdomain the prior state describes another level.
+	if d.HasChange("subdomain_name") {
+		current, err := client.ListSettingsFull(domainID, subDomainName, nil)
+		if err != nil {
+			diags = append(diags, diag.Diagnostic{
+				Severity: diag.Error,
+				Summary:  "Error fetching settings",
+				Detail:   formatError(err),
+			})
+			return diags
+		}
+		resetStoredFeatureSettings(settings, settingsLevel(current, "domain"))
+	}
+
 	_, err = client.UpdateSettingsPartial(settings, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -693,6 +728,7 @@ func resourceMyrasecSettingsUpdate(ctx context.Context, d *schema.ResourceData, 
 		})
 		return diags
 	}
+	d.Partial(false)
 
 	d.SetId(strconv.FormatInt(time.Now().Unix(), 10))
 
@@ -796,6 +832,7 @@ func buildSettings(d *schema.ResourceData, clean bool) (map[string]any, error) {
 	}
 
 	settingsMap["host_header"] = hostHeaderValue(d, clean)
+	dropUnstoredFeatureResets(d, settingsMap)
 
 	return settingsMap, nil
 }
@@ -858,6 +895,12 @@ func setSettingsData(d *schema.ResourceData, settingsData any, subDomainName str
 				k = "host_header"
 			}
 			if _, ok := resource[k]; !ok {
+				continue
+			}
+			if malformedSensitiveSetting(resource[k], v) {
+				log.Printf("[WARN] Ignoring setting %s from the API: the value is not a string", k)
+				// The level stores something, so it stays listed and can be replaced or reset.
+				availableAttributes = append(availableAttributes, k)
 				continue
 			}
 			if err := d.Set(k, v); err != nil {

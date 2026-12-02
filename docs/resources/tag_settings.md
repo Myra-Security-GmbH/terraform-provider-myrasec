@@ -23,6 +23,7 @@ The following arguments are supported:
 * `antibot_post_flood_threshold` (Optional) This parameter determines the frequency how often the puzzle has to be solved. The higher the value the less likely the puzzle needs to be solved. Default `540`.
 * `antibot_proof_of_work` (Optional) Detection of valid clients by using a JavaScript based puzzle.. Default `true`.
 * `antibot_proof_of_work_threshold` (Optional) This parameter determines the frequency how often the puzzle has to be solved. The higher the value the less likely the puzzle needs to be solved. Default `1800`.
+* `authorization_caching` (Optional) Cache responses to requests with an `Authorization` header. The header is not part of the cache key, so a cached response is served to clients with other or no credentials. Enable it only if the response is the same for all users. Default `false`. An optional feature, see [Settings of optional features](#settings-of-optional-features).
 * `balancing_method` (Optional) Specifies with which method requests are balanced between upstream servers. Valid values are: `round_robin`, `ip_hash`, `least_conn` or `cookie_based`. Default `round_robin`.
 * `block_not_whitelisted` (Optional) Block all IPs, which are not whitelisted. Default `false`.
 * `block_tor_network` (Optional) Block traffic from the TOR network. Default `false`.
@@ -37,6 +38,8 @@ The following arguments are supported:
 * `cdn` (Optional) Use subdomain as Content Delivery Node (CDN). Default `false`. **Deprecated.**
 * `client_max_body_size` (Optional) Sets the maximum allowed size of the client request body, specified in the “Content-Length” request header field. Maximum 5120MB. Default `10`.
 * `cookie_name` (Optional) This value is required when `balancing_method` is set to `cookie_based`.
+* `csp_nonce` (Optional) Replace the placeholder (`csp_nonce_psk`) in the `Content-Security-Policy` header and in the body of text responses with a new random nonce on every delivery, so pages with a strict Content Security Policy stay cacheable. Requires a `csp_nonce_psk` on this or an inherited level. Default `false`. An optional feature, see [Settings of optional features](#settings-of-optional-features).
+* `csp_nonce_psk` (Optional, Sensitive) The placeholder the origin sends instead of a nonce, in the CSP header and in the `nonce` attributes of inline scripts and styles. It starts and ends with `!` and contains 8 to 126 lowercase letters, digits, `-`, `_` or `,` in between, for example `!my-placeholder-123!`. Treat it like a password: whoever knows it can give injected markup a valid nonce. The API returns it on read, so it is stored in the Terraform state. An empty string stands for no placeholder. An optional feature, see [Settings of optional features](#settings-of-optional-features).
 * `diffie_hellman_exchange` (Optional) The Diffie-Hellman key exchange parameter length. Valid values are: `1024`, `2048` or `4096`. Default `2048`.
 * `disable_forwarded_for` (Optional) Disable the forwarded for replacement.
 * `enable_origin_sni` (Optional) Enable or disable origin SNI. Default `true`.
@@ -48,10 +51,12 @@ The following arguments are supported:
 * `hsts_max_age` (Optional) HSTS max-age. Default `31536000`.
 * `hsts_preload` (Optional) HSTS preload directive. Default `false`.
 * `http_origin_port` (Optional) Allows to set a port for communication with origin via HTTP. Default `80`.
+* `ignore_jsessionid_cookie` (Optional) Ignore the `JSESSIONID` cookie for caching and keep the `Cache-Control` headers of the origin. Responses with a `JSESSIONID` cookie are not cached otherwise. Default `false`. An optional feature, see [Settings of optional features](#settings-of-optional-features).
 * `ignore_nocache` (Optional) If activated, no-cache headers (Cache-Control: [private|no-store|no-cache]) will be ignored. Default `false`.
 * `image_optimization` (Optional) Optimization of images. Default `true`.
 * `ipv6_active` (Optional) Allow connections via IPv6 to your systems. Default `true`.
 * `ip_lock` (Oprional) Prevent accidental IP address changes if activated. This setting is only available on "domain level" (general domain settings). Default `false`.
+* `keep_image_metadata` (Optional) Image metadata types that image optimization keeps. Valid values are `exif`, `icc` and `xmp`. Metadata that is not listed is removed. `[]` keeps no metadata, also when a parent level keeps some. Default keeps none. An optional feature, see [Settings of optional features](#settings-of-optional-features).
 * `limit_allowed_http_method` (Optional) List of allowed HTTP methods. Valid values are `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `MKCOL`, `COPY`, `MOVE`, `OPTIONS`, `PROPFIND`, `PROPPATCH`, `LOCK`, `UNLOCK`, and `PATCH`. Default allows all.
 * `limit_tls_version` (Optional) List of TLS versions that will be used. Valid values are `TLSv1`, `TLSv1.1`, `TLSv1.2` and `TLSv1.3`. Default uses all.
 * `log_format` (Optional) Use a different log format. Default `myra-combined-waf`.
@@ -83,3 +88,9 @@ The following arguments are supported:
 * `waf_enable` (Optional) Enables / disables the Web Application Firewall. Default `false`.
 * `waf_levels_enable` (Optional) Level of applied WAF rules. Valid values are `waf_tag`, `waf_domain` and `waf_subdomain`. Default `waf_tag`, `waf_domain` and `waf_subdomain`.
 * `waf_policy` (Optional) Default policy for the Web Application Firewall in case of rule error. Valid values are `allow` or `block`. Default `allow`.
+
+## Settings of optional features
+
+`authorization_caching`, `csp_nonce`, `csp_nonce_psk`, `ignore_jsessionid_cookie` and `keep_image_metadata` belong to features that are not enabled on every API. Where a feature is not enabled, the API refuses its setting as an unknown attribute and the apply fails, so configure these settings only where the feature is available.
+
+Every other setting that is not configured is sent as `null` to restore inheritance. These five are only sent when they are configured or when the level stores a value that has to be removed. An empty `csp_nonce_psk` counts as not configured. A value that was set outside of Terraform shows up in the next plan and is reset by the apply, add it to the configuration to keep it.

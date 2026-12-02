@@ -480,6 +480,9 @@ func resourceMyrasecTagSettings() *schema.Resource {
 		},
 		CustomizeDiff: resourceCustomizeDiffTagSettings,
 	}
+	for name, attribute := range featureSettingsSchema() {
+		r.Schema[name] = attribute
+	}
 	r.StateUpgraders = certificatePairStateUpgraders(r)
 	return r
 }
@@ -536,6 +539,18 @@ func resourceMyrasecTagSettingsCreate(ctx context.Context, d *schema.ResourceDat
 		})
 		return diags
 	}
+
+	// A create has no prior state that tells which feature settings the tag stores.
+	current, err := client.ListTagSettingsMap(tag.ID)
+	if err != nil {
+		diags = append(diags, diag.Diagnostic{
+			Severity: diag.Error,
+			Summary:  "Error fetching tag settings",
+			Detail:   formatError(err),
+		})
+		return diags
+	}
+	resetStoredFeatureSettings(settings, settingsLevel(current, "settings"))
 
 	_, err = client.UpdateTagSettingsPartial(settings, tag.ID)
 	if err != nil {
@@ -611,6 +626,24 @@ func resourceMyrasecTagSettingsUpdate(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
+	// A refused update must leave the state as it was: with the planned values in it the
+	// next plan would be empty although the API holds none of them.
+	d.Partial(true)
+
+	// After a change of the tag the prior state describes another level.
+	if d.HasChange("tag_id") {
+		current, err := client.ListTagSettingsMap(tag.ID)
+		if err != nil {
+			diags = append(diags, diag.Diagnostic{
+				Severity: diag.Error,
+				Summary:  "Error fetching tag settings",
+				Detail:   formatError(err),
+			})
+			return diags
+		}
+		resetStoredFeatureSettings(settings, settingsLevel(current, "settings"))
+	}
+
 	_, err = client.UpdateTagSettingsPartial(settings, tag.ID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -620,6 +653,7 @@ func resourceMyrasecTagSettingsUpdate(ctx context.Context, d *schema.ResourceDat
 		})
 		return diags
 	}
+	d.Partial(false)
 
 	d.SetId(strconv.FormatInt(time.Now().Unix(), 10))
 
@@ -721,6 +755,7 @@ func buildTagSettings(d *schema.ResourceData, clean bool) (map[string]any, error
 			tagSettingsMap[name] = nil
 		}
 	}
+	dropUnstoredFeatureResets(d, tagSettingsMap)
 
 	return tagSettingsMap, nil
 }
@@ -736,6 +771,12 @@ func setTagSettingsData(d *schema.ResourceData, settingsData any, tagId int) {
 	availableAttributes := privateKeyAvailableAttributes(d)
 	for k, v := range (*settings)["settings"].(map[string]any) {
 		if k == settingsPrivateKey || (k == settingsCertificate && !trackCertificate) {
+			continue
+		}
+		if malformedSensitiveSetting(resource[k], v) {
+			log.Printf("[WARN] Ignoring tag setting %s from the API: the value is not a string", k)
+			// The tag stores something, so it stays listed and can be replaced or reset.
+			availableAttributes = append(availableAttributes, k)
 			continue
 		}
 		if err := d.Set(k, v); err != nil {
