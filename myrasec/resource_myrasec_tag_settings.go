@@ -644,8 +644,8 @@ func resourceMyrasecTagSettingsUpdate(ctx context.Context, d *schema.ResourceDat
 	// A refused update must not store the planned values: with them in the state the next
 	// plan would be empty although the API holds none of them. That does not cover the
 	// sets, available_attributes included: the SDK takes a set from the plan also when the
-	// update failed. The next refresh rebuilds available_attributes. A refused set stays
-	// in the state: the read only writes what the tag stores.
+	// update failed. The next refresh rebuilds available_attributes and resets a refused
+	// set the tag does not store.
 	d.Partial(true)
 
 	_, err = client.UpdateTagSettingsPartial(settings, tag.ID)

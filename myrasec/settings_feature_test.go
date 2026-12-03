@@ -986,12 +986,9 @@ func TestFeatureSettingsRefusedUpdateOverTheProtocol(t *testing.T) {
 		name     string
 		resource string
 		level    map[string]any
-		// replanned names the changes of the plan after the refresh. The read of the tag
-		// settings only writes what the tag stores, so the refused set stays in its state.
-		replanned []string
 	}{
-		{"subdomain", "myrasec_settings", map[string]any{"subdomain_name": "ALL-1"}, []string{"authorization_caching", "keep_image_metadata", "only_https"}},
-		{"tag", "myrasec_tag_settings", map[string]any{"tag_id": 7}, []string{"authorization_caching", "only_https"}},
+		{"subdomain", "myrasec_settings", map[string]any{"subdomain_name": "ALL-1"}},
+		{"tag", "myrasec_tag_settings", map[string]any{"tag_id": 7}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &featureSettingsAPI{t: t, level: map[string]any{}}
@@ -1035,9 +1032,20 @@ func TestFeatureSettingsRefusedUpdateOverTheProtocol(t *testing.T) {
 				t.Error("the refused authorization_caching reached the state")
 			}
 
+			// The read resets the refused set the SDK took from the plan, on both levels. So
+			// the next plan holds every refused change again.
 			state = p.read(state)
+			var metadata []tftypes.Value
+			if refreshed := p.attributes(state)["keep_image_metadata"]; !refreshed.IsNull() {
+				if err := refreshed.As(&metadata); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(metadata) != 0 {
+				t.Errorf("keep_image_metadata after the refresh = %v, want it without the refused value", metadata)
+			}
 			changed := p.changed(state, p.plan(state, config))
-			for _, name := range tc.replanned {
+			for _, name := range []string{"authorization_caching", "keep_image_metadata", "only_https"} {
 				if !slices.Contains(changed, name) {
 					t.Errorf("the plan after the refused update does not change %s: %v", name, changed)
 				}
