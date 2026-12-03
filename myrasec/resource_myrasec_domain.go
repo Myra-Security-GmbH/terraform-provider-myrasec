@@ -431,7 +431,7 @@ func domainVerificationDiagnostics(domain *myrasec.Domain) diag.Diagnostics {
 	return diag.Diagnostics{{
 		Severity: diag.Warning,
 		Summary:  "Domain ownership verification pending or revoked",
-		Detail:   fmt.Sprintf("Domain %q is stored but is not published because its ownership verification is pending or has been revoked. Open the Myra dashboard to view the verification status and follow the instructions there. Terraform does not manage domain verification.", domain.Name),
+		Detail:   fmt.Sprintf("Domain %q is stored but is not published because its ownership verification is pending or has been revoked. The myrasec_domain_verification data source and the Myra dashboard show the reason and the TXT record to publish. Terraform does not verify the domain.", domain.Name),
 	}}
 }
 

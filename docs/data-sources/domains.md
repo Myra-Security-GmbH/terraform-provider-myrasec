@@ -38,4 +38,4 @@ The following arguments are supported:
 * `environment` Environment of the domain, `live` or `test`.
 * `template` A text the API stores with the domain.
 * `reversed` Whether the domain is reversed.
-* `verified` Whether domain ownership is verified. Defaults to `true` if the API does not return verification status. Unverified domains are stored but are not published. Use the Myra dashboard to view the verification status and follow the instructions there.
+* `verified` Whether domain ownership is verified. Defaults to `true` if the API does not return verification status. Unverified domains are stored but are not published. The `myrasec_domain_verification` data source and the Myra dashboard show the verification status.
