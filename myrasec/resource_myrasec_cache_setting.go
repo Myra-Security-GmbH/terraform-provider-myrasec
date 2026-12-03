@@ -146,9 +146,9 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 	if errImport != nil {
 		log.Printf("[DEBUG] auto-import failed: %s", errImport)
 		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Warning,
+			Severity: diag.Error,
 			Summary:  "Error creating cache setting",
-			Detail:   formatError(errImport),
+			Detail:   formatError(fmt.Errorf("%w\nAutomatic import also failed: %v", err, errImport)),
 		})
 		return diags
 	}
@@ -404,7 +404,9 @@ func setCacheSettingData(d *schema.ResourceData, setting *myrasec.CacheSetting, 
 	d.Set("domain_id", domainID)
 }
 
-// importExistingCacheSetting ...
+// importExistingCacheSetting returns the cache setting of the subdomain that has the path and
+// the type of the passed one. The search of the API matches every path that holds the
+// searched one, so the lookup reads all pages.
 func importExistingCacheSetting(setting *myrasec.CacheSetting, domainId int, subDomainName string, meta any) (*myrasec.CacheSetting, error) {
 	client := meta.(*myrasec.API)
 
@@ -412,22 +414,17 @@ func importExistingCacheSetting(setting *myrasec.CacheSetting, domainId int, sub
 		"search": setting.Path,
 	}
 
-	settings, err := client.ListCacheSettings(domainId, subDomainName, params)
+	found, err := findInPages(params, func(row myrasec.CacheSetting) int { return row.ID }, func(params map[string]string) ([]myrasec.CacheSetting, error) {
+		return client.ListCacheSettings(domainId, subDomainName, params)
+	}, func(row myrasec.CacheSetting) bool {
+		return row.Path == setting.Path && row.Type == setting.Type
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	if len(settings) <= 0 {
+	if found == nil {
 		return nil, fmt.Errorf("unable to find existing cache setting for automatic import")
 	}
 
-	for _, s := range settings {
-		if s.Path != setting.Path ||
-			s.Type != setting.Type {
-			continue
-		}
-
-		return &s, nil
-	}
-	return nil, fmt.Errorf("unable to find existing cache setting for automatic import")
+	return found, nil
 }

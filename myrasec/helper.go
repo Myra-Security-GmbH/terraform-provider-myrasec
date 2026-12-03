@@ -394,6 +394,18 @@ func createContentHash(content string) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+// createOutcomeUnknown reports whether a failed create can have been carried out by the API
+// all the same: no answer of the API came back or the API answered with a server error. A
+// create the API refused (4xx) was not carried out.
+func createOutcomeUnknown(err error) bool {
+	var apiErr *myrasec.APIError
+	if !errors.As(err, &apiErr) {
+		return true
+	}
+
+	return apiErr.StatusCode >= http.StatusInternalServerError
+}
+
 // isNotFoundError reports whether the passed error says that the requested object does not exist.
 // The API answers a missing object with HTTP 404 or HTTP 403 carrying a
 // "does-not-exist" violation (including localized entity messages). Violations of other status codes refer

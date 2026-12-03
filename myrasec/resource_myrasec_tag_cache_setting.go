@@ -130,10 +130,11 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 
 	setting, errImport := importExistingTagCacheSetting(setting, tagID.(int), meta)
 	if errImport != nil {
+		log.Printf("[DEBUG] auto-import failed: %s", errImport)
 		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Warning,
+			Severity: diag.Error,
 			Summary:  "Error creating tag cache setting",
-			Detail:   formatError(err),
+			Detail:   formatError(fmt.Errorf("%w\nAutomatic import also failed: %v", err, errImport)),
 		})
 		return diags
 	}
@@ -339,7 +340,9 @@ func setTagCacheSettingData(d *schema.ResourceData, setting *myrasec.CacheSettin
 	d.Set("type", setting.Type)
 }
 
-// importExistingTagCacheSetting
+// importExistingTagCacheSetting returns the cache setting of the tag that has the path and the
+// type of the passed one. The search of the API matches every path that holds the searched
+// one, so the lookup reads all pages.
 func importExistingTagCacheSetting(setting *myrasec.CacheSetting, tagID int, meta any) (*myrasec.CacheSetting, error) {
 	client := meta.(*myrasec.API)
 
@@ -347,21 +350,17 @@ func importExistingTagCacheSetting(setting *myrasec.CacheSetting, tagID int, met
 		"search": setting.Path,
 	}
 
-	settings, err := client.ListTagCacheSettings(tagID, params)
+	found, err := findInPages(params, func(row myrasec.CacheSetting) int { return row.ID }, func(params map[string]string) ([]myrasec.CacheSetting, error) {
+		return client.ListTagCacheSettings(tagID, params)
+	}, func(row myrasec.CacheSetting) bool {
+		return row.Path == setting.Path && row.Type == setting.Type
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	if len(settings) <= 0 {
+	if found == nil {
 		return nil, fmt.Errorf("unable to find existing tag cache setting for automatic import")
 	}
 
-	for _, s := range settings {
-		if s.Path != setting.Path || s.Type != setting.Type {
-			continue
-		}
-		return &s, nil
-	}
-
-	return nil, fmt.Errorf("unable to find existing cache setting for automatic import")
+	return found, nil
 }

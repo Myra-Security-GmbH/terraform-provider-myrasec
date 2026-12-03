@@ -94,23 +94,44 @@ func resourceMyrasecTagInformationCreate(ctx context.Context, d *schema.Resource
 		return diags
 	}
 
-	information, err = client.CreateTagInformation(information, tagID.(int))
+	// The answer of the create gets its own variable: a failed create returns none and the
+	// lookup below needs the information that was built from the configuration.
+	created, err := client.CreateTagInformation(information, tagID.(int))
 	if err == nil {
-		setTagInformationData(d, information, tagID.(int))
+		setTagInformationData(d, created, tagID.(int))
 		return diags
 	}
 
-	info, errImport := importExistingTagInformation(information, tagID.(int), meta)
-	if errImport != nil {
+	// The API has no rule against a second information with the same key, so a create it
+	// refuses never stands for an information that already exists. The refusal is reported
+	// as it is. Only a create with an unknown outcome is followed by the lookup: the API can
+	// have stored the information although a server error or no answer came back.
+	if !createOutcomeUnknown(err) {
 		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Warning,
+			Severity: diag.Error,
 			Summary:  "Error creating tag information",
 			Detail:   formatError(err),
 		})
 		return diags
 	}
 
+	info, errImport := importExistingTagInformation(information, tagID.(int), meta)
+	if errImport != nil {
+		log.Printf("[DEBUG] auto-import failed: %s", errImport)
+		diags = append(diags, diag.Diagnostic{
+			Severity: diag.Error,
+			Summary:  "Error creating tag information",
+			Detail:   formatError(fmt.Errorf("%w\nAutomatic import also failed: %v", err, errImport)),
+		})
+		return diags
+	}
+
 	setTagInformationData(d, info, tagID.(int))
+	diags = append(diags, diag.Diagnostic{
+		Severity: diag.Warning,
+		Summary:  "Existing tag information taken over",
+		Detail:   fmt.Sprintf("The create of the tag information failed: %v\nThe tag already has an information with this key, value and comment (ID %d). This resource manages it from now on.", err, info.ID),
+	})
 
 	return diags
 }
@@ -341,7 +362,9 @@ func setTagInformationData(d *schema.ResourceData, information *myrasec.TagInfor
 	d.Set("comment", information.Comment)
 }
 
-// importExistingTagInformation
+// importExistingTagInformation returns the information of the tag that has the key, the value
+// and the comment of the passed one. The search of the API matches every key and value that
+// holds the searched key, so the lookup reads all pages.
 func importExistingTagInformation(info *myrasec.TagInformation, tagID int, meta any) (*myrasec.TagInformation, error) {
 	client := meta.(*myrasec.API)
 
@@ -349,21 +372,17 @@ func importExistingTagInformation(info *myrasec.TagInformation, tagID int, meta 
 		"search": info.Key,
 	}
 
-	information, err := client.ListTagInformation(tagID, params)
+	found, err := findInPages(params, func(row myrasec.TagInformation) int { return row.ID }, func(params map[string]string) ([]myrasec.TagInformation, error) {
+		return client.ListTagInformation(tagID, params)
+	}, func(row myrasec.TagInformation) bool {
+		return row.Key == info.Key && row.Value == info.Value && row.Comment == info.Comment
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	if len(information) <= 0 {
+	if found == nil {
 		return nil, fmt.Errorf("unable to find existing tag information for automatic import")
 	}
 
-	for _, i := range information {
-		if i.Key != info.Key || i.Value != info.Value || i.Comment != info.Comment {
-			continue
-		}
-		return &i, nil
-	}
-
-	return nil, fmt.Errorf("unable to find existing tag information for automatic import")
+	return found, nil
 }
