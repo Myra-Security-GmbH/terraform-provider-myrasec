@@ -605,7 +605,89 @@ func warnIfIPLockEnabled(meta any, domainID int) diag.Diagnostics {
 	return diags
 }
 
-// resourceMyrasecSSLCertificateDelete ...
+// deleteSSLCertificateRetryingStale deletes the certificate. The SDK sends two requests for
+// it: an update that removes the subdomains of the certificate, because the API refuses to
+// delete a certificate that still has subdomains assigned, then the delete.
+//
+// When the API refuses one of the two requests, the certificate is read again:
+//   - It no longer exists: there is nothing left to delete and the call succeeds. That is the
+//     case when the API removed the certificate as part of a refresh by its successor, when
+//     it was deleted by someone else and when an earlier delete went through although its
+//     answer was an error.
+//   - The update was refused with HTTP 400 and the stored modified timestamp differs from the
+//     one that was sent: the update is the one request the API checks the timestamp of. The
+//     two requests are sent ONCE more with the stored timestamp, only when
+//     serverChangeMatchesPlannedSubdomains holds for a plan without subdomains. That covers
+//     the names the API took off the certificate since the last refresh, for example because
+//     their DNS records were deleted in the same run or because an earlier destroy removed
+//     the subdomains and failed on the delete. A certificate that gained a subdomain, lost
+//     none or has another fingerprint or TLS configuration than the state is not deleted, the
+//     refusal is reported. A change that check does not look at, like another chain, does not
+//     stop the delete.
+//   - Every other case returns the first error unchanged: a failed re-read, a refused delete
+//     and an update refused for another reason. There is never a third attempt.
+//
+// An error that is no answer of the API (a timeout, an ended context) is returned as it is.
+//
+// The passed certificate is changed: it follows the requests that were sent.
+func deleteSSLCertificateRetryingStale(ctx context.Context, client *myrasec.API, cert *myrasec.SSLCertificate, domainID int, guard sslStaleRetryGuard) error {
+	if cert == nil || cert.Certificate == nil || cert.Modified == nil {
+		_, err := client.DeleteSSLCertificateContext(ctx, cert, domainID)
+		return err
+	}
+
+	sent := cert.Modified.Time
+
+	_, err := client.DeleteSSLCertificateContext(ctx, cert, domainID)
+	if err == nil {
+		return nil
+	}
+
+	var apiErr *myrasec.APIError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+
+	current, readErr := client.GetSSLCertificateContext(ctx, domainID, cert.ID)
+	if isNotFoundError(readErr) || (readErr == nil && current == nil) {
+		log.Printf("[INFO] SSL certificate %d no longer exists, nothing is left to delete", cert.ID)
+		return nil
+	}
+	if readErr != nil {
+		log.Printf("[WARN] Could not re-read SSL certificate %d after a refused delete: %v", cert.ID, readErr)
+		return err
+	}
+
+	// The SDK hands the passed certificate the timestamp its update returned. A changed
+	// timestamp therefore means the update went through and the refusal is the answer to the
+	// delete itself, which is not sent again.
+	if apiErr.StatusCode != http.StatusBadRequest || cert.Modified == nil || !cert.Modified.Equal(sent) {
+		return err
+	}
+
+	if current.Certificate == nil || current.Modified == nil || current.Modified.Equal(sent) {
+		return err
+	}
+
+	if !serverChangeMatchesPlannedSubdomains(current, cert.ID, guard) {
+		log.Printf("[WARN] SSL certificate %d was changed on the server in a way this destroy does not make, not retrying the refused delete", cert.ID)
+		return err
+	}
+
+	log.Printf("[INFO] SSL certificate %d lost subdomains on the server since the last refresh (%s -> %s), retrying the delete once",
+		cert.ID, cert.Modified.Format(time.RFC3339), current.Modified.Format(time.RFC3339))
+
+	modified := *current.Modified
+	cert.Modified = &modified
+
+	_, err = client.DeleteSSLCertificateContext(ctx, cert, domainID)
+
+	return err
+}
+
+// resourceMyrasecSSLCertificateDelete deletes the certificate on the server. The names it was
+// assigned to are served without it from then on, its IP addresses are released and its ID
+// can no longer be used as cert_to_refresh.
 func resourceMyrasecSSLCertificateDelete(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
 
@@ -640,7 +722,15 @@ func resourceMyrasecSSLCertificateDelete(ctx context.Context, d *schema.Resource
 		return diags
 	}
 
-	_, err = client.DeleteSSLCertificate(cert, domainID)
+	// The resource data of a destroy holds the state only. A destroy keeps no subdomain, so
+	// the guard of the retry plans none.
+	guard := sslStaleRetryGuard{
+		stateSubdomains:        setToStrings(d.Get("subdomains")),
+		stateFingerprint:       stringOrEmpty(d.Get("fingerprint")),
+		stateConfigurationName: stringOrEmpty(d.Get("configuration_name")),
+	}
+
+	err = deleteSSLCertificateRetryingStale(ctx, client, cert, domainID, guard)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

@@ -93,3 +93,27 @@ The following arguments are supported:
 * `intermediate.fingerprint` (*Computed*) RSA 256 fingerprint of the intermediate certificate.
 * `intermediate.serial_number` (*Computed*) Serial number of the intermediate certificate.
 * `intermediate.issuer` (*Computed*) Issuer of the intermediate certificate.
+
+## Destroying the certificate
+
+A destroy deletes the certificate on the server. Earlier versions of the provider only took the subdomains off the certificate and left it in place.
+
+What the delete means:
+
+* The certificate is no longer served for the names it was assigned to.
+* The IP addresses bound to the certificate are released.
+* The ID of the certificate can no longer be used as `cert_to_refresh`. The API refuses a create that names a deleted certificate.
+
+The API only deletes a certificate without subdomains. The provider therefore sends two requests: an update that removes the subdomains, then the delete.
+
+* A certificate that no longer exists on the server counts as destroyed.
+* When the delete fails after the update went through, the destroy reports the error and the certificate stays on the server. It has no subdomains then, unless a name was assigned to it in the meantime. The next run refreshes the state and can destroy it.
+* The update carries the `modified` timestamp of the last refresh, so the API refuses it when the certificate changed since then. When the certificate lost subdomains in that time, for example because their DNS records were deleted in the same run, the provider reads it again and sends the two requests once more. It does so only when the certificate gained no subdomain and still has the fingerprint and the TLS configuration of the state. In every other case the certificate is not deleted and the refusal is reported as an error. The next run refreshes the state and can destroy the certificate.
+
+## Replacing a certificate
+
+To replace a certificate, change `certificate` and `key` of the resource. The provider uploads the new certificate as a refresh of the old one and the API removes the old one.
+
+When the successor is a resource of its own that names the old certificate in `cert_to_refresh`, the old certificate has to exist when the successor is created. Do not let Terraform destroy the old resource in the same run: it may destroy first and the create then fails. Take the old resource out of the state without a destroy instead, with `terraform state rm` or with a `removed` block that sets `lifecycle { destroy = false }` (Terraform 1.7 or later). The API removes the old certificate as part of the refresh.
+
+A replacement of the resource itself (`-replace` or a tainted resource) destroys first by default. The certificate is deleted and its IP addresses are released before the new certificate is uploaded.
