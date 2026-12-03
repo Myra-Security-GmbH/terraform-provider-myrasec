@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -153,6 +154,12 @@ func TestIPFilterCreateFallsBackOnTheExistingFilter(t *testing.T) {
 		}
 	}
 
+	// otherPage is a full page of filters that do not equal the configured one.
+	otherPage := make([]any, listPageSize)
+	for i := range otherPage {
+		otherPage[i] = listed(100+i, "192.0.2.0/25", "BLACKLIST", true)
+	}
+
 	for _, tc := range []struct {
 		name string
 		// value is the configured value, the default is 192.0.2.0/24
@@ -161,7 +168,9 @@ func TestIPFilterCreateFallsBackOnTheExistingFilter(t *testing.T) {
 		listed []any
 		// wantSearch is the address the list has to search for
 		wantSearch string
-		wantID     string
+		// wantLists is the number of list requests, the default is one
+		wantLists int
+		wantID    string
 		// wantDetail are the texts the error has to hold
 		wantDetail []string
 	}{
@@ -169,6 +178,13 @@ func TestIPFilterCreateFallsBackOnTheExistingFilter(t *testing.T) {
 			name:       "an equal filter exists",
 			listed:     []any{listed(8, "192.0.2.0/25", "BLACKLIST", true), listed(7, "192.0.2.0/24", "BLACKLIST", true)},
 			wantSearch: "192.0.2.0",
+			wantID:     "7",
+		},
+		{
+			name:       "the equal filter is on the second page",
+			listed:     append(slices.Clone(otherPage), listed(7, "192.0.2.0/24", "BLACKLIST", true)),
+			wantSearch: "192.0.2.0",
+			wantLists:  2,
 			wantID:     "7",
 		},
 		{
@@ -233,8 +249,17 @@ func TestIPFilterCreateFallsBackOnTheExistingFilter(t *testing.T) {
 						accessError(w, http.StatusForbidden, "list denied")
 						return
 					}
+					// The list is paged like the one of the API, which answers 50 rows
+					// when the request names no page size.
+					size, _ := strconv.Atoi(r.URL.Query().Get("pageSize"))
+					if size <= 0 {
+						size = 50
+					}
+					page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+					start := min((max(page, 1)-1)*size, len(tc.listed))
+					rows := tc.listed[start:min(start+size, len(tc.listed))]
 					w.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(w).Encode(map[string]any{"error": false, "data": tc.listed})
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": false, "data": rows})
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 				}
@@ -259,7 +284,8 @@ func TestIPFilterCreateFallsBackOnTheExistingFilter(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 
-			if want := []string{"POST " + filtersPath, "GET " + filtersPath}; !slices.Equal(requests, want) {
+			want := append([]string{"POST " + filtersPath}, slices.Repeat([]string{"GET " + filtersPath}, max(tc.wantLists, 1))...)
+			if !slices.Equal(requests, want) {
 				t.Errorf("requests = %v, want %v", requests, want)
 			}
 			if d.Id() != tc.wantID {

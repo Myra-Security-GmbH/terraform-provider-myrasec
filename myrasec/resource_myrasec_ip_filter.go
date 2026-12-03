@@ -397,6 +397,11 @@ func setIPFilterData(d *schema.ResourceData, filter *myrasec.IPFilter, domainId 
 // The value is compared without regard to case, the API answers addresses in lower case. The
 // subdomain is passed on its own: the filter built from the configuration does not carry it,
 // the requests take it from their path.
+//
+// The search of the API matches every address that holds the searched one, so the lookup
+// reads all pages. A value without a prefix length is not looked up: the API answers every
+// filter with one. The API stores the network address of a filter and an IPv6 address in its
+// short form, a value written in another way finds nothing.
 func importExistingIPFilter(filter *myrasec.IPFilter, domainId int, subDomainName string, meta any) (*myrasec.IPFilter, error) {
 	client := meta.(*myrasec.API)
 
@@ -410,24 +415,19 @@ func importExistingIPFilter(filter *myrasec.IPFilter, domainId int, subDomainNam
 		"search": strings.ToLower(s[0]),
 	}
 
-	filters, err := client.ListIPFilters(domainId, subDomainName, params)
+	found, err := findInPages(params, func(row myrasec.IPFilter) int { return row.ID }, func(params map[string]string) ([]myrasec.IPFilter, error) {
+		return client.ListIPFilters(domainId, subDomainName, params)
+	}, func(row myrasec.IPFilter) bool {
+		return strings.EqualFold(row.Value, filter.Value) &&
+			row.Type == filter.Type &&
+			row.Enabled == filter.Enabled
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	if len(filters) <= 0 {
+	if found == nil {
 		return nil, fmt.Errorf("unable to find existing IP filter for automatic import")
 	}
 
-	for _, f := range filters {
-		if !strings.EqualFold(f.Value, filter.Value) ||
-			f.Type != filter.Type ||
-			f.Enabled != filter.Enabled {
-			continue
-		}
-
-		return &f, nil
-	}
-
-	return nil, fmt.Errorf("unable to find existing IP filter for automatic import")
+	return found, nil
 }
