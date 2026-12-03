@@ -47,6 +47,9 @@ type destroyCertServer struct {
 	// changedAfterRead moves the modified timestamp after every read, the way another change
 	// between the read and the next request does
 	changedAfterRead bool
+	// goneAfterRead removes the certificate once a read is answered, the way a delete by
+	// someone else between the read and the next request does
+	goneAfterRead bool
 	// assignedBeforeDelete is a name the certificate gets between the update and the delete,
 	// the way a DNS record that is created in the same run can assign one
 	assignedBeforeDelete string
@@ -54,6 +57,9 @@ type destroyCertServer struct {
 	// client gives it up. held is closed when that request arrives.
 	hold int
 	held chan struct{}
+	// drop is the number of the update or delete request whose connection is closed without
+	// an answer. A read is never dropped: the HTTP client sends a read again on its own.
+	drop int
 	// requests lists the requests in order: "PUT <modified>", "DELETE" and "GET"
 	requests []string
 	// updates and deletes hold the bodies of the requests
@@ -98,6 +104,23 @@ func (s *destroyCertServer) holdRequest(r *http.Request) bool {
 	return true
 }
 
+// dropRequest reports whether the request that was just recorded is the one to drop. It then
+// closes the connection without an answer.
+func (s *destroyCertServer) dropRequest(w http.ResponseWriter) bool {
+	if s.drop == 0 || len(s.requests) != s.drop {
+		return false
+	}
+
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		s.t.Errorf("taking over the connection: %v", err)
+		return true
+	}
+	_ = conn.Close()
+
+	return true
+}
+
 func (s *destroyCertServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -119,7 +142,7 @@ func (s *destroyCertServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.requests = append(s.requests, "PUT "+body.Modified)
 		s.updates = append(s.updates, string(raw))
-		if s.holdRequest(r) {
+		if s.holdRequest(r) || s.dropRequest(w) {
 			return
 		}
 		switch {
@@ -139,7 +162,7 @@ func (s *destroyCertServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodDelete && r.URL.Path == staleCertPath:
 		s.requests = append(s.requests, "DELETE")
 		s.deletes = append(s.deletes, string(raw))
-		if s.holdRequest(r) {
+		if s.holdRequest(r) || s.dropRequest(w) {
 			return
 		}
 		status := 0
@@ -176,6 +199,9 @@ func (s *destroyCertServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.answer(w)
 			if s.changedAfterRead {
 				s.stamp()
+			}
+			if s.goneAfterRead {
+				s.gone = true
 			}
 		}
 	default:
@@ -222,6 +248,12 @@ func destroySSLCertificate(t *testing.T, srv *destroyCertServer) []string {
 	if err != nil {
 		t.Fatalf("the destroy failed: %v", err)
 	}
+
+	// The handler of the last request can still run when the client has its answer or sees
+	// the closed connection. It takes the lock before it answers or closes, so taking the lock
+	// here puts everything it wrote before what the caller reads from the stand-in.
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
 
 	var failures []string
 	for _, diagnostic := range resp.Diagnostics {
@@ -280,7 +312,50 @@ func TestSSLCertificateDestroy(t *testing.T) {
 			name:           "the certificate changes again before the second attempt: no third one",
 			srv:            &destroyCertServer{modified: serverSideModified, subdomains: []string{"www.example.com"}, changedAfterRead: true},
 			wantErr:        staleMessage,
+			wantRequests:   []string{"PUT " + plannedModified, "GET", "PUT " + serverSideModified, "GET"},
+			wantSubdomains: []string{"www.example.com"},
+		},
+		{
+			name:         "the certificate is removed between the read and the second attempt",
+			srv:          &destroyCertServer{modified: serverSideModified, subdomains: []string{"www.example.com"}, goneAfterRead: true},
+			wantRequests: []string{"PUT " + plannedModified, "GET", "PUT " + serverSideModified, "GET"},
+			wantGone:     true,
+		},
+		{
+			name:         "the second attempt deletes behind an error answer",
+			srv:          &destroyCertServer{modified: serverSideModified, subdomains: []string{"www.example.com"}, deleteStatus: []int{http.StatusInternalServerError}, deleteLost: true},
+			wantRequests: []string{"PUT " + plannedModified, "GET", "PUT " + serverSideModified, "DELETE", "GET"},
+			wantGone:     true,
+		},
+		{
+			name:         "the second attempt fails on the delete: reported, no third attempt",
+			srv:          &destroyCertServer{modified: serverSideModified, subdomains: []string{"www.example.com"}, deleteStatus: []int{http.StatusBadRequest}},
+			wantErr:      removed,
+			wantRequests: []string{"PUT " + plannedModified, "GET", "PUT " + serverSideModified, "DELETE", "GET"},
+		},
+		{
+			name:           "the connection breaks during the update: reported, the certificate is not read",
+			srv:            &destroyCertServer{modified: plannedModified, subdomains: both, drop: 1},
+			wantErr:        `Put "`,
+			wantRequests:   []string{"PUT " + plannedModified},
+			wantSubdomains: both,
+		},
+		{
+			// The error is the one of the second update, not the refusal of the first.
+			name:           "the connection breaks during the second update: reported, the certificate is not read",
+			srv:            &destroyCertServer{modified: serverSideModified, subdomains: []string{"www.example.com"}, drop: 3},
+			wantErr:        `Put "`,
 			wantRequests:   []string{"PUT " + plannedModified, "GET", "PUT " + serverSideModified},
+			wantSubdomains: []string{"www.example.com"},
+		},
+		{
+			// Everything but the timestamp would allow the second attempt: the certificate
+			// lost a subdomain and nothing else differs. The stored timestamp is still the
+			// one that was sent, so the refusal has another reason.
+			name:           "an update refused with HTTP 400 while the stored timestamp is the sent one: not sent again",
+			srv:            &destroyCertServer{modified: plannedModified, subdomains: []string{"www.example.com"}, updateStatus: http.StatusBadRequest},
+			wantErr:        "update denied",
+			wantRequests:   []string{"PUT " + plannedModified, "GET"},
 			wantSubdomains: []string{"www.example.com"},
 		},
 		{
@@ -443,20 +518,24 @@ func TestSSLCertificateDestroyHonoursTheContext(t *testing.T) {
 		name string
 		// hold is the number of the request during which the context ends, 0 ends it before
 		// the destroy starts
-		hold         int
-		wantRequests []string
+		hold int
+		// changedAfterRead lets the API refuse the second update, so that the certificate is
+		// read once more
+		changedAfterRead bool
+		wantRequests     []string
 	}{
 		{name: "before the first request"},
 		{name: "while the certificate is read again", hold: 2, wantRequests: []string{"PUT " + plannedModified, "GET"}},
 		{name: "while the requests are sent again", hold: 3, wantRequests: []string{"PUT " + plannedModified, "GET", "PUT " + serverSideModified}},
+		{name: "while the certificate is read after the second attempt", hold: 4, changedAfterRead: true, wantRequests: []string{"PUT " + plannedModified, "GET", "PUT " + serverSideModified, "GET"}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := resourceMyrasecSSLCertificate()
-			// The certificate lost a subdomain since the refresh, so the destroy takes its
-			// longest way: update, read, update, delete.
-			srv := &destroyCertServer{t: t, modified: serverSideModified, subdomains: []string{"www.example.com"}, hold: tc.hold, held: make(chan struct{})}
+			// The certificate lost a subdomain since the refresh, so the destroy gets to its
+			// second attempt: update, read, update.
+			srv := &destroyCertServer{t: t, modified: serverSideModified, subdomains: []string{"www.example.com"}, changedAfterRead: tc.changedAfterRead, hold: tc.hold, held: make(chan struct{})}
 
 			state := &terraform.InstanceState{
 				ID: "7",

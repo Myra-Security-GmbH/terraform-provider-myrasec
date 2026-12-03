@@ -625,7 +625,13 @@ func warnIfIPLockEnabled(meta any, domainID int) diag.Diagnostics {
 //     refusal is reported. A change that check does not look at, like another chain, does not
 //     stop the delete.
 //   - Every other case returns the first error unchanged: a failed re-read, a refused delete
-//     and an update refused for another reason. There is never a third attempt.
+//     and an update refused for another reason.
+//
+// After the second attempt only one thing is checked: when the API refused one of its
+// requests, the certificate is read once more and a certificate that no longer exists is a
+// success. That is the case when it was removed between the read and the second attempt and
+// when the delete went through although its answer was an error. Otherwise the error of the
+// second attempt is returned. There is never a third attempt.
 //
 // An error that is no answer of the API (a timeout, an ended context) is returned as it is.
 //
@@ -648,13 +654,11 @@ func deleteSSLCertificateRetryingStale(ctx context.Context, client *myrasec.API,
 		return err
 	}
 
-	current, readErr := client.GetSSLCertificateContext(ctx, domainID, cert.ID)
-	if isNotFoundError(readErr) || (readErr == nil && current == nil) {
-		log.Printf("[INFO] SSL certificate %d no longer exists, nothing is left to delete", cert.ID)
+	current, gone := sslCertificateAfterRefusedDelete(ctx, client, domainID, cert.ID)
+	if gone {
 		return nil
 	}
-	if readErr != nil {
-		log.Printf("[WARN] Could not re-read SSL certificate %d after a refused delete: %v", cert.ID, readErr)
+	if current == nil {
 		return err
 	}
 
@@ -681,8 +685,34 @@ func deleteSSLCertificateRetryingStale(ctx context.Context, client *myrasec.API,
 	cert.Modified = &modified
 
 	_, err = client.DeleteSSLCertificateContext(ctx, cert, domainID)
+	if err == nil {
+		return nil
+	}
+
+	if errors.As(err, &apiErr) {
+		if _, gone := sslCertificateAfterRefusedDelete(ctx, client, domainID, cert.ID); gone {
+			return nil
+		}
+	}
 
 	return err
+}
+
+// sslCertificateAfterRefusedDelete reads the certificate again after the API refused a request
+// of its delete. gone is true when the certificate no longer exists. A read that fails for
+// another reason is logged and returns neither the certificate nor gone.
+func sslCertificateAfterRefusedDelete(ctx context.Context, client *myrasec.API, domainID int, certID int) (current *myrasec.SSLCertificate, gone bool) {
+	current, err := client.GetSSLCertificateContext(ctx, domainID, certID)
+	if isNotFoundError(err) || (err == nil && current == nil) {
+		log.Printf("[INFO] SSL certificate %d no longer exists, nothing is left to delete", certID)
+		return nil, true
+	}
+	if err != nil {
+		log.Printf("[WARN] Could not re-read SSL certificate %d after a refused delete: %v", certID, err)
+		return nil, false
+	}
+
+	return current, false
 }
 
 // resourceMyrasecSSLCertificateDelete deletes the certificate on the server. The names it was

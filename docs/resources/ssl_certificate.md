@@ -107,7 +107,8 @@ What the delete means:
 The API only deletes a certificate without subdomains. The provider therefore sends two requests: an update that removes the subdomains, then the delete.
 
 * A certificate that no longer exists on the server counts as destroyed.
-* When the delete fails after the update went through, the destroy reports the error and the certificate stays on the server. It has no subdomains then, unless a name was assigned to it in the meantime. The next run refreshes the state and can destroy it.
+* When the API refuses the delete after the update went through, the destroy reports the error and the certificate stays on the server. It has no subdomains then, unless a name was assigned to it in the meantime. The next run refreshes the state and can destroy it.
+* When the answer of the delete gets lost, for example in a timeout, the destroy reports the error although the certificate can be deleted. The next refresh then takes it out of the state.
 * The update carries the `modified` timestamp of the last refresh, so the API refuses it when the certificate changed since then. When the certificate lost subdomains in that time, for example because their DNS records were deleted in the same run, the provider reads it again and sends the two requests once more. It does so only when the certificate gained no subdomain and still has the fingerprint and the TLS configuration of the state. In every other case the certificate is not deleted and the refusal is reported as an error. The next run refreshes the state and can destroy the certificate.
 
 ## Replacing a certificate
