@@ -37,6 +37,9 @@ func resourceMyrasecSettings() *schema.Resource {
 			"subdomain_name": {
 				Type:     schema.TypeString,
 				Required: true,
+				// The settings of another subdomain are another object: the old level has to
+				// be reset and the domain of the new one looked up.
+				ForceNew: true,
 				StateFunc: func(i any) string {
 					name := i.(string)
 					if myrasec.IsGeneralDomainName(name) {
@@ -44,10 +47,13 @@ func resourceMyrasecSettings() *schema.Resource {
 					}
 					return strings.ToLower(name)
 				},
+				// Another spelling of the same name must not replace the resource: the
+				// destroy would reset the settings that are in use. The state function
+				// leaves the case of ALL-<id> as it is, so the case is ignored here.
 				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
-					return myrasec.RemoveTrailingDot(old) == myrasec.RemoveTrailingDot(new)
+					return strings.EqualFold(myrasec.RemoveTrailingDot(old), myrasec.RemoveTrailingDot(new))
 				},
-				Description: "The Subdomain for the Settings.",
+				Description: "The Subdomain for the Settings. A change replaces the resource.",
 			},
 			"domain_id": {
 				Type:        schema.TypeInt,
@@ -514,6 +520,9 @@ func resourceMyrasecSettings() *schema.Resource {
 		},
 		CustomizeDiff: resourceCustomizeDiffSettings,
 	}
+	for name, attribute := range featureSettingsSchema() {
+		r.Schema[name] = attribute
+	}
 	r.StateUpgraders = certificatePairStateUpgraders(r)
 	return r
 }
@@ -548,7 +557,9 @@ func resourceCustomizeDiffSettings(ctx context.Context, d *schema.ResourceDiff, 
 
 func isNullValue(t *schema.Schema, d *schema.ResourceDiff, name string) bool {
 	// Empty certificate/key overrides are managed values and must remain in state metadata.
-	if name == settingsCertificate || name == settingsPrivateKey {
+	// The same holds for an empty keep_image_metadata: it keeps no metadata, the API stores it
+	// and returns it as [].
+	if name == settingsCertificate || name == settingsPrivateKey || name == settingsKeepImageMetadata {
 		return d.GetRawConfig().GetAttr(name).IsNull()
 	}
 	isNullValue := false
@@ -593,6 +604,18 @@ func resourceMyrasecSettingsCreate(ctx context.Context, d *schema.ResourceData, 
 	if diags.HasError() {
 		return diags
 	}
+
+	// A create has no prior state that tells which feature settings the level stores.
+	current, err := client.ListSettingsFullContext(ctx, domainID, subDomainName, nil)
+	if err != nil {
+		diags = append(diags, diag.Diagnostic{
+			Severity: diag.Error,
+			Summary:  "Error fetching settings",
+			Detail:   formatError(err),
+		})
+		return diags
+	}
+	resetStoredFeatureSettings(settings, settingsLevel(current, "domain"))
 
 	_, err = client.UpdateSettingsPartial(settings, domainID, subDomainName)
 	if err != nil {
@@ -684,6 +707,12 @@ func resourceMyrasecSettingsUpdate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
+	// A refused update must not store the planned values: with them in the state the next
+	// plan would be empty although the API holds none of them. That does not cover the
+	// sets, available_attributes included: the SDK takes a set from the plan also when the
+	// update failed. The next refresh reads them back.
+	d.Partial(true)
+
 	_, err = client.UpdateSettingsPartial(settings, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -693,6 +722,7 @@ func resourceMyrasecSettingsUpdate(ctx context.Context, d *schema.ResourceData, 
 		})
 		return diags
 	}
+	d.Partial(false)
 
 	d.SetId(strconv.FormatInt(time.Now().Unix(), 10))
 
@@ -796,6 +826,7 @@ func buildSettings(d *schema.ResourceData, clean bool) (map[string]any, error) {
 	}
 
 	settingsMap["host_header"] = hostHeaderValue(d, clean)
+	dropUnstoredFeatureResets(d, settingsMap)
 
 	return settingsMap, nil
 }
@@ -858,6 +889,12 @@ func setSettingsData(d *schema.ResourceData, settingsData any, subDomainName str
 				k = "host_header"
 			}
 			if _, ok := resource[k]; !ok {
+				continue
+			}
+			if malformedSensitiveSetting(resource[k], v) {
+				log.Printf("[WARN] Ignoring setting %s from the API: the value is not a string", k)
+				// The level stores something, so it stays listed and can be replaced or reset.
+				availableAttributes = append(availableAttributes, k)
 				continue
 			}
 			if err := d.Set(k, v); err != nil {

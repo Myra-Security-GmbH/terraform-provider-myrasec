@@ -28,6 +28,7 @@ The following arguments are supported:
 * `antibot_post_flood_threshold` (Optional) This parameter determines the frequency how often the puzzle has to be solved. The higher the value the less likely the puzzle needs to be solved. Default `540`.
 * `antibot_proof_of_work` (Optional) Detection of valid clients by using a JavaScript based puzzle.. Default `true`.
 * `antibot_proof_of_work_threshold` (Optional) This parameter determines the frequency how often the puzzle has to be solved. The higher the value the less likely the puzzle needs to be solved. Default `1800`.
+* `authorization_caching` (Computed) Cache responses to requests with an `Authorization` header. `false` when the feature is not enabled on the API.
 * `balancing_method` (Optional) Specifies with which method requests are balanced between upstream servers. Valid values are: `round_robin`, `ip_hash`, `least_conn` or `cookie_based`. Default `round_robin`.
 * `block_not_whitelisted` (Optional) Block all IPs, which are not whitelisted. Default `false`.
 * `block_tor_network` (Optional) Block traffic from the TOR network. Default `false`.
@@ -42,6 +43,8 @@ The following arguments are supported:
 * `cdn` (Optional) Use subdomain as Content Delivery Node (CDN). Default `false`. **Deprecated.**
 * `client_max_body_size` (Optional) Sets the maximum allowed size of the client request body, specified in the “Content-Length” request header field. Maximum 5120MB. Default `10`.
 * `cookie_name` (Optional) This value is required when `balancing_method` is set to `cookie_based`.
+* `csp_nonce` (Computed) Whether the CDN replaces the placeholder (`csp_nonce_psk`) with a new random nonce on every delivery. Only text responses over HTTPS whose `Content-Security-Policy` header contains the placeholder are changed, in that header and in the body. Every other response is delivered unchanged, placeholder included. Not supported together with Caching 3.x (Brotli). `false` when the feature is not enabled on the API.
+* `csp_nonce_psk` (Computed, Sensitive) Returns `"<redacted>"` when a placeholder for the CSP nonce is set, otherwise `""` (also when the feature is not enabled on the API). Never returns the placeholder itself.
 * `diffie_hellman_exchange` (Optional) The Diffie-Hellman key exchange parameter length. Valid values are: `1024`, `2048` or `4096`. Default `2048`.
 * `disable_forwarded_for` (Optional) Disable the forwarded for replacement.
 * `enable_origin_sni` (Optional) Enable or disable origin SNI. Default `true`.
@@ -53,10 +56,12 @@ The following arguments are supported:
 * `hsts_max_age` (Optional) HSTS max-age. Default `31536000`.
 * `hsts_preload` (Optional) HSTS preload directive. Default `false`.
 * `http_origin_port` (Optional) Allows to set a port for communication with origin via HTTP. Default `80`.
+* `ignore_jsessionid_cookie` (Computed) Ignore the `JSESSIONID` cookie for caching and keep the `Cache-Control` headers of the origin. `false` when the feature is not enabled on the API.
 * `ignore_nocache` (Optional) If activated, no-cache headers (Cache-Control: [private|no-store|no-cache]) will be ignored. Default `false`.
 * `image_optimization` (Optional) Optimization of images. Default `true`.
 * `ipv6_active` (Optional) Allow connections via IPv6 to your systems. Default `true`.
 * `ip_lock` (Oprional) Prevent accidential IP address changes if activated. This setting is only available on "domain level" (general domain settings). Default `false`.
+* `keep_image_metadata` (Computed) Image metadata types that image optimization keeps: `exif`, `icc` and `xmp`. Empty when no metadata is kept or the feature is not enabled on the API.
 * `limit_allowed_http_method` (Optional) List of allowed HTTP methods. Valid values are `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `MKCOL`, `COPY`, `MOVE`, `OPTIONS`, `PROPFIND`, `PROPPATCH`, `LOCK`, `UNLOCK`, and `PATCH`. Default allows all.
 * `limit_tls_version` (Optional) List of TLS versions that will be used. Valid values are `TLSv1`, `TLSv1.1`, `TLSv1.2` and `TLSv1.3`. Default uses all.
 * `log_format` (Optional) Use a different log format. Default `myra-combined-waf`.

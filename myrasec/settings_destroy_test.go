@@ -21,6 +21,11 @@ import (
 // Depending on its version it answers "data":[[]] or "data":[{}]. The reset is applied
 // at that point: an error on either answer fails the destroy and keeps the resource in
 // the state.
+//
+// The settings of optional features are not part of "every attribute": a destroy only names
+// those the state lists in available_attributes (see TestFeatureSettingsPayload). The
+// fixtures here list none. Nor is a certificate and key pair the state does not hold (see
+// certificatePairUnmanaged).
 func TestSettingsDestroyAcceptsTheResetAnswer(t *testing.T) {
 	// The ID of both resources is a Unix timestamp after create and update. It differs
 	// from domain_id and tag_id, so a reset that is sent to the route of the ID fails here.
