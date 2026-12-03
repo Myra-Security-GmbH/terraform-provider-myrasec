@@ -13,8 +13,11 @@ import (
 )
 
 // TestSettingsDestroyAcceptsTheResetAnswer covers the destroy of myrasec_settings and
-// myrasec_tag_settings. Both reset the settings by sending every attribute as null. The
-// API echoes the submitted values that are not null and has nothing to echo here.
+// myrasec_tag_settings. Both reset the settings by submitting every attribute as null. A
+// certificate and key pair the state does not hold is not submitted at all, so it stays as
+// it is. The state holds the pair when one of the two is set or listed in
+// available_attributes. The fixtures here hold no pair. The API echoes the submitted values
+// that are not null and has nothing to echo here.
 // Depending on its version it answers "data":[[]] or "data":[{}]. The reset is applied
 // at that point: an error on either answer fails the destroy and keeps the resource in
 // the state.

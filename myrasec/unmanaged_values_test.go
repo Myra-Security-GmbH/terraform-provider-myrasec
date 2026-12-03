@@ -431,10 +431,25 @@ var unmanagedValueCases = []unmanagedValueCase{
 func (tc unmanagedValueCase) update(t *testing.T, values map[string]any, ignored ...string) (prior, planned, applied map[string]tftypes.Value, sent map[string]any) {
 	t.Helper()
 
+	return tc.updateResolving(t, values, values, ignored...)
+}
+
+// updateResolving is update for a configuration Terraform does not know completely while it
+// plans. unresolved is the configuration of the plan, it holds tftypes.UnknownValue for the
+// values that are still open. resolved is the same configuration with every value known.
+//
+// Terraform plans a second time during the apply, with the resolved configuration, and
+// applies that final plan. A value the first plan knows must be the same in the final one.
+// A final plan without a change is not applied: the returned request is nil then and the
+// state stays as it was. The returned plan is the first one, the one Terraform shows.
+func (tc unmanagedValueCase) updateResolving(t *testing.T, unresolved, resolved map[string]any, ignored ...string) (prior, planned, applied map[string]tftypes.Value, sent map[string]any) {
+	t.Helper()
+
 	api := tc.api(t)
 	p := newProtocolResource(t, tc.resource, domainTestClient(t, api))
 
 	state := p.read(p.object(tc.state))
+	refreshed := p.private
 	prior = p.attributes(state)
 	for _, name := range tc.values {
 		if got := valueText(t, prior[name]); got != tc.stored[name] {
@@ -442,13 +457,29 @@ func (tc unmanagedValueCase) update(t *testing.T, values map[string]any, ignored
 		}
 	}
 
-	config := p.object(values)
-	plan := p.plan(state, p.ignoring(config, state, ignored))
+	config := p.object(resolved)
+	plan := p.plan(state, p.ignoring(p.object(unresolved), state, ignored))
 	if len(p.changed(state, plan)) == 0 {
 		t.Fatal("the plan holds no change, Terraform would not apply anything")
 	}
+	planned = p.attributes(plan)
 
-	state = p.apply(state, plan, config)
+	// The plan of the apply starts from the refreshed state again, not from the first plan
+	p.private = refreshed
+	final := p.plan(state, p.ignoring(config, state, ignored))
+	for name, value := range p.attributes(final) {
+		if first := planned[name]; first.IsFullyKnown() && !first.Equal(value) {
+			t.Fatalf("the final plan changes %s from %s to %s, Terraform refuses such a plan", name, first, value)
+		}
+	}
+	if len(p.changed(state, final)) == 0 {
+		if len(api.writes) != 0 {
+			t.Fatalf("the plans sent %d write requests, want none", len(api.writes))
+		}
+		return prior, planned, prior, nil
+	}
+
+	state = p.apply(state, final, config)
 	if len(api.writes) != 1 {
 		t.Fatalf("the apply sent %d write requests, want 1", len(api.writes))
 	}
@@ -458,7 +489,7 @@ func (tc unmanagedValueCase) update(t *testing.T, values map[string]any, ignored
 		t.Errorf("the plan after the apply still changes %v", names)
 	}
 
-	return prior, p.attributes(plan), p.attributes(state), api.writes[0]
+	return prior, planned, p.attributes(state), api.writes[0]
 }
 
 // TestUpdateKeepsValuesTheConfigurationDoesNotSet covers an object with values that were set
@@ -534,6 +565,69 @@ func TestUpdateAppliesValuesTheConfigurationSets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestUpdateAppliesValuesKnownAfterThePlan covers a configuration that takes a value from a
+// resource created in the same run. Terraform does not know the value while it plans, so the
+// plan has to cope with a configuration value that is unknown. During the apply Terraform
+// plans again with the resolved value and the update sends what that plan holds. A value
+// that resolves to the stored one is no change: without another change there is no update.
+// A value that resolves to an empty string is planned as a removal.
+func TestUpdateAppliesValuesKnownAfterThePlan(t *testing.T) {
+	cases := []struct {
+		name      string
+		attribute string
+		// otherChange says that the configuration of the case changes another attribute as
+		// well, so there is an update whatever the value resolves to
+		otherChange bool
+	}{
+		{name: "domain", attribute: "template", otherChange: true},
+		{name: "tag", attribute: "comment"},
+	}
+
+	for _, c := range cases {
+		index := slices.IndexFunc(unmanagedValueCases, func(tc unmanagedValueCase) bool { return tc.name == c.name })
+		if index < 0 {
+			t.Fatalf("there is no case %q", c.name)
+		}
+		tc, attribute := unmanagedValueCases[index], c.attribute
+
+		resolutions := []struct {
+			name   string
+			value  string
+			update bool
+		}{
+			{name: "another value", value: "resolved during the apply", update: true},
+			{name: "the stored value", value: tc.stored[attribute], update: c.otherChange},
+			{name: "an empty string", value: "", update: true},
+		}
+		for _, resolution := range resolutions {
+			t.Run(tc.name+"/"+resolution.name, func(t *testing.T) {
+				unresolved, resolved := maps.Clone(tc.replace), maps.Clone(tc.replace)
+				unresolved[attribute] = tftypes.UnknownValue
+				resolved[attribute] = resolution.value
+
+				_, planned, applied, sent := tc.updateResolving(t, unresolved, resolved)
+
+				if got := valueText(t, planned[attribute]); got != unknownValue {
+					t.Errorf("the plan for %s is %q, want %q", attribute, got, unknownValue)
+				}
+				if updated := sent != nil; updated != resolution.update {
+					t.Fatalf("an update was sent: %t, want %t", updated, resolution.update)
+				}
+				if resolution.update {
+					// The API removes a value that is left out, an empty string is never sent
+					got, ok := sent[attribute]
+					if wanted := resolution.value != ""; ok != wanted || (wanted && got != resolution.value) {
+						t.Errorf("the update sent %s = %v (sent: %t), want %q (sent: %t)", attribute, got, ok, resolution.value, wanted)
+					}
+				}
+				if got := valueText(t, applied[attribute]); got != resolution.value {
+					t.Errorf("%s after the update = %q, want %q", attribute, got, resolution.value)
+				}
+			})
+		}
 	}
 }
 

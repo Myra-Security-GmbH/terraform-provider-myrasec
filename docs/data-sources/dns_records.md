@@ -40,7 +40,7 @@ The following arguments are supported:
 * `alternative_cname_dnssec` The alternative CNAME in the DNSSEC-signed zone (`ax4z-s.com`) that points to the record. Empty when no signed alias exists, for example on reverse mapping domains.
 * `active` Define wether this subdomain should be protected by Myra or not.
 * `enabled` Define wether this DNS record is enabled or not.
-* `paused` Whether the subdomain of this DNS record is paused. Only reported for `A`, `AAAA` and `CNAME` records.
+* `paused` Whether the subdomain of this DNS record is paused. The value only has a meaning for `A`, `AAAA` and `CNAME` records. The attribute is set for every record: it is `false` for every other record type.
 * `priority` Priority of MX records.
 * `port` Port for SRV records.
 * `weight` Weight for SRV records.  

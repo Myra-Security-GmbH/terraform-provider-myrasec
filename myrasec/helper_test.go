@@ -13,6 +13,7 @@ import (
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
@@ -425,6 +426,44 @@ func TestIsStaleVersionError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := isStaleVersionError(tt.err); got != tt.want {
 				t.Errorf("isStaleVersionError() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestConfiguredString covers the values a configuration can hold for a string attribute.
+// Only a known string is a value. Terraform passes an unknown value while it plans a
+// reference to a resource that does not exist yet. Reading the text of such a value panics.
+func TestConfiguredString(t *testing.T) {
+	objectType := cty.Object(map[string]cty.Type{"comment": cty.String})
+	object := func(value cty.Value) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{"comment": value})
+	}
+
+	cases := []struct {
+		name   string
+		config cty.Value
+		want   string
+		set    bool
+	}{
+		{name: "text", config: object(cty.StringVal("a comment")), want: "a comment", set: true},
+		{name: "empty string", config: object(cty.StringVal("")), want: "", set: true},
+		{name: "null", config: object(cty.NullVal(cty.String))},
+		{name: "not known yet", config: object(cty.UnknownVal(cty.String))},
+		{name: "another type", config: object(cty.True)},
+		{name: "another type, not known yet", config: object(cty.UnknownVal(cty.Bool))},
+		{name: "attribute missing", config: cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal("a comment")})},
+		{name: "configuration null", config: cty.NullVal(objectType)},
+		{name: "configuration not known yet", config: cty.UnknownVal(objectType)},
+		{name: "no configuration", config: cty.NilVal},
+		{name: "not an object", config: cty.StringVal("a comment")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, set := configuredString(tc.config, "comment")
+			if got != tc.want || set != tc.set {
+				t.Errorf("configuredString() = %q, %t, want %q, %t", got, set, tc.want, tc.set)
 			}
 		})
 	}
