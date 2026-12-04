@@ -132,18 +132,24 @@ func resourceMyrasecIPFilterCreate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
-	filter, errImport := importExistingIPFilter(filter, domainID, meta)
+	filter, errImport := importExistingIPFilter(filter, domainID, subDomainName, meta)
 	if errImport != nil {
 		log.Printf("[DEBUG] auto-import failed: %s", errImport)
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error creating IP filter",
-			Detail:   formatError(errImport),
+			Detail:   formatError(fmt.Errorf("%w\nAutomatic import also failed: %v", err, errImport)),
 		})
 		return diags
 	}
 
 	setIPFilterData(d, filter, domainID)
+	diags = append(diags, diag.Diagnostic{
+		Severity: diag.Warning,
+		Summary:  "Existing IP filter taken over",
+		Detail: fmt.Sprintf("The create of the IP filter failed: %v\nThe subdomain already has a filter with this type and value (ID %d). This resource manages it from now on. "+
+			"Its comment and its expire date are the ones stored on the server. If they differ from the configuration, the next plan shows it.", err, filter.ID),
+	})
 	return diags
 }
 
@@ -383,8 +389,20 @@ func setIPFilterData(d *schema.ResourceData, filter *myrasec.IPFilter, domainId 
 	d.Set("expire_date", formatDateTime(filter.ExpireDate))
 }
 
-// importExistingIPFilter ...
-func importExistingIPFilter(filter *myrasec.IPFilter, domainId int, meta any) (*myrasec.IPFilter, error) {
+// importExistingIPFilter returns the filter of the subdomain that has the type, the value and
+// the enabled flag of the passed one. The create calls it after every failed create. It finds
+// the filter the API refused the create for only when all three are equal: an existing filter
+// of another type or with another enabled flag is not taken over.
+//
+// The value is compared without regard to case, the API answers addresses in lower case. The
+// subdomain is passed on its own: the filter built from the configuration does not carry it,
+// the requests take it from their path.
+//
+// The search of the API matches every address that holds the searched one, so the lookup
+// reads all pages. A value without a prefix length is not looked up: the API answers every
+// filter with one. The API stores the network address of a filter and an IPv6 address in its
+// short form, a value written in another way finds nothing.
+func importExistingIPFilter(filter *myrasec.IPFilter, domainId int, subDomainName string, meta any) (*myrasec.IPFilter, error) {
 	client := meta.(*myrasec.API)
 
 	s := strings.Split(filter.Value, "/")
@@ -394,27 +412,22 @@ func importExistingIPFilter(filter *myrasec.IPFilter, domainId int, meta any) (*
 
 	params := map[string]string{
 		"type":   filter.Type,
-		"search": s[0],
+		"search": strings.ToLower(s[0]),
 	}
 
-	filters, err := client.ListIPFilters(domainId, filter.SubDomainName, params)
+	found, err := findInPages(params, func(row myrasec.IPFilter) int { return row.ID }, func(params map[string]string) ([]myrasec.IPFilter, error) {
+		return client.ListIPFilters(domainId, subDomainName, params)
+	}, func(row myrasec.IPFilter) bool {
+		return strings.EqualFold(row.Value, filter.Value) &&
+			row.Type == filter.Type &&
+			row.Enabled == filter.Enabled
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	if len(filters) <= 0 {
+	if found == nil {
 		return nil, fmt.Errorf("unable to find existing IP filter for automatic import")
 	}
 
-	for _, f := range filters {
-		if f.Value != filter.Value ||
-			f.Type != filter.Type ||
-			f.Enabled != filter.Enabled {
-			continue
-		}
-
-		return &f, nil
-	}
-
-	return nil, fmt.Errorf("unable to find existing IP filter for automatic import")
+	return found, nil
 }
