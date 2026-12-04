@@ -131,15 +131,9 @@ func dataSourceMyrasecDomainsRead(ctx context.Context, d *schema.ResourceData, m
 			continue
 		}
 
-		var created string
-		if r.Created != nil {
-			created = r.Created.Format(time.RFC3339)
-		}
+		created := formatDateTime(r.Created)
 
-		var modified string
-		if r.Created != nil {
-			modified = r.Modified.Format(time.RFC3339)
-		}
+		modified := formatDateTime(r.Modified)
 
 		domainData = append(domainData, map[string]any{
 			"id":           r.ID,
@@ -152,7 +146,7 @@ func dataSourceMyrasecDomainsRead(ctx context.Context, d *schema.ResourceData, m
 			"verified":     !r.IsPendingVerification(),
 			"reversed":     r.Reversed,
 			"paused":       r.Paused,
-			"paused_until": r.PausedUntil,
+			"paused_until": formatDateTime(r.PausedUntil),
 		})
 	}
 

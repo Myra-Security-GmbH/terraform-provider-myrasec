@@ -108,19 +108,19 @@ func dataSourceMyrasecIPRangesRead(ctx context.Context, d *schema.ResourceData, 
 	for _, r := range ranges {
 		data := map[string]any{
 			"id":       r.ID,
-			"created":  r.Created.Format(time.RFC3339),
-			"modified": r.Modified.Format(time.RFC3339),
+			"created":  formatDateTime(r.Created),
+			"modified": formatDateTime(r.Modified),
 			"network":  r.Network,
 			"enabled":  r.Enabled,
 			"comment":  r.Comment,
 		}
 
 		if r.ValidFrom != nil {
-			data["valid_from"] = r.ValidFrom.Format(time.RFC3339)
+			data["valid_from"] = formatDateTime(r.ValidFrom)
 		}
 
 		if r.ValidTo != nil {
-			data["valid_to"] = r.ValidTo.Format(time.RFC3339)
+			data["valid_to"] = formatDateTime(r.ValidTo)
 		}
 
 		ipRangeData = append(ipRangeData, data)

@@ -94,8 +94,8 @@ func dataSourceMyrasecWAFActionsRead(ctx context.Context, d *schema.ResourceData
 		}
 
 		wafActionData = append(wafActionData, map[string]any{
-			"created":             r.Created.Format(time.RFC3339),
-			"modified":            r.Modified.Format(time.RFC3339),
+			"created":             formatDateTime(r.Created),
+			"modified":            formatDateTime(r.Modified),
 			"name":                r.Name,
 			"available_phases":    r.AvailablePhases,
 			"force_custom_values": r.ForceCustomValues,

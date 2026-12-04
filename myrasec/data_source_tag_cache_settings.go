@@ -104,31 +104,33 @@ func dataSourceMyrasecTagCacheSettingsRead(ctx context.Context, d *schema.Resour
 		f = &tagCacheSettingFilter{}
 	}
 
+	// The path searches the cache settings only. The tags are listed without it. They are
+	// listed only when the filter names no tag.
 	params := map[string]string{}
 	if len(f.path) > 0 {
 		params["search"] = f.path
 	}
 
-	tags, err := listTags(ctx, meta, params)
-	if err != nil {
-		return err
+	tagIDs := []int{f.tagId}
+	if f.tagId <= 0 {
+		tags, diags := listTags(ctx, meta, map[string]string{})
+		if diags.HasError() {
+			return diags
+		}
+
+		tagIDs = make([]int, 0, len(tags))
+		for _, tag := range tags {
+			tagIDs = append(tagIDs, tag.ID)
+		}
 	}
 
 	settingData := make([]any, 0)
-	if f.tagId > 0 {
-		settings, diags := createSettingsData(f.tagId, meta, params)
+	for _, tagID := range tagIDs {
+		settings, diags := createSettingsData(tagID, meta, params)
 		if diags.HasError() {
 			return diags
 		}
 		settingData = append(settingData, settings...)
-	} else {
-		for _, tag := range tags {
-			settings, diags := createSettingsData(tag.ID, meta, params)
-			if diags.HasError() {
-				return diags
-			}
-			settingData = append(settingData, settings...)
-		}
 	}
 
 	if err := d.Set("settings", settingData); err != nil {
@@ -151,8 +153,8 @@ func createSettingsData(tagId int, meta any, params map[string]string) ([]any, d
 	for _, r := range settings {
 		settingData = append(settingData, map[string]any{
 			"id":            r.ID,
-			"created":       r.Created.Format(time.RFC3339),
-			"modified":      r.Modified.Format(time.RFC3339),
+			"created":       formatDateTime(r.Created),
+			"modified":      formatDateTime(r.Modified),
 			"tag_id":        tagId,
 			"type":          r.Type,
 			"path":          r.Path,

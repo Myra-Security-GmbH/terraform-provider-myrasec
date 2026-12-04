@@ -135,8 +135,8 @@ func dataSourceMyrasecTagsRead(ctx context.Context, d *schema.ResourceData, meta
 
 		tag := map[string]any{
 			"id":       res.ID,
-			"created":  res.Created.Format(time.RFC3339),
-			"modified": res.Modified.Format(time.RFC3339),
+			"created":  formatDateTime(res.Created),
+			"modified": formatDateTime(res.Modified),
 			"name":     res.Name,
 			"type":     res.Type,
 			"sort":     res.Sort,
@@ -148,8 +148,8 @@ func dataSourceMyrasecTagsRead(ctx context.Context, d *schema.ResourceData, meta
 		for _, a := range res.Assignments {
 			assignment := map[string]any{
 				"id":             a.ID,
-				"created":        a.Created.Format(time.RFC3339),
-				"modified":       a.Modified.Format(time.RFC3339),
+				"created":        formatDateTime(a.Created),
+				"modified":       formatDateTime(a.Modified),
 				"type":           a.Type,
 				"title":          a.Title,
 				"subdomain_name": a.SubDomainName,

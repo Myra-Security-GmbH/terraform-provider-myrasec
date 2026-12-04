@@ -223,15 +223,9 @@ func dataSourceMyrasecDNSRecordsRead(ctx context.Context, d *schema.ResourceData
 			continue
 		}
 
-		var created string
-		if r.Created != nil {
-			created = r.Created.Format(time.RFC3339)
-		}
+		created := formatDateTime(r.Created)
 
-		var modified string
-		if r.Created != nil {
-			modified = r.Modified.Format(time.RFC3339)
-		}
+		modified := formatDateTime(r.Modified)
 
 		data := map[string]any{
 			"id":                       r.ID,
@@ -261,15 +255,9 @@ func dataSourceMyrasecDNSRecordsRead(ctx context.Context, d *schema.ResourceData
 
 		if r.UpstreamOptions != nil && r.UpstreamOptions.ID != 0 {
 
-			var upstreamCreated string
-			if r.Created != nil {
-				upstreamCreated = r.UpstreamOptions.Created.Format(time.RFC3339)
-			}
+			upstreamCreated := formatDateTime(r.UpstreamOptions.Created)
 
-			var upstreamModified string
-			if r.Created != nil {
-				upstreamModified = r.UpstreamOptions.Modified.Format(time.RFC3339)
-			}
+			upstreamModified := formatDateTime(r.UpstreamOptions.Modified)
 
 			data["upstream_options"] = []map[string]any{
 				{

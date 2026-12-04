@@ -48,13 +48,29 @@ var dataSourceReadLookupFailures = dataSourceReadFailures[1:]
 // dataSourceReadDomainRoutes are the routes the API client finds a domain on
 var dataSourceReadDomainRoutes = []string{"/domains", "/subdomains", "/domain/17/subdomains"}
 
+// dataSourceReadDomainLookup is the lookup of the domain by its name.
+var dataSourceReadDomainLookup = dataSourceReadLookup{
+	requests: []string{"GET /domains?search=example.com"},
+	byName:   true,
+	summary:  "Error fetching domain for given domain name",
+}
+
+// dataSourceReadSubdomainLookup is the lookup of the domain by the name of its subdomain. It
+// is left to the API client and starts with the search for the subdomain.
+var dataSourceReadSubdomainLookup = dataSourceReadLookup{
+	first:   "GET /subdomains?search=www.example.com",
+	routes:  dataSourceReadDomainRoutes,
+	byName:  true,
+	summary: "Error fetching domain for given subdomain name",
+}
+
 // dataSourceReadAPI is a stand-in for the routes the data sources read. It serves GET
 // requests only.
 //
 // For the lookups it knows the user 42 of the credentials, the domain example.com with the
-// ID 17, its subdomain www.example.com and the tag 7. It searches the domain like
-// domainFound and the subdomain like subdomainFound. A read may only request the lookup
-// routes that lookups names.
+// ID 17, its subdomain www.example.com and the tag 7, in the list of the tags and by its
+// ID. It searches the domain like domainFound and the subdomain like subdomainFound. A
+// read may only request the lookup routes that lookups names.
 //
 // A route in lists is served in pages when the request asks for a page and whole
 // otherwise. Every request is recorded with its query. A request with another method, for
@@ -124,7 +140,7 @@ func (a *dataSourceReadAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !a.nothingFound && subdomainFound(subdomain, query.Get("search")) {
 			found = append(found, subdomain)
 		}
-	case "/tags":
+	case "/tags", "/tags/7":
 		found = append(found, map[string]any{"id": 7, "name": "cache", "type": "CACHE", "assignments": []any{}})
 	default:
 		a.t.Errorf("the stand-in has no lookup route %s", r.URL.Path)
@@ -174,6 +190,12 @@ func dataSourceReadListRequest(path string, query map[string]string, page int) s
 	}
 
 	return request
+}
+
+// dataSourceReadPath returns the path of a request as the stand-in records it
+func dataSourceReadPath(request string) string {
+	path, _, _ := strings.Cut(strings.TrimPrefix(request, http.MethodGet+" "), "?")
+	return path
 }
 
 // dataSourceReadHash returns the SHA-256 of a content in hexadecimal digits, the form the
@@ -315,6 +337,9 @@ type dataSourceReadLookup struct {
 	first string
 	// byName marks the lookup of a domain by its name or by the name of its subdomain
 	byName bool
+	// summary is the summary of the error a failed lookup is reported with. Empty leaves
+	// it out of the comparison.
+	summary string
 }
 
 // dataSourceReadVariant is a further configuration of a data source that is read against
@@ -354,6 +379,9 @@ type dataSourceReadCase struct {
 	want []map[string]any
 	// variants holds further configurations that are read once
 	variants []dataSourceReadVariant
+	// withoutDates holds the forms of the first row that lack dates, see
+	// TestDataSourceReadRowsWithoutDates
+	withoutDates []dataSourceReadDateless
 }
 
 // hasLookup reports whether the read sends a request before the list
@@ -407,17 +435,30 @@ func (tc dataSourceReadCase) checkRequests(t *testing.T, got []string, query map
 	}
 }
 
-// checkNoList checks the requests of a read that failed before the list. The list was not
+// firstLookup returns the first request of the lookup where it is compared
+func (tc dataSourceReadCase) firstLookup() string {
+	if len(tc.lookup.requests) > 0 {
+		return tc.lookup.requests[0]
+	}
+
+	return tc.lookup.first
+}
+
+// checkLookupFailed checks a read whose lookup failed: one error with the summary of the
+// lookup, where it is compared, no ID and no rows in the state. The list was not
 // requested. Where the first request of the lookup is compared, it is the wanted one. How
 // often the API client repeats a lookup is not compared.
-func (tc dataSourceReadCase) checkNoList(t *testing.T, got []string) {
+func (tc dataSourceReadCase) checkLookupFailed(t *testing.T, d *schema.ResourceData, diags diag.Diagnostics, got []string) {
 	t.Helper()
 
-	first := tc.lookup.first
-	if len(tc.lookup.requests) > 0 {
-		first = tc.lookup.requests[0]
+	if len(diags) != 1 || diags[0].Severity != diag.Error {
+		t.Errorf("diagnostics = %v, want one error", diags)
+	} else if summary := tc.lookup.summary; summary != "" && diags[0].Summary != summary {
+		t.Errorf("summary of the error = %q, want %q", diags[0].Summary, summary)
 	}
-	if first != "" && (len(got) == 0 || got[0] != first) {
+	dataSourceReadCheckNoState(t, d, tc.attribute)
+
+	if first := tc.firstLookup(); first != "" && (len(got) == 0 || got[0] != first) {
 		t.Errorf("requests = %q, want %q first", got, first)
 	}
 	if listed := tc.onList(got); len(listed) != 0 {
@@ -430,8 +471,7 @@ func (tc dataSourceReadCase) checkNoList(t *testing.T, got []string) {
 func (tc dataSourceReadCase) api(t *testing.T, rows []map[string]any) *dataSourceReadAPI {
 	api := &dataSourceReadAPI{t: t, lists: map[string][]map[string]any{tc.path: rows}, lookups: slices.Clone(tc.lookup.routes)}
 	for _, request := range tc.lookup.requests {
-		path, _, _ := strings.Cut(strings.TrimPrefix(request, http.MethodGet+" "), "?")
-		api.lookups = append(api.lookups, path)
+		api.lookups = append(api.lookups, dataSourceReadPath(request))
 	}
 
 	return api
@@ -447,11 +487,12 @@ func dataSourceReadCases() []dataSourceReadCase {
 	)
 	filter := dataSourceReadFilter
 
-	// The lookup of the domain by its name.
-	domainLookup := dataSourceReadLookup{requests: []string{"GET /domains?search=example.com"}, byName: true}
-	// The lookup of the domain by the name of its subdomain is left to the API client. It
-	// starts with the search for the subdomain.
-	subdomainLookup := dataSourceReadLookup{first: "GET /subdomains?search=www.example.com", routes: dataSourceReadDomainRoutes, byName: true}
+	domainLookup, subdomainLookup := dataSourceReadDomainLookup, dataSourceReadSubdomainLookup
+
+	// The rows without the dates of their record.
+	dateless := []dataSourceReadDateless{
+		dataSourceReadWithout("created"), dataSourceReadWithout("modified"), dataSourceReadWithout("created", "modified"),
+	}
 
 	waitingRooms := []map[string]any{
 		{
@@ -477,8 +518,8 @@ func dataSourceReadCases() []dataSourceReadCase {
 
 	wafActionsWant := []map[string]any{
 		{"name": "Allow", "type": "allow", "available_phases": 1, "force_custom_values": false, "created": created, "modified": modified},
-		{"name": "Block", "type": "block", "available_phases": 1, "force_custom_values": false, "created": created, "modified": modified},
-		{"name": "Add header", "type": "add_header", "available_phases": 3, "force_custom_values": true, "created": created, "modified": modified},
+		{"name": "Block", "type": "block", "available_phases": 1, "force_custom_values": false, "created": "", "modified": ""},
+		{"name": "Add header", "type": "add_header", "available_phases": 3, "force_custom_values": true, "created": "", "modified": ""},
 	}
 
 	wafConditionsWant := []map[string]any{
@@ -488,11 +529,11 @@ func dataSourceReadCases() []dataSourceReadCase {
 		},
 		{
 			"id": 1602, "name": "url", "matching_type": "PREFIX", "alias": "Path", "key": "", "value": "/shop",
-			"category": "REQUEST", "available_phases": 1, "force_custom_values": false, "created": created, "modified": modified,
+			"category": "REQUEST", "available_phases": 1, "force_custom_values": false, "created": "", "modified": "",
 		},
 		{
 			"id": 1603, "name": "host", "matching_type": "EXACT", "alias": "Host header", "key": "", "value": "www.example.com",
-			"category": "HEADER", "available_phases": 1, "force_custom_values": false, "created": created, "modified": modified,
+			"category": "HEADER", "available_phases": 1, "force_custom_values": false, "created": "", "modified": "",
 		},
 	}
 
@@ -503,11 +544,12 @@ func dataSourceReadCases() []dataSourceReadCase {
 			config:   filter(map[string]any{"name": "deploy"}),
 			// The API client asks for the user of the credentials to build the route of the
 			// list. When and how often it does so is not compared.
-			lookup:    dataSourceReadLookup{routes: []string{"/user/me"}},
-			path:      "/user/42/api-keys",
-			query:     map[string]string{"search": "deploy"},
-			paged:     true,
-			attribute: "keys",
+			lookup:       dataSourceReadLookup{routes: []string{"/user/me"}},
+			path:         "/user/42/api-keys",
+			query:        map[string]string{"search": "deploy"},
+			paged:        true,
+			attribute:    "keys",
+			withoutDates: dateless,
 			rows: []map[string]any{
 				{"id": 101, "name": "deploy", "key": "key-of-deploy", "created": createdAPI, "modified": modifiedAPI},
 				{"id": 102, "name": "deploy staging", "key": "key-of-staging", "created": createdAPI, "modified": modifiedAPI},
@@ -521,14 +563,15 @@ func dataSourceReadCases() []dataSourceReadCase {
 			},
 		},
 		{
-			name:      "myrasec_cache_settings",
-			resource:  dataSourceMyrasecCacheSettings,
-			config:    filter(map[string]any{"subdomain_name": "www.example.com", "path": "/assets"}),
-			lookup:    subdomainLookup,
-			path:      "/domain/17/www.example.com/cache-settings",
-			query:     map[string]string{"search": "/assets"},
-			paged:     true,
-			attribute: "settings",
+			name:         "myrasec_cache_settings",
+			resource:     dataSourceMyrasecCacheSettings,
+			config:       filter(map[string]any{"subdomain_name": "www.example.com", "path": "/assets"}),
+			lookup:       subdomainLookup,
+			path:         "/domain/17/www.example.com/cache-settings",
+			query:        map[string]string{"search": "/assets"},
+			paged:        true,
+			attribute:    "settings",
+			withoutDates: dateless,
 			rows: []map[string]any{
 				{
 					"id": 201, "type": "prefix", "path": "/assets", "ttl": 3600, "notFoundTtl": 60, "sort": 1, "enabled": true,
@@ -585,14 +628,15 @@ func dataSourceReadCases() []dataSourceReadCase {
 			},
 		},
 		{
-			name:      "myrasec_ip_filters",
-			resource:  dataSourceMyrasecIPFilters,
-			config:    filter(map[string]any{"subdomain_name": "www.example.com", "search": "192.0.2", "type": "BLACKLIST"}),
-			lookup:    subdomainLookup,
-			path:      "/domain/17/ip-filters/www.example.com",
-			query:     map[string]string{"search": "192.0.2", "type": "BLACKLIST"},
-			paged:     true,
-			attribute: "ipfilters",
+			name:         "myrasec_ip_filters",
+			resource:     dataSourceMyrasecIPFilters,
+			config:       filter(map[string]any{"subdomain_name": "www.example.com", "search": "192.0.2", "type": "BLACKLIST"}),
+			lookup:       subdomainLookup,
+			path:         "/domain/17/ip-filters/www.example.com",
+			query:        map[string]string{"search": "192.0.2", "type": "BLACKLIST"},
+			paged:        true,
+			attribute:    "ipfilters",
+			withoutDates: dateless,
 			rows: []map[string]any{
 				{
 					"id": 401, "type": "BLACKLIST", "value": "192.0.2.10/32", "enabled": true, "comment": "scanner",
@@ -624,9 +668,10 @@ func dataSourceReadCases() []dataSourceReadCase {
 			config:   filter(map[string]any{"search": "198.51.100", "type": "ipv4"}),
 			path:     "/ip-ranges",
 			// The data source lists the enabled ranges only.
-			query:     map[string]string{"enabled": "true", "search": "198.51.100", "ipVersion": "ipv4"},
-			paged:     true,
-			attribute: "ipranges",
+			query:        map[string]string{"enabled": "true", "search": "198.51.100", "ipVersion": "ipv4"},
+			paged:        true,
+			attribute:    "ipranges",
+			withoutDates: dateless,
 			rows: []map[string]any{
 				{
 					"id": 501, "network": "198.51.100.0/25", "enabled": true, "comment": "edge", "validFrom": "2026-01-01T00:00:00+0100",
@@ -676,12 +721,23 @@ func dataSourceReadCases() []dataSourceReadCase {
 			name:     "myrasec_maintenances",
 			resource: dataSourceMyrasecMaintenances,
 			config:   filter(map[string]any{"subdomain_name": "www.example.com"}),
-			// The lookup of the domain is left to the API client. Its first request is not
-			// compared.
-			lookup:    dataSourceReadLookup{routes: dataSourceReadDomainRoutes, byName: true},
+			// The provider looks for a domain with exactly the name of the filter first.
+			// There is none for the name of a subdomain: the lookup of its domain follows
+			// and is left to the API client. See TestDataSourceReadMaintenancesLookup.
+			lookup: dataSourceReadLookup{
+				first:   dataSourceReadListRequest("/domains", map[string]string{"search": "www.example.com"}, 1),
+				routes:  dataSourceReadDomainRoutes,
+				byName:  true,
+				summary: "Error fetching domain for given subdomain name",
+			},
 			path:      "/domain/17/www.example.com/maintenances",
 			paged:     true,
 			attribute: "maintenances",
+			// A maintenance without its dates is no row of the API. The provider must not
+			// fail on it all the same.
+			withoutDates: []dataSourceReadDateless{
+				dataSourceReadWithout("start"), dataSourceReadWithout("end"), dataSourceReadWithout("start", "end"),
+			},
 			rows: []map[string]any{
 				{
 					"id": 701, "start": "2026-12-24T22:00:00+0100", "end": "2026-12-25T02:00:00+0100", "active": true,
@@ -709,14 +765,15 @@ func dataSourceReadCases() []dataSourceReadCase {
 			},
 		},
 		{
-			name:      "myrasec_redirects",
-			resource:  dataSourceMyrasecRedirects,
-			config:    filter(map[string]any{"subdomain_name": "www.example.com", "search": "/old"}),
-			lookup:    subdomainLookup,
-			path:      "/domain/17/redirects/www.example.com",
-			query:     map[string]string{"search": "/old"},
-			paged:     true,
-			attribute: "redirects",
+			name:         "myrasec_redirects",
+			resource:     dataSourceMyrasecRedirects,
+			config:       filter(map[string]any{"subdomain_name": "www.example.com", "search": "/old"}),
+			lookup:       subdomainLookup,
+			path:         "/domain/17/redirects/www.example.com",
+			query:        map[string]string{"search": "/old"},
+			paged:        true,
+			attribute:    "redirects",
+			withoutDates: dateless,
 			rows: []map[string]any{
 				{
 					"id": 801, "type": "permanent", "matchingType": "exact", "subDomainName": "www.example.com.", "source": "/old",
@@ -796,6 +853,8 @@ func dataSourceReadCases() []dataSourceReadCase {
 			path:      "/domain/17/ssl/certificates",
 			paged:     true,
 			attribute: "certificates",
+			// The second row of the case is a certificate without both dates.
+			withoutDates: dateless[:2],
 			rows: []map[string]any{
 				{
 					"id": 1001, "subject": "CN=www.example.com", "algorithm": "RSA-SHA256", "validFrom": "2026-09-01T00:00:00+0000",
@@ -952,10 +1011,11 @@ func dataSourceReadCases() []dataSourceReadCase {
 			resource: dataSourceMyrasecTagCacheSettings,
 			config:   filter(map[string]any{}),
 			// Without a tag in the filter the settings of every tag are listed.
-			lookup:    dataSourceReadLookup{requests: []string{dataSourceReadListRequest("/tags", nil, 1)}},
-			path:      "/tag/7/cache-settings",
-			paged:     true,
-			attribute: "settings",
+			lookup:       dataSourceReadLookup{requests: []string{dataSourceReadListRequest("/tags", nil, 1)}},
+			path:         "/tag/7/cache-settings",
+			paged:        true,
+			attribute:    "settings",
+			withoutDates: dateless,
 			rows: []map[string]any{
 				{
 					"id": 1401, "type": "prefix", "path": "/media", "ttl": 86400, "notFoundTtl": 120, "sort": 3, "enabled": true,
@@ -988,16 +1048,17 @@ func dataSourceReadCases() []dataSourceReadCase {
 			},
 		},
 		{
-			name:      "myrasec_waf_actions",
-			resource:  dataSourceMyrasecWAFActions,
-			config:    filter(map[string]any{}),
-			path:      "/waf/actions",
-			attribute: "waf_actions",
-			// The API sends "forceCustomValues" as a number. Every row carries its dates here.
+			name:         "myrasec_waf_actions",
+			resource:     dataSourceMyrasecWAFActions,
+			config:       filter(map[string]any{}),
+			path:         "/waf/actions",
+			attribute:    "waf_actions",
+			withoutDates: dateless,
+			// The API sends "forceCustomValues" as a number. Only the first row carries dates.
 			rows: []map[string]any{
 				{"name": "Allow", "type": "allow", "availablePhases": 1, "forceCustomValues": 0, "created": createdAPI, "modified": modifiedAPI},
-				{"name": "Block", "type": "block", "availablePhases": 1, "forceCustomValues": 0, "created": createdAPI, "modified": modifiedAPI},
-				{"name": "Add header", "type": "add_header", "availablePhases": 3, "forceCustomValues": 2, "created": createdAPI, "modified": modifiedAPI},
+				{"name": "Block", "type": "block", "availablePhases": 1, "forceCustomValues": 0},
+				{"name": "Add header", "type": "add_header", "availablePhases": 3, "forceCustomValues": 2},
 			},
 			want: wafActionsWant,
 			variants: []dataSourceReadVariant{
@@ -1006,12 +1067,13 @@ func dataSourceReadCases() []dataSourceReadCase {
 			},
 		},
 		{
-			name:      "myrasec_waf_conditions",
-			resource:  dataSourceMyrasecWAFConditions,
-			config:    filter(map[string]any{}),
-			path:      "/waf/conditions",
-			attribute: "waf_conditions",
-			// Every row carries its dates here.
+			name:         "myrasec_waf_conditions",
+			resource:     dataSourceMyrasecWAFConditions,
+			config:       filter(map[string]any{}),
+			path:         "/waf/conditions",
+			attribute:    "waf_conditions",
+			withoutDates: dateless,
+			// Only the first row carries dates.
 			rows: []map[string]any{
 				{
 					"id": 1601, "name": "custom_header", "matchingType": "IREGEX", "alias": "Custom header", "key": "X-Example", "value": "yes",
@@ -1019,11 +1081,11 @@ func dataSourceReadCases() []dataSourceReadCase {
 				},
 				{
 					"id": 1602, "name": "url", "matchingType": "PREFIX", "alias": "Path", "key": "", "value": "/shop",
-					"category": "REQUEST", "availablePhases": 1, "forceCustomValues": false, "created": createdAPI, "modified": modifiedAPI,
+					"category": "REQUEST", "availablePhases": 1, "forceCustomValues": false,
 				},
 				{
 					"id": 1603, "name": "host", "matchingType": "EXACT", "alias": "Host header", "key": "", "value": "www.example.com",
-					"category": "HEADER", "availablePhases": 1, "forceCustomValues": false, "created": createdAPI, "modified": modifiedAPI,
+					"category": "HEADER", "availablePhases": 1, "forceCustomValues": false,
 				},
 			},
 			want: wafConditionsWant,
@@ -1033,16 +1095,17 @@ func dataSourceReadCases() []dataSourceReadCase {
 			},
 		},
 		{
-			name:        "myrasec_waitingrooms of a subdomain",
-			resource:    dataSourceMyrasecWaitingRooms,
-			config:      filter(map[string]any{"subdomain_name": "www.example.com"}),
-			path:        "/waiting-rooms",
-			query:       map[string]string{"subDomainName": "www.example.com"},
-			paged:       true,
-			attribute:   "waitingrooms",
-			idAttribute: "waitingroom_id",
-			rows:        waitingRooms,
-			want:        waitingRoomsWant,
+			name:         "myrasec_waitingrooms of a subdomain",
+			resource:     dataSourceMyrasecWaitingRooms,
+			config:       filter(map[string]any{"subdomain_name": "www.example.com"}),
+			path:         "/waiting-rooms",
+			query:        map[string]string{"subDomainName": "www.example.com"},
+			paged:        true,
+			attribute:    "waitingrooms",
+			idAttribute:  "waitingroom_id",
+			withoutDates: dateless,
+			rows:         waitingRooms,
+			want:         waitingRoomsWant,
 		},
 		{
 			name:        "myrasec_waitingrooms of a domain",
@@ -1066,9 +1129,9 @@ func dataSourceReadCases() []dataSourceReadCase {
 // parameters the configuration is translated into. The state holds an ID and every
 // attribute of every listed object. A paged list is also read with a second page.
 //
-// A list the API refuses, a refused first request and a lookup that finds nothing must
-// end in one error. For a refusal it holds the message of the API. The state has no ID
-// and no rows then and the list is not requested after a failed lookup.
+// A list the API refuses, a refused lookup and a lookup that finds nothing must end in
+// one error. For a refusal it holds the message of the API. The state has no ID and no
+// rows then and the list is not requested after a failed lookup.
 func TestDataSourceRead(t *testing.T) {
 	t.Parallel()
 
@@ -1149,16 +1212,18 @@ func TestDataSourceRead(t *testing.T) {
 			}
 
 			for _, failure := range dataSourceReadLookupFailures {
-				t.Run("the first request fails/"+failure.name, func(t *testing.T) {
+				t.Run("the lookup fails/"+failure.name, func(t *testing.T) {
 					t.Parallel()
 
+					// Only the first request fails: a read that went on after it would find
+					// the domain and the list.
 					api := tc.api(t, tc.rows)
 					api.failFirst = true
 					api.failure = failure
 
 					d, diags, requests := dataSourceReadRun(t, tc.resource(), tc.config, api)
 					dataSourceReadCheckFailure(t, d, diags, tc.attribute, failure)
-					tc.checkNoList(t, requests)
+					tc.checkLookupFailed(t, d, diags, requests)
 				})
 			}
 
@@ -1173,20 +1238,68 @@ func TestDataSourceRead(t *testing.T) {
 					api.nothingFound = true
 
 					d, diags, requests := dataSourceReadRun(t, tc.resource(), tc.config, api)
-					if len(diags) != 1 || diags[0].Severity != diag.Error {
-						t.Errorf("diagnostics = %v, want one error", diags)
-					}
-					dataSourceReadCheckNoState(t, d, tc.attribute)
-					tc.checkNoList(t, requests)
+					tc.checkLookupFailed(t, d, diags, requests)
 				})
 			}
 		})
 	}
 }
 
+// TestDataSourceReadMaintenancesLookup covers what the table of TestDataSourceRead cannot
+// express for the lookup of the maintenances. The provider looks for a domain with
+// exactly the name of the filter first. Only when there is none it asks the API client
+// for the domain of a subdomain with that name.
+func TestDataSourceReadMaintenancesLookup(t *testing.T) {
+	t.Parallel()
+
+	tc := dataSourceReadCaseOf(t, dataSourceReadCases(), "myrasec_maintenances")
+
+	// The name of the domain itself is found in the domain list. It need not be in a
+	// subdomain list: the stand-in does not serve those routes here.
+	t.Run("the domain itself", func(t *testing.T) {
+		t.Parallel()
+
+		const path = "/domain/17/example.com/maintenances"
+		row, want := maps.Clone(tc.rows[0]), maps.Clone(tc.want[0])
+		row["fqdn"], want["subdomain_name"] = "example.com", "example.com"
+
+		api := &dataSourceReadAPI{t: t, lists: map[string][]map[string]any{path: {row}}, lookups: []string{"/domains"}}
+		config := dataSourceReadFilter(map[string]any{"subdomain_name": "example.com"})
+		d, diags, requests := dataSourceReadRun(t, tc.resource(), config, api)
+		dataSourceReadCheckRead(t, d, diags, tc.attribute, []map[string]any{want})
+
+		wantRequests := []string{
+			dataSourceReadListRequest("/domains", map[string]string{"search": "example.com"}, 1),
+			dataSourceReadListRequest(path, nil, 1),
+		}
+		if !slices.Equal(requests, wantRequests) {
+			t.Errorf("requests = %q, want %q", requests, wantRequests)
+		}
+	})
+
+	// The search for the subdomain belongs to the lookup of the API client that follows
+	// when no domain has the name. Its failure is reported with the message of the API.
+	for _, failure := range dataSourceReadLookupFailures {
+		t.Run("the search for the subdomain fails/"+failure.name, func(t *testing.T) {
+			t.Parallel()
+
+			api := tc.api(t, tc.rows)
+			api.failPath = "/subdomains"
+			api.failure = failure
+
+			d, diags, requests := dataSourceReadRun(t, tc.resource(), tc.config, api)
+			dataSourceReadCheckFailure(t, d, diags, tc.attribute, failure)
+			tc.checkLookupFailed(t, d, diags, requests)
+		})
+	}
+}
+
 // TestDataSourceReadTagCacheSettings covers what the table of TestDataSourceRead cannot
-// express for the cache settings of the tags: the settings of several tags in one result
-// and the filter by the tag.
+// express for the cache settings of the tags: the settings of several tags in one result,
+// the search by the path and the filter by the tag.
+//
+// The path searches the settings and never the tags. With a tag in the filter the list of
+// the tags is not requested at all: the stand-in of these cases does not know that route.
 func TestDataSourceReadTagCacheSettings(t *testing.T) {
 	t.Parallel()
 
@@ -1202,76 +1315,90 @@ func TestDataSourceReadTagCacheSettings(t *testing.T) {
 			"enforce": true, "comment": "static files", "created": dataSourceReadCreated, "modified": dataSourceReadModified,
 		}
 	}
-	lists := map[string][]map[string]any{
-		"/tags": {
-			{"id": 7, "name": "cache", "type": "CACHE", "assignments": []any{}},
-			{"id": 8, "name": "media", "type": "CACHE", "assignments": []any{}},
-		},
+	settings := map[string][]map[string]any{
 		"/tag/7/cache-settings": {setting(1401, "/media")},
 		"/tag/8/cache-settings": {setting(1402, "/assets"), setting(1403, "/assets/fonts")},
 	}
-	everyTag := []string{
-		dataSourceReadListRequest("/tags", nil, 1),
-		dataSourceReadListRequest("/tag/7/cache-settings", nil, 1),
-		dataSourceReadListRequest("/tag/8/cache-settings", nil, 1),
+	withTags := maps.Clone(settings)
+	withTags["/tags"] = []map[string]any{
+		{"id": 7, "name": "cache", "type": "CACHE", "assignments": []any{}},
+		{"id": 8, "name": "media", "type": "CACHE", "assignments": []any{}},
 	}
-	// forSettings returns the requests without those for the list of the tags. With a tag
-	// in the filter only the requests for the settings are compared.
-	forSettings := func(requests []string) []string {
-		return slices.DeleteFunc(requests, func(request string) bool { return strings.HasPrefix(request, "GET /tags") })
+	// everyTag returns the requests of a read without a tag in the filter
+	everyTag := func(query map[string]string) []string {
+		return []string{
+			dataSourceReadListRequest("/tags", nil, 1),
+			dataSourceReadListRequest("/tag/7/cache-settings", query, 1),
+			dataSourceReadListRequest("/tag/8/cache-settings", query, 1),
+		}
 	}
+	everySetting := []map[string]any{wanted(1401, 7, "/media"), wanted(1402, 8, "/assets"), wanted(1403, 8, "/assets/fonts")}
 
-	t.Run("every tag", func(t *testing.T) {
-		t.Parallel()
-
-		api := &dataSourceReadAPI{t: t, lists: lists}
-		d, diags, requests := dataSourceReadRun(t, dataSourceMyrasecTagCacheSettings(), dataSourceReadFilter(map[string]any{}), api)
-		dataSourceReadCheckRead(t, d, diags, "settings", []map[string]any{
-			wanted(1401, 7, "/media"), wanted(1402, 8, "/assets"), wanted(1403, 8, "/assets/fonts"),
-		})
-		if !slices.Equal(requests, everyTag) {
-			t.Errorf("requests = %q, want %q", requests, everyTag)
-		}
-	})
-
-	t.Run("one tag and a path", func(t *testing.T) {
-		t.Parallel()
-
-		api := &dataSourceReadAPI{t: t, lists: lists}
-		config := dataSourceReadFilter(map[string]any{"tag_id": 8, "path": "/assets"})
-		d, diags, requests := dataSourceReadRun(t, dataSourceMyrasecTagCacheSettings(), config, api)
-		dataSourceReadCheckRead(t, d, diags, "settings", []map[string]any{
-			wanted(1402, 8, "/assets"), wanted(1403, 8, "/assets/fonts"),
-		})
-
-		want := []string{dataSourceReadListRequest("/tag/8/cache-settings", map[string]string{"search": "/assets"}, 1)}
-		if got := forSettings(requests); !slices.Equal(got, want) {
-			t.Errorf("requests for the settings = %q, want %q", got, want)
-		}
-	})
-
-	for _, failure := range dataSourceReadFailures {
-		t.Run("the list of the second tag fails/"+failure.name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		filter map[string]any
+		lists  map[string][]map[string]any
+		// requests holds the requests of the read
+		requests []string
+		want     []map[string]any
+	}{
+		{
+			name:     "every tag",
+			filter:   map[string]any{},
+			lists:    withTags,
+			requests: everyTag(nil),
+			want:     everySetting,
+		},
+		{
+			// The stand-in does not search: every setting is listed whatever the path is.
+			name:     "a path",
+			filter:   map[string]any{"path": "/assets"},
+			lists:    withTags,
+			requests: everyTag(map[string]string{"search": "/assets"}),
+			want:     everySetting,
+		},
+		{
+			name:     "one tag",
+			filter:   map[string]any{"tag_id": 8},
+			lists:    settings,
+			requests: []string{dataSourceReadListRequest("/tag/8/cache-settings", nil, 1)},
+			want:     everySetting[1:],
+		},
+		{
+			name:     "one tag and a path",
+			filter:   map[string]any{"tag_id": 8, "path": "/assets"},
+			lists:    settings,
+			requests: []string{dataSourceReadListRequest("/tag/8/cache-settings", map[string]string{"search": "/assets"}, 1)},
+			want:     everySetting[1:],
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			api := &dataSourceReadAPI{t: t, lists: lists, failPath: "/tag/8/cache-settings", failure: failure}
-			d, diags, requests := dataSourceReadRun(t, dataSourceMyrasecTagCacheSettings(), dataSourceReadFilter(map[string]any{}), api)
-			dataSourceReadCheckFailure(t, d, diags, "settings", failure)
-			if !slices.Equal(requests, everyTag) {
-				t.Errorf("requests = %q, want %q", requests, everyTag)
-			}
-		})
+			t.Run("read", func(t *testing.T) {
+				t.Parallel()
 
-		t.Run("the list of the tag in the filter fails/"+failure.name, func(t *testing.T) {
-			t.Parallel()
+				api := &dataSourceReadAPI{t: t, lists: tc.lists}
+				d, diags, requests := dataSourceReadRun(t, dataSourceMyrasecTagCacheSettings(), dataSourceReadFilter(tc.filter), api)
+				dataSourceReadCheckRead(t, d, diags, "settings", tc.want)
+				if !slices.Equal(requests, tc.requests) {
+					t.Errorf("requests = %q, want %q", requests, tc.requests)
+				}
+			})
 
-			api := &dataSourceReadAPI{t: t, lists: lists, failPath: "/tag/8/cache-settings", failure: failure}
-			d, diags, requests := dataSourceReadRun(t, dataSourceMyrasecTagCacheSettings(), dataSourceReadFilter(map[string]any{"tag_id": 8}), api)
-			dataSourceReadCheckFailure(t, d, diags, "settings", failure)
+			// The settings of tag 8 are the last list of every case: the requests are the
+			// same and the settings read before must not reach the state.
+			for _, failure := range dataSourceReadFailures {
+				t.Run("the list of tag 8 fails/"+failure.name, func(t *testing.T) {
+					t.Parallel()
 
-			want := []string{dataSourceReadListRequest("/tag/8/cache-settings", nil, 1)}
-			if got := forSettings(requests); !slices.Equal(got, want) {
-				t.Errorf("requests for the settings = %q, want %q", got, want)
+					api := &dataSourceReadAPI{t: t, lists: tc.lists, failPath: "/tag/8/cache-settings", failure: failure}
+					d, diags, requests := dataSourceReadRun(t, dataSourceMyrasecTagCacheSettings(), dataSourceReadFilter(tc.filter), api)
+					dataSourceReadCheckFailure(t, d, diags, "settings", failure)
+					if !slices.Equal(requests, tc.requests) {
+						t.Errorf("requests = %q, want %q", requests, tc.requests)
+					}
+				})
 			}
 		})
 	}

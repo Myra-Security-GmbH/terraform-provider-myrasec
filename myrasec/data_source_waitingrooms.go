@@ -129,8 +129,8 @@ func dataSourceMyrasecWaitingRoomsRead(ctx context.Context, d *schema.ResourceDa
 	for _, r := range waitingRooms {
 		waitingRoomData = append(waitingRoomData, map[string]any{
 			"waitingroom_id":  r.ID,
-			"created":         r.Created.Format(time.RFC3339),
-			"modified":        r.Modified.Format(time.RFC3339),
+			"created":         formatDateTime(r.Created),
+			"modified":        formatDateTime(r.Modified),
 			"subdomain_name":  r.SubDomainName,
 			"name":            r.Name,
 			"vhost_id":        r.VhostId,
