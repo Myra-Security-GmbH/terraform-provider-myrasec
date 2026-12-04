@@ -148,7 +148,7 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error creating redirect",
-			Detail:   formatError(err),
+			Detail:   formatError(fmt.Errorf("%w\nAutomatic import also failed: %v", err, errImport)),
 		})
 		return diags
 	}
@@ -393,7 +393,9 @@ func setRedirectData(d *schema.ResourceData, redirect *myrasec.Redirect, domainI
 	d.Set("domain_id", domainID)
 }
 
-// importExistingRedirect ...
+// importExistingRedirect returns the redirect of the subdomain that has the source and the
+// destination of the passed one. The search of the API matches more than the equal redirect,
+// so the lookup reads all pages.
 func importExistingRedirect(redirect *myrasec.Redirect, domainId int, subDomainName string, meta any) (*myrasec.Redirect, error) {
 	client := meta.(*myrasec.API)
 
@@ -401,22 +403,17 @@ func importExistingRedirect(redirect *myrasec.Redirect, domainId int, subDomainN
 		"search": redirect.Source,
 	}
 
-	redirects, err := client.ListRedirects(domainId, subDomainName, params)
+	found, err := findInPages(params, func(row myrasec.Redirect) int { return row.ID }, func(params map[string]string) ([]myrasec.Redirect, error) {
+		return client.ListRedirects(domainId, subDomainName, params)
+	}, func(row myrasec.Redirect) bool {
+		return row.Source == redirect.Source && row.Destination == redirect.Destination
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	if len(redirects) <= 0 {
+	if found == nil {
 		return nil, fmt.Errorf("unable to find existing redirect for automatic import")
 	}
 
-	for _, r := range redirects {
-		if r.Source != redirect.Source ||
-			r.Destination != redirect.Destination {
-			continue
-		}
-
-		return &r, nil
-	}
-	return nil, fmt.Errorf("unable to find existing redirect for automatic import")
+	return found, nil
 }
