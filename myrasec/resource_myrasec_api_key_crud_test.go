@@ -3,6 +3,7 @@ package myrasec
 import (
 	"context"
 	"maps"
+	"math/big"
 	"net/http"
 	"slices"
 	"strconv"
@@ -10,6 +11,8 @@ import (
 	"testing"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -105,6 +108,17 @@ func TestApiKeyCreate(t *testing.T) {
 		})
 	}
 
+	t.Run("the answer to the create holds no ID", func(t *testing.T) {
+		t.Parallel()
+		_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyCreate: lifecycleData(map[string]any{"name": "terraform", "key": apiKeyPublic, "secret": apiKeySecret})})
+
+		state, diags := lifecycleApply(t, resourceMyrasecApiKey(), client, nil, map[string]any{"name": "terraform"})
+		lifecycleWantError(t, diags, "API returned an API key without a positive ID", "")
+		if state != nil {
+			t.Errorf("state = %v, want none", state)
+		}
+	})
+
 	t.Run("the user is not readable", func(t *testing.T) {
 		t.Parallel()
 		api, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyUser: lifecycleRefusal(http.StatusUnauthorized, "invalid credentials")})
@@ -151,6 +165,22 @@ func TestApiKeyRead(t *testing.T) {
 		}
 		if query := api.last(apiKeyList).query; query.Get("page") != "1" || query.Get("pageSize") != strconv.Itoa(listPageSize) {
 			t.Errorf("list request = %v, want the first page of %d keys", query, listPageSize)
+		}
+	})
+
+	t.Run("reads a key without dates", func(t *testing.T) {
+		t.Parallel()
+		key := apiKeyJSON(nil)
+		delete(key, "created")
+		delete(key, "modified")
+		_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyList: lifecycleData(key)})
+
+		state, diags := resourceMyrasecApiKey().RefreshWithoutUpgrade(context.Background(), stale(), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := apiKeyState(map[string]string{"created": "", "modified": ""}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
 		}
 	})
 
@@ -211,25 +241,110 @@ func TestApiKeyRead(t *testing.T) {
 	})
 }
 
+// TestApiKeyReplace pins a changed name. The API has no call that changes an API key, so
+// the plan replaces the key: the old one is deleted and a new one is created, with a new
+// key and a new secret.
+func TestApiKeyReplace(t *testing.T) {
+	t.Parallel()
+
+	renamed := map[string]any{"name": "renamed"}
+
+	t.Run("the schema needs no update", func(t *testing.T) {
+		t.Parallel()
+		if err := resourceMyrasecApiKey().InternalValidate(nil, true); err != nil {
+			t.Errorf("schema of the resource: %v", err)
+		}
+	})
+
+	t.Run("the plan replaces the key", func(t *testing.T) {
+		t.Parallel()
+		changed, replacing := lifecyclePlan(t, resourceMyrasecApiKey(), apiKeyState(nil), renamed)
+		if !slices.Contains(changed, "name") || !slices.Equal(replacing, []string{"name"}) {
+			t.Errorf("plan changes %v and replaces because of %v, want a new key because of the name", changed, replacing)
+		}
+	})
+
+	// The replacement runs the way Terraform runs it by default: the plan names the attribute
+	// that forces it, then the old key is destroyed and the new one is planned and created
+	// without a prior state. The test fixes what each of the two steps sends and stores.
+	t.Run("the replacement over the protocol destroys the key and creates another", func(t *testing.T) {
+		t.Parallel()
+		api, client := apiKeyClient(t, map[string]lifecycleAnswer{
+			apiKeyDelete: lifecycleData(),
+			apiKeyCreate: lifecycleData(map[string]any{
+				"id": 8, "name": "renamed", "key": "new-" + apiKeyPublic, "secret": "new-" + apiKeySecret,
+				"created": "2026-10-03T09:00:00+0200", "modified": "2026-10-03T09:00:00+0200",
+			}),
+		})
+		p := newProtocolResource(t, "myrasec_api_key", client)
+
+		none := tftypes.NewValue(p.schema.ValueType(), nil)
+		state := p.object(map[string]any{
+			"id": "7", "key_id": big.NewFloat(7), "name": "terraform", "key": apiKeyPublic, "secret": apiKeySecret,
+			"created": "2026-10-01T10:00:00+02:00", "modified": "2026-10-02T11:30:00+02:00",
+		})
+		config := p.object(map[string]any{"name": "renamed"})
+
+		plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+			TypeName: p.name, PriorState: p.encode(state), ProposedNewState: p.encode(p.proposed(state, config)), Config: p.encode(config),
+		})
+		if err != nil || len(plan.Diagnostics) != 0 {
+			t.Fatalf("plan: %v, diagnostics = %v", err, plan.Diagnostics)
+		}
+		name := tftypes.NewAttributePath().WithAttributeName("name")
+		if !slices.ContainsFunc(plan.RequiresReplace, func(path *tftypes.AttributePath) bool { return path.Equal(name) }) {
+			t.Fatalf("plan replaces because of %v, want the name in it", plan.RequiresReplace)
+		}
+
+		destroy, err := p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+			TypeName: p.name, PriorState: p.encode(state), PlannedState: p.encode(none), Config: p.encode(none),
+		})
+		if err != nil || len(destroy.Diagnostics) != 0 {
+			t.Fatalf("destroy: %v, diagnostics = %v", err, destroy.Diagnostics)
+		}
+		if got, want := api.routes(), []string{apiKeyUser, apiKeyDelete}; !slices.Equal(got, want) {
+			t.Fatalf("requests of the destroy = %v, want %v", got, want)
+		}
+
+		created := p.apply(none, p.plan(none, config), config)
+		if got, want := api.routes(), []string{apiKeyUser, apiKeyDelete, apiKeyUser, apiKeyCreate}; !slices.Equal(got, want) {
+			t.Fatalf("requests = %v, want %v", got, want)
+		}
+		if got, want := lifecycleText(t, api.last(apiKeyCreate).body), lifecycleText(t, renamed); got != want {
+			t.Errorf("create body = %s, want %s", got, want)
+		}
+		want := p.object(map[string]any{
+			"id": "8", "key_id": big.NewFloat(8), "name": "renamed", "key": "new-" + apiKeyPublic, "secret": "new-" + apiKeySecret,
+			"created": "2026-10-03T09:00:00+02:00", "modified": "2026-10-03T09:00:00+02:00",
+		})
+		if names := p.changed(want, created); len(names) != 0 {
+			t.Errorf("state differs in %v: %v", names, created)
+		}
+	})
+}
+
 // TestApiKeyDelete pins the destroy: the delete goes to the route of the user and the ID of
-// the key. The API takes the key from the route, so the body is not asserted.
+// the key. The API takes the key from the route, so the destroy needs no other value of the
+// state. The body must not carry the key or its secret.
 func TestApiKeyDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		// missing is an attribute the state does not hold
-		missing string
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
+		without string
 	}{
 		{name: "deletes the key by its ID"},
-		{name: "takes the ID of the resource for a state without key_id", missing: "key_id"},
+		{name: "takes the ID of the resource for a state without key_id", without: "key_id"},
+		{name: "does not need the dates of the state", state: map[string]string{"created": "yesterday", "modified": "yesterday"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyDelete: lifecycleData()})
 
-			prior := apiKeyState(nil)
-			delete(prior.Attributes, tc.missing)
+			prior := apiKeyState(tc.state)
+			delete(prior.Attributes, tc.without)
 			state, diags := lifecycleApply(t, resourceMyrasecApiKey(), client, prior, nil)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
@@ -238,7 +353,13 @@ func TestApiKeyDelete(t *testing.T) {
 				t.Errorf("state = %v after the destroy, want none", state)
 			}
 			if got, want := api.routes(), []string{apiKeyUser, apiKeyDelete}; !slices.Equal(got, want) {
-				t.Errorf("requests = %v, want %v", got, want)
+				t.Fatalf("requests = %v, want %v", got, want)
+			}
+			body := api.last(apiKeyDelete).body
+			for _, secret := range []string{"key", "secret"} {
+				if _, sent := body[secret]; sent {
+					t.Errorf("delete body = %v, want it without the %s", body, secret)
+				}
 			}
 		})
 	}

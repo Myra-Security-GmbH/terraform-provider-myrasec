@@ -8,7 +8,6 @@ import (
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
-	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
@@ -18,7 +17,6 @@ func resourceMyrasecApiKey() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceMyrasecApiKeyCreate,
 		ReadContext:   resourceMyrasecApiKeyRead,
-		UpdateContext: resourceMyrasecApiKeyUpdate,
 		DeleteContext: resourceMyrasecApiKeyDelete,
 		Importer: &schema.ResourceImporter{
 			StateContext: resourceMyrasecApiKeyImport,
@@ -39,10 +37,12 @@ func resourceMyrasecApiKey() *schema.Resource {
 				Computed:    true,
 				Description: "Date of creation.",
 			},
+			// The API has no call that changes an API key, so another name is another key.
 			"name": {
 				Type:        schema.TypeString,
 				Required:    true,
-				Description: "The name of the API key.",
+				ForceNew:    true,
+				Description: "The name of the API key. A change replaces the API key.",
 			},
 			"key": {
 				Type:        schema.TypeString,
@@ -59,6 +59,7 @@ func resourceMyrasecApiKey() *schema.Resource {
 		},
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(30 * time.Second),
+			// No update exists. The timeout stays: without it a configuration that sets it is refused.
 			Update: schema.DefaultTimeout(30 * time.Second),
 		},
 	}
@@ -70,17 +71,7 @@ func resourceMyrasecApiKeyCreate(ctx context.Context, d *schema.ResourceData, me
 
 	var diags diag.Diagnostics
 
-	key, err := buildApiKey(d)
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building API key",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
-	key, err = client.CreateApiKey(key)
+	key, err := client.CreateApiKey(&myrasec.APIKey{Name: d.Get("name").(string)})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -88,6 +79,9 @@ func resourceMyrasecApiKeyCreate(ctx context.Context, d *schema.ResourceData, me
 			Detail:   formatError(err),
 		})
 		return diags
+	}
+	if key.ID <= 0 {
+		return diag.Errorf("API returned an API key without a positive ID")
 	}
 
 	d.SetId(fmt.Sprintf("%d", key.ID))
@@ -126,37 +120,6 @@ func resourceMyrasecApiKeyRead(ctx context.Context, d *schema.ResourceData, meta
 	return diags
 }
 
-// resourceMyrasecApiKeyUpdate ...
-func resourceMyrasecApiKeyUpdate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
-	var diags diag.Diagnostics
-
-	keyID, err := strconv.Atoi(d.Id())
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error parsing API key ID",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
-	log.Printf("[INFO] Updating API key: %v", keyID)
-
-	_, err = buildApiKey(d)
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building API key",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
-	log.Printf("[INFO] Updating API key is not supported. Won't change anything...")
-
-	return diags
-}
-
 // resourceMyrasecApiKeyDelete ...
 func resourceMyrasecApiKeyDelete(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
@@ -175,17 +138,9 @@ func resourceMyrasecApiKeyDelete(ctx context.Context, d *schema.ResourceData, me
 
 	log.Printf("[INFO] Deleting API key: %v", keyID)
 
-	key, err := buildApiKey(d)
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building API key",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
-	_, err = client.DeleteApiKey(key)
+	// The API takes the key from the route. The body carries the ID only, neither the key
+	// nor its secret.
+	_, err = client.DeleteApiKey(&myrasec.APIKey{ID: keyID})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -222,38 +177,6 @@ func resourceMyrasecApiKeyImport(ctx context.Context, d *schema.ResourceData, me
 	return finishImport(ctx, d, meta, resourceMyrasecApiKeyRead)
 }
 
-// buildApiKey ...
-func buildApiKey(d *schema.ResourceData) (*myrasec.APIKey, error) {
-	key := &myrasec.APIKey{
-		Name:   d.Get("name").(string),
-		Key:    d.Get("key").(string),
-		Secret: d.Get("secret").(string),
-	}
-
-	if d.Get("key_id").(int) > 0 {
-		key.ID = d.Get("key_id").(int)
-	} else {
-		id, err := strconv.Atoi(d.Id())
-		if err == nil && id > 0 {
-			key.ID = id
-		}
-	}
-
-	created, err := types.ParseDate(d.Get("created").(string))
-	if err != nil {
-		return nil, err
-	}
-	key.Created = created
-
-	modified, err := types.ParseDate(d.Get("modified").(string))
-	if err != nil {
-		return nil, err
-	}
-	key.Modified = modified
-
-	return key, nil
-}
-
 // findApiKey ...
 func findApiKey(keyID int, meta any) (*myrasec.APIKey, diag.Diagnostics) {
 	var diags diag.Diagnostics
@@ -288,8 +211,8 @@ func findApiKey(keyID int, meta any) (*myrasec.APIKey, diag.Diagnostics) {
 func setApiKeyData(d *schema.ResourceData, key *myrasec.APIKey) {
 	d.SetId(strconv.Itoa(key.ID))
 	d.Set("key_id", key.ID)
-	d.Set("created", key.Created.Format(time.RFC3339))
-	d.Set("modified", key.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(key.Created))
+	d.Set("modified", formatDateTime(key.Modified))
 	d.Set("name", key.Name)
 	d.Set("key", key.Key)
 	// The API returns the secret only in the create response, a read must not overwrite
