@@ -118,7 +118,12 @@ func resourceMyrasecErrorPageCreate(ctx context.Context, d *schema.ResourceData,
 	}
 	client.PruneCache()
 
-	return resourceMyrasecErrorPageRead(ctx, d, meta)
+	diags = resourceMyrasecErrorPageRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("created error page [%d] of subdomain [%s] could not be found during read-back", errorPage.ErrorCode, errorPage.SubDomainName)
+	}
+
+	return diags
 }
 
 // resourceMyrasecErrorPageRead ...
@@ -178,9 +183,15 @@ func resourceMyrasecErrorPageUpdate(ctx context.Context, d *schema.ResourceData,
 		return diags
 	}
 
-	errorPage, diags = findErrorPageByErrorCode(errorPage.SubDomainName, errorPage.ErrorCode, meta, domainID)
+	updated, diags := findErrorPageByErrorCode(errorPage.SubDomainName, errorPage.ErrorCode, meta, domainID)
+	if diags.HasError() {
+		return diags
+	}
+	if updated == nil {
+		return diag.Errorf("updated error page [%d] of subdomain [%s] could not be found during read-back", errorPage.ErrorCode, errorPage.SubDomainName)
+	}
 
-	setErrorPageData(d, errorPage, domainID)
+	setErrorPageData(d, updated, domainID)
 
 	return diags
 }
@@ -203,15 +214,12 @@ func resourceMyrasecErrorPageDelete(ctx context.Context, d *schema.ResourceData,
 
 	log.Printf("[INFO] Deleting error page: %v", pageId)
 
-	errorPage, err := buildErrorPage(d)
-	errorPage.ID = pageId
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building error page",
-			Detail:   formatError(err),
-		})
-		return diags
+	// The delete names the page by its subdomain and error code. The dates of the state are
+	// not sent, so one that cannot be read does not stand in the way of the destroy.
+	errorPage := &myrasec.ErrorPage{
+		ID:            pageId,
+		ErrorCode:     d.Get("error_code").(int),
+		SubDomainName: d.Get("subdomain_name").(string),
 	}
 
 	if errorPage.ID == 0 {
@@ -265,13 +273,9 @@ func resourceMyrasecErrorPageImport(ctx context.Context, d *schema.ResourceData,
 		return nil, fmt.Errorf("unable to find error page [%d] for subdomain [%s]", id, subDomainName)
 	}
 
-	d.SetId(strconv.Itoa(errorPage.ID))
+	// The read finds the page by its subdomain and error code and sets everything else.
 	d.Set("error_code", errorPage.ErrorCode)
-	d.Set("content", "")
-	d.Set("content_hash", createContentHash(errorPage.Content))
 	d.Set("subdomain_name", errorPage.SubDomainName)
-	d.Set("created", errorPage.Created)
-	d.Set("modified", errorPage.Modified)
 
 	return finishImport(ctx, d, meta, resourceMyrasecErrorPageRead)
 }
@@ -359,7 +363,7 @@ func setErrorPageData(d *schema.ResourceData, errorPage *myrasec.ErrorPage, doma
 	d.Set("content", "")
 	d.Set("content_hash", createContentHash(errorPage.Content))
 	d.Set("subdomain_name", errorPage.SubDomainName)
-	d.Set("created", errorPage.Created.Format(time.RFC3339))
-	d.Set("modified", errorPage.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(errorPage.Created))
+	d.Set("modified", formatDateTime(errorPage.Modified))
 	d.Set("domain_id", domainID)
 }
