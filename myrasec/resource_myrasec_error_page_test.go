@@ -488,8 +488,9 @@ func TestErrorPageUpdate(t *testing.T) {
 	}
 }
 
-// TestErrorPageDelete pins the destroy: the page is deleted by its subdomain and error code.
-// The request carries nothing else, so the destroy needs no other value of the state.
+// TestErrorPageDelete pins the destroy: the page is deleted by its subdomain and error code
+// on the route of its domain. The destroy still needs the ID of the resource and the domain.
+// It does not need the stored content and dates, the request carries neither.
 func TestErrorPageDelete(t *testing.T) {
 	t.Parallel()
 
