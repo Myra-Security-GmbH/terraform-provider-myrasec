@@ -113,7 +113,7 @@ func resourceMyrasecWAFRule() *schema.Resource {
 				Optional:         true,
 				ValidateFunc:     validateDateTime,
 				DiffSuppressFunc: suppressEquivalentDateTime,
-				Description:      "Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation.",
+				Description:      "Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. Removing it forces a new rule.",
 			},
 			"name": {
 				Type:        schema.TypeString,
@@ -135,11 +135,12 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			"direction": {
 				Type:     schema.TypeString,
 				Required: true,
+				ForceNew: true,
 				StateFunc: func(i any) string {
 					return strings.ToLower(i.(string))
 				},
 				ValidateFunc: validation.StringInSlice([]string{"in", "out"}, false),
-				Description:  "Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response).",
+				Description:  "Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response). Changing it forces a new rule.",
 			},
 			"sort": {
 				Type:        schema.TypeInt,
@@ -175,6 +176,10 @@ func resourceMyrasecWAFRule() *schema.Resource {
 							Computed:    true,
 							Description: "ID of the WAF rule condition.",
 						},
+						"available_phases": {
+							Type:     schema.TypeInt,
+							Computed: true,
+						},
 						"alias": {
 							Type:     schema.TypeString,
 							Computed: true,
@@ -188,16 +193,19 @@ func resourceMyrasecWAFRule() *schema.Resource {
 							Required: true,
 						},
 						"name": {
-							Type:     schema.TypeString,
-							Required: true,
+							Type:             schema.TypeString,
+							Required:         true,
+							DiffSuppressFunc: suppressConditionNameForm,
 						},
 						"key": {
-							Type:     schema.TypeString,
-							Optional: true,
+							Type:             schema.TypeString,
+							Optional:         true,
+							DiffSuppressFunc: suppressStoredConditionForm,
 						},
 						"value": {
-							Type:     schema.TypeString,
-							Required: true,
+							Type:             schema.TypeString,
+							Required:         true,
+							DiffSuppressFunc: suppressStoredConditionForm,
 						},
 					},
 				},
@@ -241,7 +249,7 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			if err != nil {
 				return err
 			}
-			return nil
+			return forceNewOnRemovedExpireDate(rd)
 		},
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(30 * time.Second),
@@ -343,6 +351,66 @@ func validateConditions(rd *schema.ResourceDiff) error {
 	return nil
 }
 
+// forceNewOnRemovedExpireDate replaces a rule whose expire_date is removed: the API keeps the
+// stored date when an update carries none. A date that is not known before the apply reads
+// as empty here and is no removal.
+func forceNewOnRemovedExpireDate(rd *schema.ResourceDiff) error {
+	if before, after := rd.GetChange("expire_date"); rd.NewValueKnown("expire_date") && before.(string) != "" && after.(string) == "" {
+		return rd.ForceNew("expire_date")
+	}
+	return nil
+}
+
+const (
+	// conditionTrimmed are the characters the API trims from a key or a value: space, tab,
+	// line feed, carriage return, NUL and vertical tab.
+	conditionTrimmed = " \t\n\r\x00\v"
+	// conditionStripped are the characters the API removes from a list of countries or
+	// continents: space, tab, line feed, carriage return, form feed and vertical tab.
+	conditionStripped = " \t\n\r\f\v"
+)
+
+// storedConditionName returns the name of a condition in the form the API stores it. The API
+// looks a name up without regard to case and to trailing blanks.
+func storedConditionName(name string) string {
+	return strings.ToLower(strings.TrimRight(name, " "))
+}
+
+// suppressConditionNameForm is a DiffSuppressFunc for the name of a condition: the API
+// answers the stored name for a configured one that differs from it in case or in trailing
+// blanks only.
+func suppressConditionNameForm(_, oldValue, newValue string, _ *schema.ResourceData) bool {
+	return storedConditionName(oldValue) == storedConditionName(newValue)
+}
+
+// suppressStoredConditionForm is a DiffSuppressFunc for the key and the value of a condition.
+// The API removes the characters of conditionStripped from the value of a country or
+// continent condition and trims the characters of conditionTrimmed from the value of a
+// http_status condition and from the key of a custom_header or header_regex condition. A
+// configured value that differs from the stored one only in that is not a change. Other
+// white space, a no-break space for example, stays a difference.
+func suppressStoredConditionForm(k, oldValue, newValue string, d *schema.ResourceData) bool {
+	separator := strings.LastIndex(k, ".")
+	configured, _ := d.Get(k[:separator+1] + "name").(string)
+	name := storedConditionName(configured)
+
+	switch {
+	case k[separator+1:] == "key" && (name == "custom_header" || name == "header_regex"),
+		k[separator+1:] == "value" && name == "http_status":
+		return strings.Trim(oldValue, conditionTrimmed) == strings.Trim(newValue, conditionTrimmed)
+	case k[separator+1:] == "value" && (name == "country" || name == "continent"):
+		strip := func(r rune) rune {
+			if strings.ContainsRune(conditionStripped, r) {
+				return -1
+			}
+			return r
+		}
+		return strings.Map(strip, oldValue) == strings.Map(strip, newValue)
+	}
+
+	return false
+}
+
 // resourceMyrasecWAFRuleCreate ...
 func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
@@ -374,8 +442,17 @@ func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, m
 		return diags
 	}
 
+	if resp.ID <= 0 {
+		return diag.Errorf("API returned a WAF rule without a positive ID")
+	}
+
 	d.SetId(fmt.Sprintf("%d", resp.ID))
-	return resourceMyrasecWAFRuleRead(ctx, d, meta)
+	diags = resourceMyrasecWAFRuleRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("created WAF rule %d could not be found during read-back", resp.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecWAFRuleRead ...
@@ -477,18 +554,13 @@ func resourceMyrasecWAFRuleDelete(ctx context.Context, d *schema.ResourceData, m
 
 	log.Printf("[INFO] Deleting WAF rule: %v", ruleID)
 
-	rule, err := buildWAFRule(d)
+	// The API takes the rule from the route. The stored values are not needed, so one of them
+	// that cannot be read does not stand in the way of the destroy.
+	_, err = client.DeleteWAFRule(&myrasec.WAFRule{ID: ruleID})
 	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building WAF rule",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
-	_, err = client.DeleteWAFRule(rule)
-	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting WAF rule",
@@ -684,8 +756,8 @@ func setWAFRuleData(d *schema.ResourceData, rule *myrasec.WAFRule, domainID int)
 	d.SetId(strconv.Itoa(rule.ID))
 	d.Set("rule_id", rule.ID)
 	d.Set("uuid", rule.Uuid)
-	d.Set("created", rule.Created.Format(time.RFC3339))
-	d.Set("modified", rule.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(rule.Created))
+	d.Set("modified", formatDateTime(rule.Modified))
 	d.Set("subdomain_name", rule.SubDomainName)
 	d.Set("name", rule.Name)
 	d.Set("description", rule.Description)

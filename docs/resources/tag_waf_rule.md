@@ -41,13 +41,13 @@ The following arguments are supported:
 * `uuid` (*Computed*) UUID of the rule, assigned by the API.
 * `created` (*Computed*) Date of creation.
 * `modified` (*Computed*) Date of last modification.
-* `rule_type` (*Computed*) The type of the rule.
+* `rule_type` (*Computed*) The type of the rule, `tag` for the rule of a tag.
 * `tag_id` (**Required**) The tag ID for the rule.
 * `name` (**Required**) The rule name identifies each rule.
-* `direction` (**Required**) Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response). Valid values are `in` for request or `out` for response.
+* `direction` (**Required**) Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response). Valid values are `in` for request or `out` for response. The API sets the direction when it creates the rule, so changing it forces a new rule.
 * `description` (Optional) Your notes on this rule. Default `""`.
 * `log_identifier` (Optional) A comment to identify the matching rule in the access log. Default `""`.
-* `expire_date` (Optional) Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. The value is an RFC3339 date (`2027-01-01T12:00:00+01:00`), the offset may also be written without the colon as the API returns it (`2027-01-01T12:00:00+0100`). It is compared as a point in time, so the same instant written with another time zone offset causes no diff. A fraction of a second is dropped. An unset date is read back as an empty string.
+* `expire_date` (Optional) Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. The value is an RFC3339 date (`2027-01-01T12:00:00+01:00`), the offset may also be written without the colon as the API returns it (`2027-01-01T12:00:00+0100`). It is compared as a point in time, so the same instant written with another time zone offset causes no diff. A fraction of a second is dropped. An unset date is read back as an empty string. The API keeps the date of a rule when an update carries none, so a rule that has a date while the configuration has none is replaced. That is the case when `expire_date` is removed from the configuration, when the date was set outside Terraform on a rule whose configuration has none and when a rule with a date is imported into a configuration without one. Use `lifecycle { ignore_changes = [expire_date] }` to keep such a rule. Another date is an update in place, also when it is only known after the plan.
 * `sort` (Optional) The order in which the rules take action. Default `1`.
 * `sync` (Optional) Whether the rule is synchronized to the edge nodes. Default `false`.
 * `template` (Optional) Whether the rule is a template that is not applied to traffic. Not sent to the API for tag WAF rules. Default `false`.

@@ -44,10 +44,10 @@ The following arguments are supported:
 * `rule_type` (*Computed*) The type of the rule.
 * `subdomain_name` (**Required**) The subdomain for the rule. To point to the "General domain", you can use the `ALL-0000` (where `0000` is the ID of the domain).
 * `name` (**Required**) The rule name identifies each rule.
-* `direction` (**Required**) Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response). Valid values are `in` for request or `out` for response.
+* `direction` (**Required**) Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response). Valid values are `in` for request or `out` for response. The API sets the direction when it creates the rule, so changing it forces a new rule.
 * `description` (Optional) Your notes on this rule. Default `""`.
 * `log_identifier` (Optional) A comment to identify the matching rule in the access log. Default `""`.
-* `expire_date` (Optional) Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. The value is an RFC3339 date (`2027-01-01T12:00:00+01:00`), the offset may also be written without the colon as the API returns it (`2027-01-01T12:00:00+0100`). It is compared as a point in time, so the same instant written with another time zone offset causes no diff. A fraction of a second is dropped. An unset date is read back as an empty string.
+* `expire_date` (Optional) Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. The value is an RFC3339 date (`2027-01-01T12:00:00+01:00`), the offset may also be written without the colon as the API returns it (`2027-01-01T12:00:00+0100`). It is compared as a point in time, so the same instant written with another time zone offset causes no diff. A fraction of a second is dropped. An unset date is read back as an empty string. The API keeps the date of a rule when an update carries none, so a rule that has a date while the configuration has none is replaced. That is the case when `expire_date` is removed from the configuration, when the date was set outside Terraform on a rule whose configuration has none and when a rule with a date is imported into a configuration without one. Use `lifecycle { ignore_changes = [expire_date] }` to keep such a rule. Another date is an update in place, also when it is only known after the plan.
 * `sort` (Optional) The order in which the rules take action. Default `1`. Sort has to be unique to the WAF rule, two rules for same ```subdomain_name``` cannot share the same `sort` value
 * `sync` (Optional) Whether the rule is synchronized to the edge nodes. Default `false`.
 * `process_next` (Optional) After a rule has been applied, the rule chain will be executed as determined. Default `false`.
@@ -56,6 +56,8 @@ The following arguments are supported:
 * `actions` (**Required**) Refers to actions that are executed when all conditions of a rule are true. See below for argument reference.
 
 ### WAF rule conditions arguments
+**NOTE** Earlier versions of the provider did not read the conditions of a rule into the state. The first refresh after the upgrade writes the conditions the API holds into the state of every `myrasec_waf_rule`. Conditions that were changed outside Terraform are then planned back to the configuration and a configuration without a `conditions` block removes all conditions of the rule. Check the plan before the first apply.
+
 * `conditions.condition_id` (*Computed*) ID of the WAF rule condition.
 * `conditions.name` (**Required**)
 * `conditions.matching_type` (**Required**)  

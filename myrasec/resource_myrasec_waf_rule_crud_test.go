@@ -13,6 +13,8 @@ import (
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -90,10 +92,34 @@ func wafRuleJSON(overrides map[string]any) map[string]any {
 	return rule
 }
 
-// wafRuleState is the state of the rule 7 after a read of wafRuleJSON: the dates in RFC3339
-// and the ID of the domain. Without actions it holds the two of wafRuleJSON. The conditions
-// of the state are not asserted.
-func wafRuleState(overrides map[string]string, actions ...map[string]string) *terraform.InstanceState {
+// wafRuleBlocks writes the conditions and the actions of a state into its attributes the way
+// a read writes them. Without blocks they are the ones of wafRuleJSON.
+func wafRuleBlocks(attributes map[string]string, blocks map[string][]map[string]string) {
+	if blocks == nil {
+		blocks = map[string][]map[string]string{
+			"conditions": {
+				{"condition_id": "71", "name": "url", "matching_type": "PREFIX", "key": "", "value": "/admin", "alias": "Url", "category": "URL", "available_phases": "1"},
+				{"condition_id": "72", "name": "custom_header", "matching_type": "EXACT", "key": "X-Token", "value": "placeholder", "alias": "Custom header", "category": "HEADER", "available_phases": "3"},
+			},
+			"actions": {
+				{"available_phases": "3", "name": "Add header", "type": "add_header", "custom_key": "X-Checked", "value": "yes"},
+				{"available_phases": "1", "name": "Block", "type": "block", "custom_key": "", "value": ""},
+			},
+		}
+	}
+	for _, block := range []string{"conditions", "actions"} {
+		attributes[block+".#"] = strconv.Itoa(len(blocks[block]))
+		for i, entry := range blocks[block] {
+			for name, value := range entry {
+				attributes[fmt.Sprintf("%s.%d.%s", block, i, name)] = value
+			}
+		}
+	}
+}
+
+// wafRuleState is the state a read of wafRuleJSON writes: the dates in RFC3339, the ID of the
+// domain, the conditions and the actions. Without blocks it holds the ones of wafRuleJSON.
+func wafRuleState(overrides map[string]string, blocks map[string][]map[string]string) *terraform.InstanceState {
 	attributes := map[string]string{
 		"id": "7", "rule_id": "7", "uuid": "0b5a3c1e-6d2f-4a8b-9c7d-1e2f3a4b5c6d", "rule_type": "domain",
 		"subdomain_name": wafRuleSubdomain + ".", "domain_id": "1",
@@ -101,39 +127,11 @@ func wafRuleState(overrides map[string]string, actions ...map[string]string) *te
 		"direction": "in", "sort": "3", "sync": "true", "process_next": "false", "enabled": "true",
 		"expire_date": "2027-01-01T12:00:00+01:00",
 		"created":     "2026-10-01T10:00:00+02:00", "modified": "2026-10-02T11:30:00+02:00",
-		"conditions.#":               "2",
-		"conditions.0.name":          "url",
-		"conditions.0.matching_type": "PREFIX",
-		"conditions.0.value":         "/admin",
-		"conditions.1.name":          "custom_header",
-		"conditions.1.matching_type": "EXACT",
-		"conditions.1.key":           "X-Token",
-		"conditions.1.value":         "placeholder",
 	}
 	maps.Copy(attributes, overrides)
-
-	if actions == nil {
-		actions = []map[string]string{
-			{"available_phases": "3", "name": "Add header", "type": "add_header", "custom_key": "X-Checked", "value": "yes"},
-			{"available_phases": "1", "name": "Block", "type": "block", "custom_key": "", "value": ""},
-		}
-	}
-	attributes["actions.#"] = strconv.Itoa(len(actions))
-	for i, action := range actions {
-		for name, value := range action {
-			attributes[fmt.Sprintf("actions.%d.%s", i, name)] = value
-		}
-	}
+	wafRuleBlocks(attributes, blocks)
 
 	return &terraform.InstanceState{ID: attributes["id"], Attributes: attributes}
-}
-
-// wafRuleAttributes returns the attributes of a state the tests compare. The conditions of
-// the state are not asserted.
-func wafRuleAttributes(state *terraform.InstanceState) map[string]string {
-	attributes := maps.Clone(state.Attributes)
-	maps.DeleteFunc(attributes, func(name, _ string) bool { return strings.HasPrefix(name, "conditions.") })
-	return attributes
 }
 
 func wafRuleConfig(overrides map[string]any) map[string]any {
@@ -151,6 +149,78 @@ func wafRuleConfig(overrides map[string]any) map[string]any {
 	}
 	maps.Copy(config, overrides)
 	return config
+}
+
+// wafRuleProtocolValue builds a value of the protocol from a configuration the way the tests
+// write it. An attribute the configuration leaves out is null, a block it leaves out is
+// empty.
+func wafRuleProtocolValue(typ tftypes.Type, value any) tftypes.Value {
+	switch typ := typ.(type) {
+	case tftypes.Object:
+		given, ok := value.(map[string]any)
+		if !ok {
+			return tftypes.NewValue(typ, nil)
+		}
+		attributes := make(map[string]tftypes.Value, len(typ.AttributeTypes))
+		for name, attributeType := range typ.AttributeTypes {
+			attributes[name] = wafRuleProtocolValue(attributeType, given[name])
+		}
+		return tftypes.NewValue(typ, attributes)
+	case tftypes.List:
+		entries, _ := value.([]any)
+		values := make([]tftypes.Value, len(entries))
+		for i, entry := range entries {
+			values[i] = wafRuleProtocolValue(typ.ElementType, entry)
+		}
+		return tftypes.NewValue(typ, values)
+	}
+	return tftypes.NewValue(typ, value)
+}
+
+// wafRuleReplace replaces a rule the way Terraform does it: the plan names the attribute that
+// forces the replacement, the old rule is destroyed and the new one is planned and created
+// without a prior state. It returns the state of the new rule.
+func wafRuleReplace(t *testing.T, p *protocolResource, state, config tftypes.Value, attribute string) tftypes.Value {
+	t.Helper()
+	none := tftypes.NewValue(p.schema.ValueType(), nil)
+
+	plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+		TypeName: p.name, PriorState: p.encode(state), ProposedNewState: p.encode(p.proposed(state, config)), Config: p.encode(config),
+	})
+	if err != nil || len(plan.Diagnostics) != 0 {
+		t.Fatalf("plan: %v, diagnostics = %v", err, plan.Diagnostics)
+	}
+	forcing := tftypes.NewAttributePath().WithAttributeName(attribute)
+	if !slices.ContainsFunc(plan.RequiresReplace, func(path *tftypes.AttributePath) bool { return path.Equal(forcing) }) {
+		t.Fatalf("plan replaces because of %v, want %s in it", plan.RequiresReplace, attribute)
+	}
+
+	destroy, err := p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+		TypeName: p.name, PriorState: p.encode(state), PlannedState: p.encode(none), Config: p.encode(none),
+	})
+	if err != nil || len(destroy.Diagnostics) != 0 {
+		t.Fatalf("destroy: %v, diagnostics = %v", err, destroy.Diagnostics)
+	}
+
+	return p.apply(none, p.plan(none, config), config)
+}
+
+// wafRuleUpdatePlanned plans the configuration against the state over the protocol and
+// checks that the plan is an update in place that changes the attribute.
+func wafRuleUpdatePlanned(t *testing.T, p *protocolResource, state, config tftypes.Value, attribute string) {
+	t.Helper()
+	plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+		TypeName: p.name, PriorState: p.encode(state), ProposedNewState: p.encode(p.proposed(state, config)), Config: p.encode(config),
+	})
+	if err != nil || len(plan.Diagnostics) != 0 {
+		t.Fatalf("plan: %v, diagnostics = %v", err, plan.Diagnostics)
+	}
+	if len(plan.RequiresReplace) != 0 {
+		t.Errorf("plan replaces the rule because of %v, want an update", plan.RequiresReplace)
+	}
+	if changed := p.changed(state, p.decode("plan", plan.PlannedState, plan.Diagnostics)); !slices.Contains(changed, attribute) {
+		t.Errorf("plan changes %v, want %s in it", changed, attribute)
+	}
 }
 
 // wafRuleDomainLookup adds the answers to the lookup of the domain 1 of the subdomain.
@@ -206,8 +276,8 @@ func wafRuleBody(t *testing.T, body map[string]any, names ...string) string {
 }
 
 // TestWAFRuleCreate pins the create: the rule is sent to the route of the subdomain with its
-// conditions and actions and the state takes the rule from the list of the rules. The
-// conditions of the state are not asserted.
+// conditions and actions and the state takes the rule from the list of the rules, with the
+// values the API sets. A refresh of the new rule leaves nothing to plan.
 func TestWAFRuleCreate(t *testing.T) {
 	t.Parallel()
 
@@ -238,7 +308,30 @@ func TestWAFRuleCreate(t *testing.T) {
 				},
 			},
 			answer: wafRuleJSON(nil),
-			state:  wafRuleState(nil),
+			state:  wafRuleState(nil, nil),
+		},
+		{
+			// The API looks the name of a condition up without regard to case and to trailing
+			// blanks and answers the stored name.
+			name: "takes the stored name of a condition for the configured one",
+			config: wafRuleConfig(map[string]any{"conditions": []any{
+				map[string]any{"name": "URL", "matching_type": "PREFIX", "value": "/admin"},
+				map[string]any{"name": "Custom_Header ", "matching_type": "EXACT", "key": "X-Token", "value": "placeholder"},
+			}}),
+			body: map[string]any{
+				"name": "block admin", "description": "keeps the admin area closed", "logIdentifier": "admin", "direction": "in",
+				"sort": 3, "sync": true, "processNext": false, "enabled": true, "expireDate": "2027-01-01T12:00:00+0100",
+				"conditions": []any{
+					map[string]any{"name": "URL", "matchingType": "PREFIX", "value": "/admin"},
+					map[string]any{"name": "Custom_Header ", "matchingType": "EXACT", "key": "X-Token", "value": "placeholder"},
+				},
+				"actions": []any{
+					map[string]any{"type": "add_header", "customKey": "X-Checked", "value": "yes"},
+					map[string]any{"type": "block"},
+				},
+			},
+			answer: wafRuleJSON(nil),
+			state:  wafRuleState(nil, nil),
 		},
 		{
 			name:   "sends the defaults for the attributes the configuration leaves out",
@@ -258,7 +351,7 @@ func TestWAFRuleCreate(t *testing.T) {
 			},
 			state: wafRuleState(map[string]string{
 				"name": "log all", "description": "", "log_identifier": "", "sort": "1", "sync": "false", "expire_date": "",
-			}, map[string]string{"available_phases": "1", "name": "Log", "type": "log", "custom_key": "", "value": ""}),
+			}, map[string][]map[string]string{"actions": {{"available_phases": "1", "name": "Log", "type": "log", "custom_key": "", "value": ""}}}),
 		},
 		{
 			// A rule for responses has the direction "out". The API takes only conditions and
@@ -300,10 +393,16 @@ func TestWAFRuleCreate(t *testing.T) {
 			}),
 			state: wafRuleState(map[string]string{
 				"name": "mark pages", "description": "marks the pages of the shop", "log_identifier": "pages", "direction": "out",
-			},
-				map[string]string{"available_phases": "3", "name": "Add header", "type": "add_header", "custom_key": "X-Checked", "value": "yes"},
-				map[string]string{"available_phases": "3", "name": "Remove header", "type": "remove_header", "custom_key": "", "value": "Server"},
-			),
+			}, map[string][]map[string]string{
+				"conditions": {
+					{"condition_id": "71", "name": "content_type", "matching_type": "PREFIX", "key": "", "value": "text/html", "alias": "Content-Type", "category": "HEADER", "available_phases": "2"},
+					{"condition_id": "72", "name": "custom_header", "matching_type": "EXACT", "key": "X-Token", "value": "placeholder", "alias": "Custom header", "category": "HEADER", "available_phases": "3"},
+				},
+				"actions": {
+					{"available_phases": "3", "name": "Add header", "type": "add_header", "custom_key": "X-Checked", "value": "yes"},
+					{"available_phases": "3", "name": "Remove header", "type": "remove_header", "custom_key": "", "value": "Server"},
+				},
+			}),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,11 +424,19 @@ func TestWAFRuleCreate(t *testing.T) {
 			if name, _ := body["subDomainName"].(string); name == "" || body["template"] == true {
 				t.Errorf("create body = %v, want the rule of a domain", body)
 			}
-			if want := wafRuleAttributes(tc.state); state == nil || !maps.Equal(wafRuleAttributes(state), want) {
-				t.Fatalf("state = %v, want %v", state, want)
+			if state == nil || !maps.Equal(state.Attributes, tc.state.Attributes) {
+				t.Fatalf("state = %v, want %v", state, tc.state.Attributes)
 			}
 			if replanned, _ := lifecyclePlan(t, resourceMyrasecWAFRule(), state, tc.config); len(replanned) != 0 {
 				t.Errorf("plan after the create changes %v, want nothing", replanned)
+			}
+
+			state, diags = resourceMyrasecWAFRule().RefreshWithoutUpgrade(context.Background(), state, client)
+			if len(diags) != 0 || state == nil || !maps.Equal(state.Attributes, tc.state.Attributes) {
+				t.Fatalf("state after a refresh = %v, diagnostics = %v, want %v", state, diags, tc.state.Attributes)
+			}
+			if replanned, _ := lifecyclePlan(t, resourceMyrasecWAFRule(), state, tc.config); len(replanned) != 0 {
+				t.Errorf("plan after the refresh changes %v, want nothing", replanned)
 			}
 		})
 	}
@@ -349,8 +456,8 @@ func TestWAFRuleCreate(t *testing.T) {
 		if got, want := wafRuleRoutes(api), []string{create, wafRuleList}; !slices.Equal(got, want) {
 			t.Errorf("requests = %v, want %v", got, want)
 		}
-		if want := wafRuleAttributes(wafRuleState(map[string]string{"subdomain_name": "ALL-1."})); state == nil || !maps.Equal(wafRuleAttributes(state), want) {
-			t.Errorf("state = %v, want %v", state, want)
+		if want := wafRuleState(map[string]string{"subdomain_name": "ALL-1."}, nil); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
 		}
 	})
 
@@ -397,6 +504,153 @@ func TestWAFRuleCreate(t *testing.T) {
 			t.Errorf("state = %v, want the rule 7", state)
 		}
 	})
+
+	// Without the ID of the new rule nothing can be read or kept, so the create fails.
+	for name, id := range map[string]int{"no ID": 0, "a negative ID": -1} {
+		t.Run("the answer to the create holds "+name, func(t *testing.T) {
+			t.Parallel()
+			answer := wafRuleJSON(map[string]any{"subDomainName": "ALL-1.", "id": id})
+			api, client := wafRuleClient(t, map[string]lifecycleAnswer{"POST /domain/1/ALL-1/waf-rules": lifecycleData(answer)})
+
+			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
+			lifecycleWantError(t, diags, "API returned a WAF rule without a positive ID", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+			if got, want := wafRuleRoutes(api), []string{"POST /domain/1/ALL-1/waf-rules"}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	// A create that ends without a state and without an error would let the next apply
+	// create the rule a second time.
+	t.Run("the new rule is not listed", func(t *testing.T) {
+		t.Parallel()
+		_, client := wafRuleClient(t, map[string]lifecycleAnswer{
+			"POST /domain/1/ALL-1/waf-rules": lifecycleData(wafRuleJSON(map[string]any{"subDomainName": "ALL-1."})),
+			wafRuleList:                      lifecycleData(other),
+		})
+
+		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
+		lifecycleWantError(t, diags, "created WAF rule 7 could not be found during read-back", "")
+	})
+}
+
+// TestWAFRuleRead pins what a refresh takes from the list of the rules: the conditions and
+// the actions the API holds, with the ID, the alias, the category and the phases of each
+// condition.
+func TestWAFRuleRead(t *testing.T) {
+	t.Parallel()
+
+	t.Run("refreshes the conditions and the actions", func(t *testing.T) {
+		t.Parallel()
+		_, client := wafRuleClient(t, map[string]lifecycleAnswer{wafRuleList: lifecycleData(wafRuleJSON(map[string]any{
+			"conditions": []any{map[string]any{"id": 75, "name": "url", "matchingType": "EXACT", "value": "/changed", "alias": "Url", "category": "URL", "availablePhases": 1}},
+			"actions":    []any{map[string]any{"name": "Log", "type": "log", "availablePhases": 1}},
+		}))})
+
+		state, diags := resourceMyrasecWAFRule().RefreshWithoutUpgrade(context.Background(), wafRuleState(nil, nil), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		want := wafRuleState(nil, map[string][]map[string]string{
+			"conditions": {{"condition_id": "75", "name": "url", "matching_type": "EXACT", "key": "", "value": "/changed", "alias": "Url", "category": "URL", "available_phases": "1"}},
+			"actions":    {{"available_phases": "1", "name": "Log", "type": "log", "custom_key": "", "value": ""}},
+		})
+		if state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
+
+	t.Run("reads a rule without dates", func(t *testing.T) {
+		t.Parallel()
+		rule := wafRuleJSON(nil)
+		for _, date := range []string{"created", "modified", "expireDate"} {
+			delete(rule, date)
+		}
+		_, client := wafRuleClient(t, map[string]lifecycleAnswer{wafRuleList: lifecycleData(rule)})
+
+		state, diags := resourceMyrasecWAFRule().RefreshWithoutUpgrade(context.Background(), wafRuleState(nil, nil), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := wafRuleState(map[string]string{"created": "", "modified": "", "expire_date": ""}, nil); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
+}
+
+// TestWAFRuleConditionForm pins that the plan takes the form in which the API stores a
+// condition for the configured one. The API looks the name up without regard to case and to
+// trailing blanks and answers the stored name. It removes space, tab, line feed, carriage
+// return, form feed and vertical tab from the countries and continents of a condition. It
+// trims space, tab, line feed, carriage return, vertical tab and NUL from the value of a
+// http_status condition and from the key of a custom_header or header_regex condition. Any
+// other difference is a change, also one in other white space like a no-break space.
+func TestWAFRuleConditionForm(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// condition is the configured name of the condition and stored the one of the state,
+		// the same without one
+		condition, stored string
+		// key and value are the configured ones, storedKey and storedValue the ones of the
+		// state
+		key, value             string
+		storedKey, storedValue string
+		// want are the attributes the plan changes
+		want []string
+	}{
+		{name: "name in upper case", condition: "URL", stored: "url", value: "/admin", storedValue: "/admin"},
+		{name: "name in mixed case with trailing blanks", condition: "Url  ", stored: "url", value: "/admin", storedValue: "/admin"},
+		{name: "name with a leading blank", condition: " url", stored: "url", value: "/admin", storedValue: "/admin", want: []string{"conditions.0.name"}},
+		{name: "name with a trailing tab", condition: "url\t", stored: "url", value: "/admin", storedValue: "/admin", want: []string{"conditions.0.name"}},
+		{name: "another name", condition: "host", stored: "url", value: "/admin", storedValue: "/admin", want: []string{"conditions.0.name"}},
+
+		{name: "countries with white space", condition: "country", value: "DE, AT", storedValue: "DE,AT"},
+		{name: "countries with every kind of white space the API removes", condition: "country", value: " DE,\tAT,\nCH,\rFR,\fIT,\vES ", storedValue: "DE,AT,CH,FR,IT,ES"},
+		{name: "countries with a no-break space", condition: "country", value: "DE,\u00a0AT", storedValue: "DE,AT", want: []string{"conditions.0.value"}},
+		{name: "countries with a NUL", condition: "country", value: "DE,\x00AT", storedValue: "DE,AT", want: []string{"conditions.0.value"}},
+		{name: "countries of a name in another notation", condition: "Country ", stored: "country", value: "DE, AT", storedValue: "DE,AT"},
+		{name: "other countries", condition: "country", value: "DE, CH", storedValue: "DE,AT", want: []string{"conditions.0.value"}},
+		{name: "continents with white space", condition: "continent", value: "EU, NA", storedValue: "EU,NA"},
+
+		{name: "http_status with white space around it", condition: "http_status", value: " \t\n\r\v\x00404 \t\n\r\v\x00", storedValue: "404"},
+		{name: "http_status of a name in another notation", condition: "HTTP_Status", stored: "http_status", value: " 404 ", storedValue: "404"},
+		{name: "http_status with white space in it", condition: "http_status", value: "40 4", storedValue: "404", want: []string{"conditions.0.value"}},
+		{name: "http_status with a form feed around it", condition: "http_status", value: "\f404", storedValue: "404", want: []string{"conditions.0.value"}},
+		{name: "http_status with a no-break space around it", condition: "http_status", value: "\u00a0404", storedValue: "404", want: []string{"conditions.0.value"}},
+
+		{name: "custom_header key with white space around it", condition: "custom_header", key: " X-Token ", storedKey: "X-Token", value: "yes", storedValue: "yes"},
+		{name: "custom_header key of a name in another notation", condition: "CUSTOM_HEADER", stored: "custom_header", key: " X-Token ", storedKey: "X-Token", value: "yes", storedValue: "yes"},
+		{name: "custom_header key with a no-break space around it", condition: "custom_header", key: "X-Token\u00a0", storedKey: "X-Token", value: "yes", storedValue: "yes", want: []string{"conditions.0.key"}},
+		{name: "header_regex key with white space around it", condition: "header_regex", key: " X-Token ", storedKey: "X-Token", value: "yes", storedValue: "yes"},
+		{name: "custom_header value with white space around it", condition: "custom_header", key: "X-Token", storedKey: "X-Token", value: " yes ", storedValue: "yes", want: []string{"conditions.0.value"}},
+		{name: "cookie key with white space around it", condition: "cookie", key: " session ", storedKey: "session", value: "yes", storedValue: "yes", want: []string{"conditions.0.key"}},
+		{name: "url with white space", condition: "url", value: "/a b", storedValue: "/ab", want: []string{"conditions.0.value"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stored := tc.stored
+			if stored == "" {
+				stored = tc.condition
+			}
+			state := wafRuleState(nil, map[string][]map[string]string{
+				"conditions": {{"condition_id": "71", "name": stored, "matching_type": "EXACT", "key": tc.storedKey, "value": tc.storedValue, "alias": "", "category": "", "available_phases": "1"}},
+				"actions":    {{"available_phases": "1", "name": "Log", "type": "log", "custom_key": "", "value": ""}},
+			})
+			config := wafRuleConfig(map[string]any{
+				"conditions": []any{map[string]any{"name": tc.condition, "matching_type": "EXACT", "key": tc.key, "value": tc.value}},
+				"actions":    []any{map[string]any{"type": "log"}},
+			})
+
+			if changed, _ := lifecyclePlan(t, resourceMyrasecWAFRule(), state, config); !slices.Equal(changed, tc.want) {
+				t.Errorf("plan changes %v, want %v", changed, tc.want)
+			}
+		})
+	}
 }
 
 // TestWAFRuleUpdate pins the update: it goes to the route of the rule with the ID and the
@@ -460,10 +714,13 @@ func TestWAFRuleUpdate(t *testing.T) {
 				"name": "watch admin", "description": "watches the admin area", "log_identifier": "admin-log",
 				"sort": "4", "sync": "false", "process_next": "true", "enabled": "false", "expire_date": "2027-06-01T00:00:00+02:00",
 				"modified": "2026-10-03T09:00:00+02:00",
-			},
-				map[string]string{"available_phases": "1", "name": "Log", "type": "log", "custom_key": "", "value": ""},
-				map[string]string{"available_phases": "3", "name": "Remove header", "type": "remove_header", "custom_key": "", "value": "X-Checked"},
-			),
+			}, map[string][]map[string]string{
+				"conditions": {{"condition_id": "73", "name": "url", "matching_type": "EXACT", "key": "", "value": "/admin/login", "alias": "Url", "category": "URL", "available_phases": "1"}},
+				"actions": {
+					{"available_phases": "1", "name": "Log", "type": "log", "custom_key": "", "value": ""},
+					{"available_phases": "3", "name": "Remove header", "type": "remove_header", "custom_key": "", "value": "X-Checked"},
+				},
+			}),
 		},
 		{
 			name:   "sends the defaults for the attributes the configuration leaves out",
@@ -486,14 +743,14 @@ func TestWAFRuleUpdate(t *testing.T) {
 			state: wafRuleState(map[string]string{
 				"description": "", "log_identifier": "", "sort": "1", "sync": "false", "expire_date": "",
 				"modified": "2026-10-03T09:00:00+02:00",
-			}, map[string]string{"available_phases": "1", "name": "Block", "type": "block", "custom_key": "", "value": ""}),
+			}, map[string][]map[string]string{"actions": {{"available_phases": "1", "name": "Block", "type": "block", "custom_key": "", "value": ""}}}),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := wafRuleClient(t, stored("2026-10-02T11:30:00+0200", tc.answer))
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(tc.prior), tc.config)
+			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(tc.prior, nil), tc.config)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -503,8 +760,8 @@ func TestWAFRuleUpdate(t *testing.T) {
 			if got, want := wafRuleBody(t, wafRuleSent(t, api, wafRuleWrite).body, "id", "modified"), wafRuleBody(t, tc.body, "id", "modified"); got != want {
 				t.Errorf("update body = %s, want %s", got, want)
 			}
-			if want := wafRuleAttributes(tc.state); state == nil || !maps.Equal(wafRuleAttributes(state), want) {
-				t.Fatalf("state = %v, want %v", state, want)
+			if state == nil || !maps.Equal(state.Attributes, tc.state.Attributes) {
+				t.Fatalf("state = %v, want %v", state, tc.state.Attributes)
 			}
 			if replanned, _ := lifecyclePlan(t, resourceMyrasecWAFRule(), state, tc.config); len(replanned) != 0 {
 				t.Errorf("plan after the update changes %v, want nothing", replanned)
@@ -520,7 +777,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := wafRuleClient(t, stored("2026-10-02T12:00:00+0200", wafRuleJSON(nil)))
 
-		state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil), renamed)
+		state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), renamed)
 		lifecycleWantError(t, diags, "Error updating WAF rule", staleMessage)
 		if modified := wafRuleSent(t, api, wafRuleWrite).body["modified"]; modified != "2026-10-02T11:30:00+0200" {
 			t.Errorf("update body: modified = %v, want the one of the state", modified)
@@ -540,7 +797,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 			t.Parallel()
 			_, client := wafRuleClient(t, map[string]lifecycleAnswer{wafRuleWrite: lifecycleRefusal(tc.status, tc.message)})
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil), renamed)
+			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), renamed)
 			lifecycleWantError(t, diags, "Error updating WAF rule", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused update, want the rule 7", state)
@@ -552,7 +809,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := wafRuleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"modified": "yesterday"}), renamed)
+		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"modified": "yesterday"}, nil), renamed)
 		lifecycleWantError(t, diags, "Error building WAF rule", "yesterday")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -563,7 +820,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := wafRuleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"id": "seven"}), renamed)
+		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"id": "seven"}, nil), renamed)
 		lifecycleWantError(t, diags, "Error parsing WAF rule ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -575,7 +832,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		_, client := wafRuleClient(t, map[string]lifecycleAnswer{"GET /subdomains": lifecycleRefusal(http.StatusForbidden, "list denied")})
 
-		prior := wafRuleState(nil)
+		prior := wafRuleState(nil, nil)
 		delete(prior.Attributes, "domain_id")
 		state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, prior, renamed)
 		lifecycleWantError(t, diags, "Error fetching domain for given subdomain name", "list denied")
@@ -585,35 +842,153 @@ func TestWAFRuleUpdate(t *testing.T) {
 	})
 }
 
-// TestWAFRuleReplace pins that a rule does not move to another subdomain: the plan replaces
-// it.
+// TestWAFRuleReplace pins what forces a new rule: another subdomain and another direction, which
+// the API sets with the create only. A removed expire date does it too, the API keeps the
+// stored date when an update carries none. The replacement runs the way Terraform runs it
+// by default: the old rule is destroyed and the new one is created.
 func TestWAFRuleReplace(t *testing.T) {
 	t.Parallel()
 
-	changed, replacing := lifecyclePlan(t, resourceMyrasecWAFRule(), wafRuleState(nil), wafRuleConfig(map[string]any{"subdomain_name": "shop.example.com"}))
-	if !slices.Contains(changed, "subdomain_name") || !slices.Equal(replacing, []string{"subdomain_name"}) {
-		t.Errorf("plan changes %v and replaces because of %v, want a new rule because of the subdomain", changed, replacing)
+	response := []any{map[string]any{"type": "add_header", "custom_key": "X-Checked", "value": "yes"}}
+	unlimited := wafRuleConfig(nil)
+	delete(unlimited, "expire_date")
+	// rule is the rule 8 the API creates and answers, without the expire date for unset.
+	rule := func(overrides map[string]any, unset ...string) map[string]any {
+		created := wafRuleJSON(map[string]any{"id": 8, "created": "2026-10-03T09:00:00+0200", "modified": "2026-10-03T09:00:00+0200"})
+		maps.Copy(created, overrides)
+		for _, name := range unset {
+			delete(created, name)
+		}
+		return created
 	}
+
+	for _, tc := range []struct {
+		name string
+		// attribute is the one that forces the replacement
+		attribute string
+		config    map[string]any
+		// create is the route of the create and created the rule the API answers to it
+		create  string
+		created map[string]any
+		// check looks at what the API reads from the body of the create
+		check func(t *testing.T, body map[string]any)
+	}{
+		{
+			name:      "another direction",
+			attribute: "direction",
+			config:    wafRuleConfig(map[string]any{"direction": "out", "actions": response}),
+			create:    wafRuleCreate,
+			created: rule(map[string]any{"direction": "out", "actions": []any{
+				map[string]any{"name": "Add header", "type": "add_header", "availablePhases": 3, "customKey": "X-Checked", "value": "yes"},
+			}}),
+			check: func(t *testing.T, body map[string]any) {
+				if body["direction"] != "out" {
+					t.Errorf("create body: direction = %v, want out", body["direction"])
+				}
+			},
+		},
+		{
+			name:      "a removed expire date",
+			attribute: "expire_date",
+			config:    unlimited,
+			create:    wafRuleCreate,
+			created:   rule(nil, "expireDate"),
+			check: func(t *testing.T, body map[string]any) {
+				if date, sent := body["expireDate"]; sent {
+					t.Errorf("create body: expireDate = %v, want none", date)
+				}
+			},
+		},
+		{
+			name:      "another subdomain",
+			attribute: "subdomain_name",
+			config:    wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}),
+			create:    "POST /domain/1/ALL-1/waf-rules",
+			created:   rule(map[string]any{"subDomainName": "ALL-1."}),
+			check:     func(*testing.T, map[string]any) {},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// The API holds the rule 7 until it is deleted and the rule 8 once it is created.
+			listed := []map[string]any{wafRuleJSON(nil)}
+			api, client := wafRuleClient(t, wafRuleDomainLookup(map[string]lifecycleAnswer{
+				wafRuleList: func(w http.ResponseWriter, r lifecycleRequest) { lifecycleData(listed...)(w, r) },
+				wafRuleDelete: func(w http.ResponseWriter, r lifecycleRequest) {
+					listed = nil
+					lifecycleData()(w, r)
+				},
+				tc.create: func(w http.ResponseWriter, r lifecycleRequest) {
+					listed = []map[string]any{tc.created}
+					lifecycleData(tc.created)(w, r)
+				},
+			}))
+			p := newProtocolResource(t, "myrasec_waf_rule", client)
+
+			state := p.read(wafRuleProtocolValue(p.schema.ValueType(), map[string]any{"id": "7", "subdomain_name": wafRuleSubdomain + ".", "domain_id": 1}))
+			config := wafRuleProtocolValue(p.schema.ValueType(), tc.config)
+			created := wafRuleReplace(t, p, state, config, tc.attribute)
+
+			routes := wafRuleRoutes(api)
+			if deleted, sent := slices.Index(routes, wafRuleDelete), slices.Index(routes, tc.create); deleted < 0 || sent < deleted {
+				t.Fatalf("requests = %v, want the delete of the rule 7 and then the create", routes)
+			}
+			tc.check(t, wafRuleSent(t, api, tc.create).body)
+			if id := valueText(t, p.attributes(created)["id"]); id != "8" {
+				t.Errorf("state: id = %s, want the rule 8", id)
+			}
+
+			// A refresh of the new rule leaves nothing to plan.
+			refreshed := p.read(created)
+			if names := p.changed(refreshed, p.plan(refreshed, config)); len(names) != 0 {
+				t.Errorf("plan after a refresh of the new rule changes %v, want nothing", names)
+			}
+		})
+	}
+
+	// Another expire date is no reason for a new rule, the API takes it with an update.
+	t.Run("another expire date is an update", func(t *testing.T) {
+		t.Parallel()
+		changed, replacing := lifecyclePlan(t, resourceMyrasecWAFRule(), wafRuleState(nil, nil), wafRuleConfig(map[string]any{"expire_date": "2027-06-01T00:00:00+02:00"}))
+		if !slices.Equal(changed, []string{"expire_date"}) || len(replacing) != 0 {
+			t.Errorf("plan changes %v and replaces because of %v, want an update of the expire date", changed, replacing)
+		}
+	})
+
+	// A date that is only known after the plan, the result of a function or an attribute of
+	// another resource, is no removed date.
+	t.Run("an expire date that is unknown at the plan is an update", func(t *testing.T) {
+		t.Parallel()
+		_, client := wafRuleClient(t, map[string]lifecycleAnswer{wafRuleList: lifecycleData(wafRuleJSON(nil))})
+		p := newProtocolResource(t, "myrasec_waf_rule", client)
+
+		state := p.read(wafRuleProtocolValue(p.schema.ValueType(), map[string]any{"id": "7", "subdomain_name": wafRuleSubdomain + ".", "domain_id": 1}))
+		config := wafRuleProtocolValue(p.schema.ValueType(), wafRuleConfig(map[string]any{"expire_date": tftypes.UnknownValue}))
+		wafRuleUpdatePlanned(t, p, state, config, "expire_date")
+	})
 }
 
 // TestWAFRuleDelete pins the destroy: the delete goes to the route of the rule, which names
-// nothing but its ID. A refused delete keeps the rule in the state.
+// nothing but its ID, so the destroy needs no other value of the state. A rule that is gone
+// already is deleted, every other refusal keeps the rule in the state.
 func TestWAFRuleDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		// without is an attribute the state does not hold
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
 		without string
 	}{
 		{name: "deletes the rule by its route"},
 		{name: "takes the ID of the resource for a state without rule_id", without: "rule_id"},
+		{name: "does not need the dates of the state", state: map[string]string{"created": "yesterday", "modified": "yesterday", "expire_date": "tomorrow"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := wafRuleClient(t, map[string]lifecycleAnswer{wafRuleDelete: lifecycleData()})
 
-			prior := wafRuleState(nil)
+			prior := wafRuleState(tc.state, nil)
 			delete(prior.Attributes, tc.without)
 			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, prior, nil)
 			if len(diags) != 0 {
@@ -624,6 +999,24 @@ func TestWAFRuleDelete(t *testing.T) {
 			}
 			if got, want := api.routes(), []string{wafRuleDelete}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range readErrorCases {
+		if !tc.removed {
+			continue
+		}
+		t.Run("the rule is gone already/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := wafRuleClient(t, map[string]lifecycleAnswer{
+				wafRuleDelete: lifecycleRefusal(tc.status, tc.message),
+				wafRuleList:   lifecycleData(),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing rule failed: state=%v diags=%v", state, diags)
 			}
 		})
 	}
@@ -641,7 +1034,7 @@ func TestWAFRuleDelete(t *testing.T) {
 				wafRuleList:   lifecycleData(wafRuleJSON(nil)),
 			})
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil), nil)
+			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), nil)
 			lifecycleWantError(t, diags, "Error deleting WAF rule", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused delete, want the rule 7", state)
@@ -656,7 +1049,7 @@ func TestWAFRuleDelete(t *testing.T) {
 		t.Parallel()
 		api, client := wafRuleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"id": "seven"}), nil)
+		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"id": "seven"}, nil), nil)
 		lifecycleWantError(t, diags, "Error parsing WAF rule ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -684,8 +1077,11 @@ func TestWAFRuleImport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := wafRuleAttributes(wafRuleState(nil)); len(states) != 1 || !maps.Equal(wafRuleAttributes(states[0]), want) {
-			t.Errorf("imported = %v, want %v", states, want)
+		if want := wafRuleState(nil, nil); len(states) != 1 || !maps.Equal(states[0].Attributes, want.Attributes) {
+			t.Fatalf("imported = %v, want %v", states, want.Attributes)
+		}
+		if planned, _ := lifecyclePlan(t, resourceMyrasecWAFRule(), states[0], wafRuleConfig(nil)); len(planned) != 0 {
+			t.Errorf("plan after the import changes %v, want nothing", planned)
 		}
 		// The API takes the subdomain of the filter with or without the trailing dot.
 		if filter := api.last(wafRuleList).query.Get("subDomain"); strings.TrimSuffix(filter, ".") != wafRuleSubdomain {
@@ -721,8 +1117,8 @@ func TestWAFRuleImport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := wafRuleAttributes(wafRuleState(map[string]string{"subdomain_name": "ALL-1."})); len(states) != 1 || !maps.Equal(wafRuleAttributes(states[0]), want) {
-			t.Errorf("imported = %v, want %v", states, want)
+		if want := wafRuleState(map[string]string{"subdomain_name": "ALL-1."}, nil); len(states) != 1 || !maps.Equal(states[0].Attributes, want.Attributes) {
+			t.Errorf("imported = %v, want %v", states, want.Attributes)
 		}
 		if filter := api.last(wafRuleList).query.Get("subDomain"); strings.TrimSuffix(filter, ".") != "ALL-1" {
 			t.Errorf("list of the rules is filtered by the subdomain %q, want %q", filter, "ALL-1")

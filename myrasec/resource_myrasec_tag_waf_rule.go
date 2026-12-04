@@ -62,7 +62,7 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 				Optional:         true,
 				ValidateFunc:     validateDateTime,
 				DiffSuppressFunc: suppressEquivalentDateTime,
-				Description:      "Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation.",
+				Description:      "Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. Removing it forces a new rule.",
 			},
 			"name": {
 				Type:        schema.TypeString,
@@ -84,11 +84,12 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 			"direction": {
 				Type:     schema.TypeString,
 				Required: true,
+				ForceNew: true,
 				StateFunc: func(i any) string {
 					return strings.ToLower(i.(string))
 				},
 				ValidateFunc: validation.StringInSlice([]string{"in", "out"}, false),
-				Description:  "Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response).",
+				Description:  "Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response). Changing it forces a new rule.",
 			},
 			"sort": {
 				Type:        schema.TypeInt,
@@ -148,16 +149,19 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 							Required: true,
 						},
 						"name": {
-							Type:     schema.TypeString,
-							Required: true,
+							Type:             schema.TypeString,
+							Required:         true,
+							DiffSuppressFunc: suppressConditionNameForm,
 						},
 						"key": {
-							Type:     schema.TypeString,
-							Optional: true,
+							Type:             schema.TypeString,
+							Optional:         true,
+							DiffSuppressFunc: suppressStoredConditionForm,
 						},
 						"value": {
-							Type:     schema.TypeString,
-							Required: true,
+							Type:             schema.TypeString,
+							Required:         true,
+							DiffSuppressFunc: suppressStoredConditionForm,
 						},
 					},
 				},
@@ -201,7 +205,7 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 			if err != nil {
 				return err
 			}
-			return nil
+			return forceNewOnRemovedExpireDate(rd)
 		},
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(30 * time.Second),
@@ -251,8 +255,17 @@ func resourceMyrasecTagWAFRuleCreate(ctx context.Context, d *schema.ResourceData
 		return diags
 	}
 
+	if resp.ID <= 0 {
+		return diag.Errorf("API returned a WAF rule without a positive ID")
+	}
+
 	d.SetId(fmt.Sprintf("%d", resp.ID))
-	return resourceMyrasecTagWAFRuleRead(ctx, d, meta)
+	diags = resourceMyrasecTagWAFRuleRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("created WAF rule %d could not be found during read-back", resp.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecTagWAFRuleRead ...
@@ -358,18 +371,26 @@ func resourceMyrasecTagWAFRuleDelete(ctx context.Context, d *schema.ResourceData
 
 	log.Printf("[INFO] Deleting WAF rule: %v", ruleID)
 
-	rule, err := buildTagWAFRule(d)
-	if err != nil {
+	// The route of the delete names the tag. For a state without it the API would be asked
+	// for the rule under tag 0 and answer that it does not exist, which counts as deleted
+	// below: the state would drop a rule the API still holds.
+	tagID, ok := d.GetOk("tag_id")
+	if !ok {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
-			Summary:  "Error building WAF rule",
-			Detail:   formatError(err),
+			Summary:  "Error parsing resource information",
+			Detail:   formatError(fmt.Errorf("[tag_id] is not set")),
 		})
 		return diags
 	}
 
-	_, err = client.DeleteTagWAFRule(rule)
+	// The API takes the rule from the route. The other stored values are not needed, so one
+	// of them that cannot be read does not stand in the way of the destroy.
+	_, err = client.DeleteTagWAFRule(&myrasec.TagWAFRule{ID: ruleID, TagId: tagID.(int)})
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting WAF rule",
@@ -511,9 +532,12 @@ func setTagWAFRuleData(d *schema.ResourceData, rule *myrasec.TagWAFRule) {
 	d.SetId(strconv.Itoa(rule.ID))
 	d.Set("rule_id", rule.ID)
 	d.Set("uuid", rule.Uuid)
-	d.Set("created", rule.Created.Format(time.RFC3339))
-	d.Set("modified", rule.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(rule.Created))
+	d.Set("modified", formatDateTime(rule.Modified))
 	d.Set("tag_id", rule.TagId)
+	// The client does not pass the rule type of the answer on. The API calls the type of a
+	// rule of a tag "tag".
+	d.Set("rule_type", "tag")
 	d.Set("name", rule.Name)
 	d.Set("description", rule.Description)
 	d.Set("log_identifier", rule.LogIdentifier)
