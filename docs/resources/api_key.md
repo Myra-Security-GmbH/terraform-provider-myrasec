@@ -24,7 +24,7 @@ The following arguments are supported:
 * `key_id` (*Computed*) ID of the API key.
 * `created` (*Computed*) Date of creation.
 * `modified` (*Computed*) Date of last modification.
-* `name` (**Required**) Name of the API key.
+* `name` (**Required**) Name of the API key. The API has no call that changes an API key, so a changed name replaces it: the old key is deleted and a new one is created. The replacement has a new `key` and a new `secret`, clients that use the old pair have to be switched to the new one.
 * `key` (*Computed*) The API key. The attribute is sensitive: it is hidden in plans and CLI output but stored in the state.
 * `secret` (*Computed*) The secret part of the API key. The API returns it only when the key is created, so it is known for keys created by this resource and empty for imported keys. The attribute is sensitive: it is hidden in plans and CLI output but stored in the state.
 
