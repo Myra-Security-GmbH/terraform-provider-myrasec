@@ -171,22 +171,84 @@ func TestWaitingRoomCreate(t *testing.T) {
 		})
 	}
 
+	// A create has to end with a waiting room that has an ID and that the API knows.
+	// Otherwise Terraform would end the apply without a resource and without a reason.
+	for _, tc := range []struct {
+		name string
+		// created is the answer to the create and read the answer to the read after it
+		created lifecycleAnswer
+		read    lifecycleAnswer
+		summary string
+		// requests are the requests that follow the lookup of the subdomain
+		requests []string
+	}{
+		{
+			name:     "the answer to the create holds no ID",
+			created:  lifecycleData(map[string]any{"name": "checkout"}),
+			summary:  "API returned a waiting room without a positive ID",
+			requests: []string{"POST /waiting-room"},
+		},
+		{
+			name:     "the created waiting room is not found at the read",
+			created:  lifecycleData(waitingroomWritten(nil)),
+			read:     lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
+			summary:  "created waiting room 7 could not be found during read-back",
+			requests: []string{"POST /waiting-room", "GET /waiting-room/7"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			answers := map[string]lifecycleAnswer{"GET /subdomains": lifecycleData(vhost), "POST /waiting-room": tc.created}
+			if tc.read != nil {
+				answers["GET /waiting-room/7"] = tc.read
+			}
+			api, client := lifecycleClient(t, answers)
+
+			state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, nil, waitingroomConfig(nil))
+			lifecycleWantError(t, diags, tc.summary, "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+			if got, want := api.routes(), append([]string{"GET /subdomains"}, tc.requests...); !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	t.Run("the read after the create is refused", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			"GET /subdomains":     lifecycleData(vhost),
+			"POST /waiting-room":  lifecycleData(waitingroomWritten(nil)),
+			"GET /waiting-room/7": lifecycleRefusal(http.StatusInternalServerError, "server error"),
+		})
+
+		// The waiting room exists, so it stays in the state with its ID.
+		state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, nil, waitingroomConfig(nil))
+		lifecycleWantError(t, diags, "Error fetching waiting room", "server error")
+		if state == nil || state.ID != "7" {
+			t.Errorf("state = %v, want the created waiting room 7", state)
+		}
+	})
+
 	// The waiting room is created for the ID of the subdomain. Without exactly one
-	// subdomain of that name there is nothing to create it for.
+	// subdomain of that name there is nothing to create it for. A lookup the API refuses
+	// is reported with the error of the API.
 	for _, tc := range []struct {
 		name   string
 		answer lifecycleAnswer
+		detail string
 	}{
-		{name: "no subdomain has the name", answer: lifecycleData()},
-		{name: "two subdomains have the name", answer: lifecycleData(vhost, map[string]any{"id": 43, "label": waitingroomSubdomain})},
-		{name: "the lookup is refused", answer: lifecycleRefusal(http.StatusForbidden, "list denied")},
+		{name: "no subdomain has the name", answer: lifecycleData(), detail: "expected exactly one vhost"},
+		{name: "two subdomains have the name", answer: lifecycleData(vhost, map[string]any{"id": 43, "label": waitingroomSubdomain}), detail: "expected exactly one vhost"},
+		{name: "the lookup is refused", answer: lifecycleRefusal(http.StatusForbidden, "list denied"), detail: "list denied"},
 	} {
 		t.Run("subdomain lookup/"+tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{"GET /subdomains": tc.answer})
 
 			state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, nil, waitingroomConfig(nil))
-			lifecycleWantError(t, diags, "Error building waiting room setting", "vhost")
+			lifecycleWantError(t, diags, "Error building waiting room setting", tc.detail)
 			if state != nil {
 				t.Errorf("state = %v, want none", state)
 			}
@@ -229,6 +291,22 @@ func TestWaitingRoomRead(t *testing.T) {
 		}
 	})
 
+	t.Run("reads an answer without dates", func(t *testing.T) {
+		t.Parallel()
+		room := waitingroomJSON(nil)
+		delete(room, "created")
+		delete(room, "modified")
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{"GET /waiting-room/7": lifecycleData(room)})
+
+		state, diags := resourceMyrasecWaitingRoom().RefreshWithoutUpgrade(context.Background(), stale(), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := waitingroomState(map[string]string{"created": "", "modified": ""}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
+
 	for _, tc := range readErrorCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -261,13 +339,38 @@ func TestWaitingRoomRead(t *testing.T) {
 }
 
 // TestWaitingRoomUpdate pins the update: the planned waiting room is sent to the route of
-// its ID with the dates of the state and the state holds the updated waiting room. The
-// answer to an update carries no content, so the content hash of the state is not asserted
-// after an update.
+// its ID with the dates of the state. The state holds only the hash of the content, so an
+// update that leaves the content alone reads the content the API holds and sends it back.
+// The answer to an update carries no content, the state takes the hash of the one sent.
 func TestWaitingRoomUpdate(t *testing.T) {
 	t.Parallel()
 
-	const changedContent = "<html><body>Back soon</body></html>"
+	const (
+		read, write    = "GET /waiting-room/7", "PUT /waiting-room/7"
+		changedContent = "<html><body>Back soon</body></html>"
+		stale          = "The record has been edited in the meantime."
+	)
+	// stored are the answers of an API that holds the waiting room 7. Like the API it takes
+	// the modified date of an update for the version the update is based on and refuses
+	// another one than its own. It takes over the body of an update it accepts and answers
+	// it without the content.
+	stored := func(overrides map[string]any) map[string]lifecycleAnswer {
+		room := waitingroomJSON(overrides)
+		return map[string]lifecycleAnswer{
+			read: func(w http.ResponseWriter, r lifecycleRequest) { lifecycleData(room)(w, r) },
+			write: func(w http.ResponseWriter, r lifecycleRequest) {
+				if r.body["modified"] != room["modified"] {
+					accessError(w, http.StatusBadRequest, stale)
+					return
+				}
+				maps.Copy(room, r.body)
+				room["modified"] = "2026-10-03T09:00:00+0200"
+				answer := maps.Clone(room)
+				delete(answer, "content")
+				lifecycleData(answer)(w, r)
+			},
+		}
+	}
 	// changed is the configuration that changes every attribute an update can change.
 	changed := func() map[string]any {
 		return waitingroomConfig(map[string]any{
@@ -275,61 +378,101 @@ func TestWaitingRoomUpdate(t *testing.T) {
 			"paths": []any{"/pay"}, "content": changedContent,
 		})
 	}
-	// room are the attributes of the waiting room the update changes besides the content.
-	room := map[string]any{"name": "renamed", "maxConcurrent": 200, "sessionTimeout": 120, "waitRefresh": 15, "paths": []any{"/pay"}}
-	// sent is the body of the update for changed.
-	sent := func() map[string]any {
-		body := waitingroomJSON(room)
-		body["content"] = changedContent
-		return body
-	}
-	// answers are the answers of the API that holds the updated waiting room: the update is
-	// answered without the content, a read with it. The tests fix the write only, a read
-	// next to it is answered as well.
-	answers := func() map[string]lifecycleAnswer {
-		updated := map[string]any{"modified": "2026-10-03T09:00:00+0200", "content": changedContent}
-		maps.Copy(updated, room)
-		return map[string]lifecycleAnswer{
-			"PUT /waiting-room/7": lifecycleData(waitingroomWritten(updated)),
-			"GET /waiting-room/7": lifecycleData(waitingroomJSON(updated)),
-		}
-	}
-	// writes are the requests that are no read.
-	writes := func(api *lifecycleAPI) []string {
-		return slices.DeleteFunc(api.routes(), func(route string) bool { return strings.HasPrefix(route, "GET ") })
+	// renamed is the configuration that changes the name and leaves the content alone.
+	renamed := func() map[string]any { return waitingroomConfig(map[string]any{"name": "renamed"}) }
+	// withoutContent is renamed without a content.
+	withoutContent := func() map[string]any {
+		config := renamed()
+		delete(config, "content")
+		return config
 	}
 
-	t.Run("sends the planned waiting room and stores the updated one", func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config map[string]any
+		// requests are the requests of the update
+		requests []string
+		// body overwrites attributes of the stored waiting room in the body of the update
+		// and state those of the state. paths are the paths of the state.
+		body  map[string]any
+		state map[string]string
+		paths []string
+	}{
+		{
+			name:     "sends the configured content without a read of the stored one",
+			config:   changed(),
+			requests: []string{write},
+			body: map[string]any{
+				"name": "renamed", "maxConcurrent": 200, "sessionTimeout": 120, "waitRefresh": 15,
+				"paths": []any{"/pay"}, "content": changedContent,
+			},
+			state: map[string]string{
+				"name": "renamed", "max_concurrent": "200", "session_timeout": "120", "wait_refresh": "15",
+				"content_hash": createContentHash(changedContent),
+			},
+			paths: []string{"/pay"},
+		},
+		{
+			name:     "sends the stored content when the content is left alone",
+			config:   renamed(),
+			requests: []string{read, write},
+			body:     map[string]any{"name": "renamed"},
+			state:    map[string]string{"name": "renamed"},
+		},
+		{
+			name:     "sends the stored content for a configuration without content",
+			config:   withoutContent(),
+			requests: []string{read, write},
+			body:     map[string]any{"name": "renamed"},
+			state:    map[string]string{"name": "renamed"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, stored(nil))
+
+			state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, waitingroomState(nil), tc.config)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if got := api.routes(); !slices.Equal(got, tc.requests) {
+				t.Fatalf("requests = %v, want %v", got, tc.requests)
+			}
+			if got, want := waitingroomBody(t, api.last(write).body), waitingroomBody(t, waitingroomJSON(tc.body)); got != want {
+				t.Errorf("update body = %s, want %s", got, want)
+			}
+
+			want := waitingroomState(map[string]string{"modified": "2026-10-03T09:00:00+02:00"}, tc.paths...)
+			maps.Copy(want.Attributes, tc.state)
+			if state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+				t.Fatalf("state = %v, want %v", state, want.Attributes)
+			}
+			if replanned, _ := lifecyclePlan(t, resourceMyrasecWaitingRoom(), state, tc.config); len(replanned) != 0 {
+				t.Errorf("plan after the update changes %v, want nothing", replanned)
+			}
+		})
+	}
+
+	// The waiting room was changed after the last refresh, so the API holds a newer version
+	// than the state. The read of the stored content must not renew the version of the
+	// update: the update carries the modified date of the state and the API refuses it.
+	t.Run("sends the version of the state after the read of the stored content", func(t *testing.T) {
 		t.Parallel()
-		api, client := lifecycleClient(t, answers())
+		api, client := lifecycleClient(t, stored(map[string]any{"modified": "2026-10-02T12:00:00+0200"}))
 
-		state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, waitingroomState(nil), changed())
-		if len(diags) != 0 {
-			t.Fatalf("diagnostics = %v, want none", diags)
+		_, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, waitingroomState(nil), renamed())
+		lifecycleWantError(t, diags, "Error updating waiting room setting", stale)
+		if got, want := api.routes(), []string{read, write}; !slices.Equal(got, want) {
+			t.Fatalf("requests = %v, want %v", got, want)
 		}
-		if got, want := writes(api), []string{"PUT /waiting-room/7"}; !slices.Equal(got, want) {
-			t.Fatalf("writes = %v, want %v", got, want)
-		}
-		if got, want := waitingroomBody(t, api.last("PUT /waiting-room/7").body), waitingroomBody(t, sent()); got != want {
-			t.Errorf("update body = %s, want %s", got, want)
-		}
-
-		want := waitingroomState(map[string]string{
-			"name": "renamed", "max_concurrent": "200", "session_timeout": "120", "wait_refresh": "15", "modified": "2026-10-03T09:00:00+02:00",
-		}, "/pay")
-		if state == nil {
-			t.Fatal("no state after the update")
-		}
-		delete(want.Attributes, "content_hash")
-		delete(state.Attributes, "content_hash")
-		if !maps.Equal(state.Attributes, want.Attributes) {
-			t.Errorf("state = %v, want %v", state, want.Attributes)
+		if modified := api.last(write).body["modified"]; modified != "2026-10-02T11:30:00+0200" {
+			t.Errorf("update body: modified = %v, want the one of the state", modified)
 		}
 	})
 
 	t.Run("takes the ID of the resource for a state without waitingroom_id", func(t *testing.T) {
 		t.Parallel()
-		api, client := lifecycleClient(t, answers())
+		api, client := lifecycleClient(t, stored(nil))
 
 		prior := waitingroomState(nil)
 		delete(prior.Attributes, "waitingroom_id")
@@ -337,7 +480,7 @@ func TestWaitingRoomUpdate(t *testing.T) {
 		if len(diags) != 0 {
 			t.Fatalf("diagnostics = %v, want none", diags)
 		}
-		if id := api.last("PUT /waiting-room/7").body["id"]; id != 7.0 {
+		if id := api.last(write).body["id"]; id != 7.0 {
 			t.Errorf("update body: id = %v, want 7", id)
 		}
 		if state == nil || state.Attributes["waitingroom_id"] != "7" {
@@ -348,11 +491,30 @@ func TestWaitingRoomUpdate(t *testing.T) {
 	for _, tc := range updateErrorCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			api, client := lifecycleClient(t, map[string]lifecycleAnswer{"PUT /waiting-room/7": lifecycleRefusal(tc.status, tc.message)})
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{write: lifecycleRefusal(tc.status, tc.message)})
 
 			_, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, waitingroomState(nil), changed())
 			lifecycleWantError(t, diags, "Error updating waiting room setting", wantErrorDetail(tc.status, tc.message))
-			if got, want := api.routes(), []string{"PUT /waiting-room/7"}; !slices.Equal(got, want) {
+			if got, want := api.routes(), []string{write}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	// Without the stored content there is nothing to send for an update that leaves the
+	// content alone. A waiting room that is gone asks for a new plan, nothing is written.
+	for _, tc := range readErrorCases {
+		t.Run("the stored content cannot be read/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{read: lifecycleRefusal(tc.status, tc.message)})
+
+			_, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, waitingroomState(nil), renamed())
+			if tc.removed {
+				lifecycleWantError(t, diags, "waiting room 7 no longer exists, run terraform plan again", "")
+			} else {
+				lifecycleWantError(t, diags, "Error fetching waiting room", wantErrorDetail(tc.status, tc.message))
+			}
+			if got, want := api.routes(), []string{read}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
 			}
 		})
@@ -382,25 +544,39 @@ func TestWaitingRoomUpdate(t *testing.T) {
 }
 
 // TestWaitingRoomDelete pins the destroy: the delete goes to the route of the ID of the
-// waiting room. The API takes the waiting room from the route, so the body is not asserted.
+// waiting room. The API takes the waiting room from the route, so the destroy needs no
+// other value of the state and the body is not asserted.
 func TestWaitingRoomDelete(t *testing.T) {
 	t.Parallel()
 
-	t.Run("deletes the waiting room by its ID", func(t *testing.T) {
-		t.Parallel()
-		api, client := lifecycleClient(t, map[string]lifecycleAnswer{"DELETE /waiting-room/7": lifecycleData()})
+	for _, tc := range []struct {
+		name string
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
+		without string
+	}{
+		{name: "deletes the waiting room by its ID"},
+		{name: "does not need the dates of the state", state: map[string]string{"created": "yesterday", "modified": "yesterday"}},
+		{name: "does not look up the subdomain for a state without vhost_id", without: "vhost_id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{"DELETE /waiting-room/7": lifecycleData()})
 
-		state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, waitingroomState(nil), nil)
-		if len(diags) != 0 {
-			t.Fatalf("diagnostics = %v, want none", diags)
-		}
-		if state != nil {
-			t.Errorf("state = %v after the destroy, want none", state)
-		}
-		if got, want := api.routes(), []string{"DELETE /waiting-room/7"}; !slices.Equal(got, want) {
-			t.Errorf("requests = %v, want %v", got, want)
-		}
-	})
+			prior := waitingroomState(tc.state)
+			delete(prior.Attributes, tc.without)
+			state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, prior, nil)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if state != nil {
+				t.Errorf("state = %v after the destroy, want none", state)
+			}
+			if got, want := api.routes(), []string{"DELETE /waiting-room/7"}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
 
 	for _, tc := range []apiErrorCase{
 		{name: "forbidden", status: http.StatusForbidden, message: "delete denied"},
