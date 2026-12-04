@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -59,6 +60,14 @@ func sslProviderCredentialsConfig(overrides map[string]any) map[string]any {
 	}
 	maps.Copy(config, overrides)
 	return config
+}
+
+// sslProviderCredentialsSet returns the attributes that have a value. The SDK writes an
+// attribute without a value as an empty one or leaves it out, both mean the same.
+func sslProviderCredentialsSet(attributes map[string]string) map[string]string {
+	set := maps.Clone(attributes)
+	maps.DeleteFunc(set, func(_, value string) bool { return value == "" })
+	return set
 }
 
 // TestSSLProviderCredentialsCreate pins the create: the configuration is sent with the names
@@ -135,6 +144,19 @@ func TestSSLProviderCredentialsCreate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("the answer to the create holds no ID", func(t *testing.T) {
+		t.Parallel()
+		answer := sslProviderCredentialsJSON(nil)
+		delete(answer, "id")
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{sslProviderCredentialsCreate: lifecycleData(answer)})
+
+		state, diags := lifecycleApply(t, resourceMyrasecSSLProviderCredentials(), client, nil, sslProviderCredentialsConfig(nil))
+		lifecycleWantError(t, diags, "API returned SSL provider credentials without a positive ID", "")
+		if state != nil {
+			t.Errorf("state = %v, want none", state)
+		}
+	})
 
 	for _, tc := range []apiErrorCase{
 		{name: "invalid", status: http.StatusBadRequest, message: "The EAB credentials are not valid."},
@@ -219,7 +241,10 @@ func TestSSLProviderCredentialsRead(t *testing.T) {
 // TestSSLProviderCredentialsUpdate pins the update. The credentials are sent to the route of
 // their ID with the dates of the state. The HMAC key is only sent when it changed, an
 // update without it keeps the stored one. The private key cannot be replaced: it is never
-// sent and a changed one is reported.
+// sent and a change of it is reported. A key that replaces the stored one stays out of the
+// state, so the plan keeps showing it. A key the state does not hold yet and the removal of
+// a key are taken over. The API never returns the two secrets, so a refused update leaves
+// the stored ones in the state.
 func TestSSLProviderCredentialsUpdate(t *testing.T) {
 	t.Parallel()
 
@@ -244,12 +269,14 @@ func TestSSLProviderCredentialsUpdate(t *testing.T) {
 		prior  map[string]string
 		config map[string]any
 		body   map[string]any
-		// state are the attributes the update changes
+		// state are the attributes the update changes, an empty value is a removed one
 		state map[string]string
-		// unasserted is an attribute of the state the case does not compare
-		unasserted string
-		// warning is the summary of the warning the update reports
+		// warning is the summary of the warning the update reports. keeps says whether
+		// its detail tells that the state keeps the stored private key.
 		warning string
+		keeps   bool
+		// replanned are the attributes a plan after the update still changes
+		replanned []string
 	}{
 		{
 			name:   "sends the changed attributes without the secrets",
@@ -272,14 +299,33 @@ func TestSSLProviderCredentialsUpdate(t *testing.T) {
 			state:  map[string]string{"modified": "2026-07-16T08:00:00+02:00"},
 		},
 		{
-			// The server keeps its private key, so the private key of the state is left open.
-			name:       "reports a changed private key and does not send it",
-			prior:      map[string]string{"private_key": sslProviderCredentialsKey},
-			config:     sslProviderCredentialsConfig(map[string]any{"cert": sslProviderCredentialsCert, "private_key": "new-" + sslProviderCredentialsKey, "comment": "new key"}),
-			body:       sent(map[string]any{"comment": "new key"}),
-			state:      map[string]string{"comment": "new key", "modified": "2026-07-16T08:00:00+02:00"},
-			unasserted: "private_key",
-			warning:    "Changed private_key is not applied",
+			// The server keeps its private key, so the state keeps the stored one too and
+			// the plan shows the other key until the configuration is set back.
+			name:      "reports a changed private key, does not send it and keeps the stored one",
+			prior:     map[string]string{"private_key": sslProviderCredentialsKey},
+			config:    sslProviderCredentialsConfig(map[string]any{"cert": sslProviderCredentialsCert, "private_key": "new-" + sslProviderCredentialsKey, "comment": "new key"}),
+			body:      sent(map[string]any{"comment": "new key"}),
+			state:     map[string]string{"comment": "new key", "private_key": sslProviderCredentialsKey, "modified": "2026-07-16T08:00:00+02:00"},
+			warning:   "Changed private_key is not applied",
+			keeps:     true,
+			replanned: []string{"private_key"},
+		},
+		{
+			// The state of imported credentials has no private key. The one of the
+			// configuration is not sent either, but there is no stored key to keep.
+			name:    "stores the private key of the configuration when the state has none",
+			config:  sslProviderCredentialsConfig(map[string]any{"cert": sslProviderCredentialsCert, "private_key": sslProviderCredentialsKey}),
+			body:    sent(nil),
+			state:   map[string]string{"private_key": sslProviderCredentialsKey, "modified": "2026-07-16T08:00:00+02:00"},
+			warning: "Changed private_key is not applied",
+		},
+		{
+			name:    "drops a private key that was removed from the configuration",
+			prior:   map[string]string{"private_key": sslProviderCredentialsKey},
+			config:  sslProviderCredentialsConfig(nil),
+			body:    sent(nil),
+			state:   map[string]string{"private_key": "", "modified": "2026-07-16T08:00:00+02:00"},
+			warning: "Changed private_key is not applied",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -304,6 +350,9 @@ func TestSSLProviderCredentialsUpdate(t *testing.T) {
 			if tc.warning != "" && (len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != tc.warning) {
 				t.Fatalf("diagnostics = %v, want the warning %q", diags, tc.warning)
 			}
+			if tc.warning != "" && strings.Contains(diags[0].Detail, "The state keeps the stored key") != tc.keeps {
+				t.Errorf("warning %q, want it to tell that the state keeps the stored key: %t", diags[0].Detail, tc.keeps)
+			}
 			if got, want := api.routes(), []string{sslProviderCredentialsUpdate}; !slices.Equal(got, want) {
 				t.Fatalf("requests = %v, want %v", got, want)
 			}
@@ -314,11 +363,63 @@ func TestSSLProviderCredentialsUpdate(t *testing.T) {
 			if state == nil {
 				t.Fatal("no state after the update")
 			}
-			want := sslProviderCredentialsState(tc.state)
-			delete(want.Attributes, tc.unasserted)
-			delete(state.Attributes, tc.unasserted)
-			if !maps.Equal(state.Attributes, want.Attributes) {
-				t.Errorf("state = %v, want %v", state, want.Attributes)
+			if want := sslProviderCredentialsState(tc.state); !maps.Equal(sslProviderCredentialsSet(state.Attributes), sslProviderCredentialsSet(want.Attributes)) {
+				t.Fatalf("state = %v, want %v", state, want.Attributes)
+			}
+			if replanned, _ := lifecyclePlan(t, resourceMyrasecSSLProviderCredentials(), state, tc.config); !slices.Equal(replanned, tc.replanned) {
+				t.Errorf("plan after the update changes %v, want %v", replanned, tc.replanned)
+			}
+		})
+	}
+
+	// The state takes its ID from the answer to the update. An answer without one must not
+	// turn the ID of the state into 0: the next refresh would drop the credentials.
+	t.Run("the answer to the update holds no ID", func(t *testing.T) {
+		t.Parallel()
+		answer := sslProviderCredentialsJSON(renamed)
+		delete(answer, "id")
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{sslProviderCredentialsUpdate: lifecycleData(answer)})
+
+		state, diags := lifecycleApply(t, resourceMyrasecSSLProviderCredentials(), client, sslProviderCredentialsState(nil), sslProviderCredentialsConfig(renamedConfig))
+		lifecycleWantError(t, diags, "API returned SSL provider credentials without a positive ID", "")
+		if state == nil || state.ID != "3" {
+			t.Errorf("state = %v, want the credentials 3", state)
+		}
+	})
+
+	// A refused update changed nothing at the API. The secrets of the state are the only
+	// record of what the API holds, so they stay and the change is planned again.
+	for _, tc := range []struct {
+		name string
+		// stored are the secrets of the state before the update, an empty one is missing
+		stored map[string]string
+	}{
+		{name: "a refused update keeps the stored secrets", stored: map[string]string{"eab_hmac": sslProviderCredentialsHmac, "private_key": sslProviderCredentialsKey}},
+		{name: "a refused update of imported credentials stores no secret", stored: map[string]string{"eab_hmac": "", "private_key": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{sslProviderCredentialsUpdate: lifecycleRefusal(http.StatusBadRequest, "The EAB credentials are not valid.")})
+
+			prior := sslProviderCredentialsState(tc.stored)
+			maps.DeleteFunc(prior.Attributes, func(_, value string) bool { return value == "" })
+			config := sslProviderCredentialsConfig(map[string]any{
+				"eab_hmac": "new-" + sslProviderCredentialsHmac, "cert": sslProviderCredentialsCert, "private_key": "new-" + sslProviderCredentialsKey,
+			})
+			state, diags := lifecycleApply(t, resourceMyrasecSSLProviderCredentials(), client, prior, config)
+			// The private key that is not sent is reported next to the refusal.
+			failed := slices.DeleteFunc(slices.Clone(diags), func(d diag.Diagnostic) bool { return d.Severity != diag.Error })
+			lifecycleWantError(t, failed, "Error updating SSL provider credentials", "The EAB credentials are not valid.")
+			if state == nil {
+				t.Fatal("no state after the refused update")
+			}
+			for _, secret := range []string{"eab_hmac", "private_key"} {
+				if got := state.Attributes[secret]; got != tc.stored[secret] {
+					t.Errorf("%s after the refused update = %q, want the stored %q", secret, got, tc.stored[secret])
+				}
+			}
+			if changed, _ := lifecyclePlan(t, resourceMyrasecSSLProviderCredentials(), state, config); !slices.Contains(changed, "eab_hmac") || !slices.Contains(changed, "private_key") {
+				t.Errorf("plan after the refused update changes %v, want the two secrets in it", changed)
 			}
 		})
 	}
@@ -351,6 +452,67 @@ func TestSSLProviderCredentialsUpdate(t *testing.T) {
 			lifecycleWantError(t, diags, tc.summary, "")
 			if got := api.routes(); len(got) != 0 {
 				t.Errorf("requests = %v, want none", got)
+			}
+		})
+	}
+}
+
+// TestSSLProviderCredentialsRefusedUpdateOverTheProtocol runs a refused rotation of the HMAC
+// key the way Terraform does. The new key does not reach the state, so the plan after the
+// next refresh holds the rotation again. That also goes for imported credentials, whose
+// state has no HMAC key yet.
+func TestSSLProviderCredentialsRefusedUpdateOverTheProtocol(t *testing.T) {
+	t.Parallel()
+
+	const rotated = "new-" + sslProviderCredentialsHmac
+
+	for _, tc := range []struct {
+		name string
+		// stored is the HMAC key of the state before the update, empty for none
+		stored string
+	}{
+		{name: "stored HMAC key", stored: sslProviderCredentialsHmac},
+		{name: "imported credentials"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				sslProviderCredentialsSingle: lifecycleData(sslProviderCredentialsJSON(nil)),
+				sslProviderCredentialsUpdate: lifecycleRefusal(http.StatusBadRequest, "The EAB credentials are not valid."),
+			})
+			p := newProtocolResource(t, "myrasec_ssl_provider_credentials", client)
+
+			known := map[string]any{"id": "3"}
+			if tc.stored != "" {
+				known["eab_hmac"] = tc.stored
+			}
+			state := p.read(p.object(known))
+			config := p.object(map[string]any{
+				"name": "Sectigo OV", "certificate_provider": "SECTIGO", "email": "pki@example.com", "endpoint": sslProviderCredentialsEndpoint,
+				"eab_kid": "placeholder-kid", "eab_hmac": rotated, "comment": "OV account",
+			})
+
+			resp, err := p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+				TypeName: p.name, PriorState: p.encode(state), PlannedState: p.encode(p.plan(state, config)), Config: p.encode(config), PlannedPrivate: p.private,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Severity != tfprotov5.DiagnosticSeverityError || !strings.Contains(resp.Diagnostics[0].Detail, "The EAB credentials are not valid.") {
+				t.Fatalf("diagnostics = %v, want the refusal of the API", resp.Diagnostics)
+			}
+			state, err = resp.NewState.Unmarshal(p.schema.ValueType())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.private = resp.Private
+			if got := valueText(t, p.attributes(state)["eab_hmac"]); got == rotated || (tc.stored != "" && got != tc.stored) {
+				t.Fatalf("eab_hmac after the refused update = %q, want the stored %q", got, tc.stored)
+			}
+
+			state = p.read(state)
+			if names := p.changed(state, p.plan(state, config)); !slices.Equal(names, []string{"eab_hmac"}) {
+				t.Errorf("the plan after the refused update changes %v, want the HMAC key", names)
 			}
 		})
 	}
@@ -411,7 +573,8 @@ func TestSSLProviderCredentialsDelete(t *testing.T) {
 }
 
 // TestSSLProviderCredentialsImport pins the import by ID. The API returns neither secret, so
-// the imported state has none.
+// the imported state has none. Credentials that do not exist are reported as missing, every
+// other error with the error of the API.
 func TestSSLProviderCredentialsImport(t *testing.T) {
 	t.Parallel()
 
@@ -458,8 +621,12 @@ func TestSSLProviderCredentialsImport(t *testing.T) {
 			if err == nil || len(states) != 0 {
 				t.Fatalf("imported = %v, error = %v, want an error and nothing imported", states, err)
 			}
-			if tc.removed && !strings.Contains(err.Error(), "unable to find SSL provider credentials with ID = [3]") {
-				t.Errorf("error = %v, want the credentials reported as missing", err)
+			want := "unable to find SSL provider credentials with ID = [3]"
+			if !tc.removed {
+				want = wantErrorDetail(tc.status, tc.message)
+			}
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %v, want one that holds %q", err, want)
 			}
 		})
 	}
