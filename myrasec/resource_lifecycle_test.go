@@ -199,3 +199,133 @@ func lifecycleWantError(t *testing.T, diags diag.Diagnostics, summary, detail st
 		t.Fatalf("diagnostics = %v, want one error %q that holds %q", diags, summary, detail)
 	}
 }
+
+// lifecycleDeleted answers a delete like the API: 204 without a body.
+func lifecycleDeleted(w http.ResponseWriter, _ lifecycleRequest) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// The routes on which the provider and the API client find the domain of a name. The
+// provider knows a domain and a subdomain by their name and the API by the ID of the domain.
+const (
+	lifecycleDomainList          = "GET /domains"
+	lifecycleSubdomainList       = "GET /subdomains"
+	lifecycleDomainSubdomainList = "GET /domain/1/subdomains"
+)
+
+// lifecycleDomains answers the domain list with those of the passed domains the search of
+// the request finds, see domainFound. A domain is a row with its "id" and its "name".
+func lifecycleDomains(domains ...map[string]any) lifecycleAnswer {
+	return func(w http.ResponseWriter, r lifecycleRequest) {
+		found := []map[string]any{}
+		for _, domain := range domains {
+			if domainFound(domain, r.query.Get("search")) {
+				found = append(found, domain)
+			}
+		}
+		lifecycleData(found...)(w, r)
+	}
+}
+
+// lifecycleSubdomains answers a subdomain list with those of the passed subdomains the
+// search of the request finds, see subdomainFound and subdomainRow.
+func lifecycleSubdomains(subdomains ...map[string]any) lifecycleAnswer {
+	return func(w http.ResponseWriter, r lifecycleRequest) {
+		found := []map[string]any{}
+		for _, subdomain := range subdomains {
+			if subdomainFound(subdomain, r.query.Get("search")) {
+				found = append(found, subdomain)
+			}
+		}
+		lifecycleData(found...)(w, r)
+	}
+}
+
+// lifecycleLookupClient is lifecycleClient for a resource that belongs to a domain or to a
+// subdomain. Unless the answers say otherwise the stand-in knows the domain example.com
+// with the ID 1 and its subdomain www.example.com on the lookup routes.
+func lifecycleLookupClient(t *testing.T, answers map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API) {
+	t.Helper()
+	if answers == nil {
+		answers = map[string]lifecycleAnswer{}
+	}
+
+	subdomains := lifecycleSubdomains(subdomainRow(11, "www.example.com", "example.com", false))
+	for route, answer := range map[string]lifecycleAnswer{
+		lifecycleDomainList:          lifecycleDomains(map[string]any{"id": 1, "name": "example.com"}),
+		lifecycleSubdomainList:       subdomains,
+		lifecycleDomainSubdomainList: subdomains,
+	} {
+		if _, ok := answers[route]; !ok {
+			answers[route] = answer
+		}
+	}
+	return lifecycleClient(t, answers)
+}
+
+// lifecycleLookup reports whether the route is one of the lookup routes.
+func lifecycleLookup(route string) bool {
+	return route == lifecycleDomainList || route == lifecycleSubdomainList || route == lifecycleDomainSubdomainList
+}
+
+// lifecycleRoutesWithoutLookups returns the routes of the recorded requests without the
+// lookups of the domain. How often and in which order the provider and the API client ask
+// for the domain is not compared.
+func lifecycleRoutesWithoutLookups(api *lifecycleAPI) []string {
+	return slices.DeleteFunc(api.routes(), lifecycleLookup)
+}
+
+// lifecycleLookedUp reports whether the stand-in was asked for the domain on a lookup route.
+func lifecycleLookedUp(api *lifecycleAPI) bool {
+	return slices.ContainsFunc(api.routes(), lifecycleLookup)
+}
+
+// lifecyclePlanWith plans the configuration against the state like lifecyclePlan, for a
+// resource whose plan reads from the API. It returns the attributes the plan changes and
+// the error of the plan.
+func lifecyclePlanWith(t *testing.T, r *schema.Resource, client *myrasec.API, state *terraform.InstanceState, config map[string]any) ([]string, error) {
+	t.Helper()
+	diff, err := r.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), client)
+	if err != nil || diff == nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(diff.Attributes)), nil
+}
+
+// lifecycleSettings answers the read of the settings of a domain like the API: with the
+// settings themselves, without the envelope of the other answers.
+func lifecycleSettings(settings map[string]any) lifecycleAnswer {
+	return func(w http.ResponseWriter, _ lifecycleRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(settings)
+	}
+}
+
+// lifecycleAttributes returns the attributes of a state in a form that can be compared
+// without the hash of a set element: a list, a set or a block is one attribute that holds
+// its sorted values, joined by commas. An attribute without a value is left out, the SDK
+// writes it as an empty one or not at all.
+func lifecycleAttributes(state *terraform.InstanceState) map[string]string {
+	if state == nil {
+		return nil
+	}
+
+	attributes := map[string]string{}
+	collections := map[string][]string{}
+	for name, value := range state.Attributes {
+		collection, element, nested := strings.Cut(name, ".")
+		switch {
+		case !nested:
+			if value != "" {
+				attributes[name] = value
+			}
+		case element != "#":
+			collections[collection] = append(collections[collection], value)
+		}
+	}
+	for collection, values := range collections {
+		slices.Sort(values)
+		attributes[collection] = strings.Join(values, ",")
+	}
+	return attributes
+}
