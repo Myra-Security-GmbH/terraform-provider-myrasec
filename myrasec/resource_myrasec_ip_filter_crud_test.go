@@ -1,6 +1,7 @@
 package myrasec
 
 import (
+	"context"
 	"maps"
 	"net/http"
 	"slices"
@@ -38,7 +39,8 @@ func ipFilterDeleteJSON() map[string]any {
 
 // TestIPFilterDelete pins the destroy: the delete goes to the route of the domain, the
 // subdomain and the ID of the filter. The API takes the filter from the route, the body is
-// not asserted. The domain is only looked up when the state does not tell its ID.
+// not asserted. The domain is only looked up when the state does not tell its ID. A filter
+// that is gone already counts as deleted.
 func TestIPFilterDelete(t *testing.T) {
 	t.Parallel()
 
@@ -54,6 +56,11 @@ func TestIPFilterDelete(t *testing.T) {
 		{name: "deletes the filter by its ID", route: ipFilterDeleteRoute},
 		{name: "takes the ID of the resource for a state without filter_id", without: "filter_id", route: ipFilterDeleteRoute},
 		{name: "deletes a filter that does not expire", state: map[string]string{"expire_date": ""}, route: ipFilterDeleteRoute},
+		{
+			name:  "deletes a filter whose state holds dates that cannot be read",
+			state: map[string]string{"created": "yesterday", "modified": "yesterday", "expire_date": "yesterday"},
+			route: ipFilterDeleteRoute,
+		},
 		{name: "looks the domain up for a state without domain_id", without: "domain_id", route: ipFilterDeleteRoute, lookup: true},
 		{
 			name:    "takes the domain ID from the name of all subdomains",
@@ -80,6 +87,33 @@ func TestIPFilterDelete(t *testing.T) {
 			}
 			if looked := lifecycleLookedUp(api); looked != tc.lookup {
 				t.Errorf("requests = %v, lookup of the domain: %t, want %t", api.routes(), looked, tc.lookup)
+			}
+		})
+	}
+
+	// The API answers the delete of a filter that does not exist like the read of one. Whether
+	// the provider then asks for it again is not asserted, the stand-in answers that it is gone.
+	for _, tc := range []apiErrorCase{
+		{name: "missing filter", status: http.StatusForbidden, message: "The entity does not exist."},
+		{name: "missing filter with the status 404", status: http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+				ipFilterDeleteRoute:  lifecycleRefusal(tc.status, tc.message),
+				ipFilterDeleteSingle: lifecycleRefusal(tc.status, tc.message),
+				ipFilterDeleteList:   lifecycleData(),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecIPFilter(), client, ipFilterDeleteState(nil), nil)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if state != nil {
+				t.Errorf("state = %v after the destroy, want none", state)
+			}
+			if got := api.routes(); !slices.Contains(got, ipFilterDeleteRoute) {
+				t.Errorf("requests = %v, want the delete", got)
 			}
 		})
 	}
@@ -156,4 +190,37 @@ func TestIPFilterDelete(t *testing.T) {
 			t.Errorf("requests = %v, want none", got)
 		}
 	})
+}
+
+// TestIPFilterReadDates pins the dates of a read: the state takes the dates of the answer and
+// holds an empty one for a date the answer does not have.
+func TestIPFilterReadDates(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// without lists the dates the answer does not have
+		without []string
+		want    map[string]string
+	}{
+		{name: "answer with dates"},
+		{name: "answer without dates", without: []string{"created", "modified"}, want: map[string]string{"created": "", "modified": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			answer := ipFilterDeleteJSON()
+			for _, date := range tc.without {
+				delete(answer, date)
+			}
+			_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{ipFilterDeleteSingle: lifecycleData(answer)})
+
+			state, diags := resourceMyrasecIPFilter().RefreshWithoutUpgrade(context.Background(), ipFilterDeleteState(nil), client)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if want := ipFilterDeleteState(tc.want); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+				t.Errorf("state = %v, want %v", state, want.Attributes)
+			}
+		})
+	}
 }

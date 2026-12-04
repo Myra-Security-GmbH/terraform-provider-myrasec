@@ -253,23 +253,17 @@ func resourceMyrasecIPFilterDelete(ctx context.Context, d *schema.ResourceData, 
 
 	log.Printf("[INFO] Deleting IP filter: %v", filterID)
 
-	filter, err := buildIPFilter(d)
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building IP filter",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
 	domainID, subDomainName, diags := findSubdomainNameAndDomainID(d, meta)
 	if diags.HasError() {
 		return diags
 	}
 
-	_, err = client.DeleteIPFilter(filter, domainID, subDomainName)
+	// The API takes the filter from the route and reads nothing of the request body.
+	_, err = client.DeleteIPFilter(&myrasec.IPFilter{ID: filterID}, domainID, subDomainName)
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting IP filter",
@@ -377,8 +371,8 @@ func findIPFilter(filterID int, meta any, subDomainName string, domainId int) (*
 func setIPFilterData(d *schema.ResourceData, filter *myrasec.IPFilter, domainId int) {
 	d.SetId(strconv.Itoa(filter.ID))
 	d.Set("filter_id", filter.ID)
-	d.Set("created", filter.Created.Format(time.RFC3339))
-	d.Set("modified", filter.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(filter.Created))
+	d.Set("modified", formatDateTime(filter.Modified))
 	d.Set("type", filter.Type)
 	d.Set("value", filter.Value)
 	d.Set("enabled", filter.Enabled)

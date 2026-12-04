@@ -1,6 +1,7 @@
 package myrasec
 
 import (
+	"context"
 	"maps"
 	"net/http"
 	"slices"
@@ -40,13 +41,15 @@ func maintenanceDeleteJSON() map[string]any {
 
 // TestMaintenanceDelete pins the destroy: the delete goes to the route of the domain, the
 // subdomain and the ID of the maintenance. The API takes the maintenance from the route, the
-// body is not asserted. The domain is only looked up when the state does not tell its ID.
+// body is not asserted. The domain is only looked up when the state does not tell its ID. A
+// maintenance that is gone already counts as deleted.
 func TestMaintenanceDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		// without is an attribute the state does not hold
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
 		without string
 		// lookup tells whether the domain is looked up
 		lookup bool
@@ -54,12 +57,16 @@ func TestMaintenanceDelete(t *testing.T) {
 		{name: "deletes the maintenance by its ID"},
 		{name: "takes the ID of the resource for a state without maintenance_id", without: "maintenance_id"},
 		{name: "looks the domain up for a state without domain_id", without: "domain_id", lookup: true},
+		{
+			name:  "deletes a maintenance whose state holds dates that cannot be read",
+			state: map[string]string{"created": "yesterday", "modified": "yesterday", "start": "yesterday", "end": "yesterday"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{maintenanceDeleteRoute: lifecycleDeleted})
 
-			prior := maintenanceDeleteState(nil)
+			prior := maintenanceDeleteState(tc.state)
 			delete(prior.Attributes, tc.without)
 			state, diags := lifecycleApply(t, resourceMyrasecMaintenance(), client, prior, nil)
 			if len(diags) != 0 {
@@ -73,6 +80,33 @@ func TestMaintenanceDelete(t *testing.T) {
 			}
 			if looked := lifecycleLookedUp(api); looked != tc.lookup {
 				t.Errorf("requests = %v, lookup of the domain: %t, want %t", api.routes(), looked, tc.lookup)
+			}
+		})
+	}
+
+	// The API answers the delete of a maintenance that does not exist like the read of one. Whether
+	// the provider then asks for it again is not asserted, the stand-in answers that it is gone.
+	for _, tc := range []apiErrorCase{
+		{name: "missing maintenance", status: http.StatusForbidden, message: "The entity does not exist."},
+		{name: "missing maintenance with the status 404", status: http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+				maintenanceDeleteRoute:  lifecycleRefusal(tc.status, tc.message),
+				maintenanceDeleteSingle: lifecycleRefusal(tc.status, tc.message),
+				maintenanceDeleteList:   lifecycleData(),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecMaintenance(), client, maintenanceDeleteState(nil), nil)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if state != nil {
+				t.Errorf("state = %v after the destroy, want none", state)
+			}
+			if got := api.routes(); !slices.Contains(got, maintenanceDeleteRoute) {
+				t.Errorf("requests = %v, want the delete", got)
 			}
 		})
 	}
@@ -149,4 +183,37 @@ func TestMaintenanceDelete(t *testing.T) {
 			t.Errorf("requests = %v, want none", got)
 		}
 	})
+}
+
+// TestMaintenanceReadDates pins the dates of a read: the state takes the dates of the answer and
+// holds an empty one for a date the answer does not have.
+func TestMaintenanceReadDates(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// without lists the dates the answer does not have
+		without []string
+		want    map[string]string
+	}{
+		{name: "answer with dates"},
+		{name: "answer without dates", without: []string{"created", "modified", "start", "end"}, want: map[string]string{"created": "", "modified": "", "start": "", "end": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			answer := maintenanceDeleteJSON()
+			for _, date := range tc.without {
+				delete(answer, date)
+			}
+			_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{maintenanceDeleteList: lifecycleData(answer)})
+
+			state, diags := resourceMyrasecMaintenance().RefreshWithoutUpgrade(context.Background(), maintenanceDeleteState(nil), client)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if want := maintenanceDeleteState(tc.want); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+				t.Errorf("state = %v, want %v", state, want.Attributes)
+			}
+		})
+	}
 }

@@ -1,6 +1,7 @@
 package myrasec
 
 import (
+	"context"
 	"maps"
 	"net/http"
 	"slices"
@@ -151,6 +152,53 @@ func TestMaintenanceTemplateCreate(t *testing.T) {
 		})
 	}
 
+	t.Run("the created template is not found by the read", func(t *testing.T) {
+		t.Parallel()
+		other := maintenanceTemplateCrudJSON(map[string]any{"id": 3, "name": "other", "content": "<html><body>Other</body></html>"})
+		api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+			maintenanceTemplateCrudCreate: lifecycleData(maintenanceTemplateCrudJSON(nil)),
+			maintenanceTemplateCrudList:   lifecyclePages([]map[string]any{other}),
+		})
+
+		_, diags := lifecycleApply(t, resourceMyrasecMaintenanceTemplate(), client, nil, config)
+		lifecycleWantError(t, diags, "created maintenance template 9 could not be found during read-back", "")
+		if got, want := lifecycleRoutesWithoutLookups(api), []string{maintenanceTemplateCrudCreate, maintenanceTemplateCrudList}; !slices.Equal(got, want) {
+			t.Errorf("requests = %v, want %v after the lookups of the domain", got, want)
+		}
+	})
+
+	t.Run("the API answers the create without an ID", func(t *testing.T) {
+		t.Parallel()
+		api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+			maintenanceTemplateCrudCreate: lifecycleData(map[string]any{"name": "Back soon", "content": maintenanceTemplateCrudPage}),
+			maintenanceTemplateCrudList:   lifecyclePages([]map[string]any{maintenanceTemplateCrudJSON(nil)}),
+		})
+
+		state, diags := lifecycleApply(t, resourceMyrasecMaintenanceTemplate(), client, nil, config)
+		lifecycleWantError(t, diags, "API returned a maintenance template without a positive ID", "")
+		if state != nil {
+			t.Errorf("state = %v, want none", state)
+		}
+		if got, want := lifecycleRoutesWithoutLookups(api), []string{maintenanceTemplateCrudCreate}; !slices.Equal(got, want) {
+			t.Errorf("requests = %v, want %v after the lookups of the domain", got, want)
+		}
+	})
+
+	// The template exists, so the state keeps its ID for the next run.
+	t.Run("the read after the create fails", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+			maintenanceTemplateCrudCreate: lifecycleData(maintenanceTemplateCrudJSON(nil)),
+			maintenanceTemplateCrudList:   lifecycleRefusal(http.StatusInternalServerError, "server error"),
+		})
+
+		state, diags := lifecycleApply(t, resourceMyrasecMaintenanceTemplate(), client, nil, config)
+		lifecycleWantError(t, diags, "Error loading maintenance template", "server error")
+		if state == nil || state.ID != "9" {
+			t.Errorf("state = %v, want the template 9", state)
+		}
+	})
+
 	t.Run("the domain list is refused", func(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{lifecycleDomainList: lifecycleRefusal(http.StatusForbidden, "list denied")})
@@ -174,7 +222,8 @@ func TestMaintenanceTemplateDelete(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		// without is an attribute the state does not hold
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
 		without string
 		// lookup tells whether the domain is looked up
 		lookup bool
@@ -182,12 +231,13 @@ func TestMaintenanceTemplateDelete(t *testing.T) {
 		{name: "deletes the template by its ID"},
 		{name: "takes the ID of the resource for a state without maintenance_template_id", without: "maintenance_template_id"},
 		{name: "looks the domain up for a state without domain_id", without: "domain_id", lookup: true},
+		{name: "deletes a template whose state holds dates that cannot be read", state: map[string]string{"created": "yesterday", "modified": "yesterday"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{maintenanceTemplateCrudDelete: lifecycleDeleted})
 
-			prior := maintenanceTemplateCrudState(nil)
+			prior := maintenanceTemplateCrudState(tc.state)
 			delete(prior.Attributes, tc.without)
 			state, diags := lifecycleApply(t, resourceMyrasecMaintenanceTemplate(), client, prior, nil)
 			if len(diags) != 0 {
@@ -201,6 +251,32 @@ func TestMaintenanceTemplateDelete(t *testing.T) {
 			}
 			if got := lifecycleLookedUp(api); got != tc.lookup {
 				t.Errorf("the destroy asked for the domain: %t, want %t", got, tc.lookup)
+			}
+		})
+	}
+
+	// The API answers the delete of a template that does not exist like the read of one. Whether
+	// the provider then asks for it again is not asserted, the stand-in answers that it is gone.
+	for _, tc := range []apiErrorCase{
+		{name: "missing template", status: http.StatusForbidden, message: "The entity does not exist."},
+		{name: "missing template with the status 404", status: http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+				maintenanceTemplateCrudDelete: lifecycleRefusal(tc.status, tc.message),
+				maintenanceTemplateCrudList:   lifecycleData(),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecMaintenanceTemplate(), client, maintenanceTemplateCrudState(nil), nil)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if state != nil {
+				t.Errorf("state = %v after the destroy, want none", state)
+			}
+			if got := api.routes(); !slices.Contains(got, maintenanceTemplateCrudDelete) {
+				t.Errorf("requests = %v, want the delete", got)
 			}
 		})
 	}
@@ -276,9 +352,16 @@ func TestMaintenanceTemplateImport(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		rows []map[string]any
+		// state overwrites attributes of the imported state
+		state map[string]string
 	}{
 		{name: "takes the listed template with the ID", rows: []map[string]any{other, maintenanceTemplateCrudJSON(nil)}},
 		{name: "finds the template on the second page of the list", rows: append(maintenanceTemplateCrudOthers(), maintenanceTemplateCrudJSON(nil))},
+		{
+			name:  "leaves the dates of a template without dates empty",
+			rows:  []map[string]any{{"id": 9, "name": "Back soon", "content": maintenanceTemplateCrudPage}},
+			state: map[string]string{"created": "", "modified": ""},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -286,7 +369,7 @@ func TestMaintenanceTemplateImport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := maintenanceTemplateCrudState(nil); len(states) != 1 || !maps.Equal(states[0].Attributes, want.Attributes) {
+			if want := maintenanceTemplateCrudState(tc.state); len(states) != 1 || !maps.Equal(states[0].Attributes, want.Attributes) {
 				t.Errorf("imported = %v, want %v", states, want.Attributes)
 			}
 			if got := lifecycleRoutesWithoutLookups(api); slices.ContainsFunc(got, func(route string) bool { return route != maintenanceTemplateCrudList }) {
@@ -344,5 +427,24 @@ func TestMaintenanceTemplateImport(t *testing.T) {
 				t.Errorf("imported = %v with the error, want nothing", states)
 			}
 		})
+	}
+}
+
+// TestMaintenanceTemplateReadWithoutDomainName pins the read of a state that names no domain:
+// it ends with the error and asks the API for nothing.
+func TestMaintenanceTemplateReadWithoutDomainName(t *testing.T) {
+	t.Parallel()
+
+	api, client := lifecycleLookupClient(t, nil)
+	prior := maintenanceTemplateCrudState(nil)
+	delete(prior.Attributes, "domain_name")
+
+	state, diags := resourceMyrasecMaintenanceTemplate().RefreshWithoutUpgrade(context.Background(), prior, client)
+	lifecycleWantError(t, diags, "Error parsing resource information", "[domain_name] is not set")
+	if state == nil || state.ID != "9" {
+		t.Errorf("state = %v, want the template 9", state)
+	}
+	if got := api.routes(); len(got) != 0 {
+		t.Errorf("requests = %v, want none", got)
 	}
 }

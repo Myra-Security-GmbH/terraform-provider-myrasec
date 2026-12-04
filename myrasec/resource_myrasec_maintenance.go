@@ -326,23 +326,17 @@ func resourceMyrasecMaintenanceDelete(ctx context.Context, d *schema.ResourceDat
 
 	log.Printf("[INFO] Deleting maintenance: %v", maintenanceID)
 
-	maintenance, err := buildMaintenance(d)
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building maintenance",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
 	domainID, subDomainName, diags := findSubdomainNameAndDomainID(d, meta)
 	if diags.HasError() {
 		return diags
 	}
 
-	_, err = client.DeleteMaintenance(maintenance, domainID, subDomainName)
+	// The API takes the maintenance from the route and reads nothing of the request body.
+	_, err = client.DeleteMaintenance(&myrasec.Maintenance{ID: maintenanceID}, domainID, subDomainName)
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting maintenance",
@@ -472,10 +466,10 @@ func findMaintenance(maintenanceID int, meta any, subDomainName string, domainID
 func setMaintenanceData(d *schema.ResourceData, maintenance *myrasec.Maintenance, domainId int) {
 	d.SetId(strconv.Itoa(maintenance.ID))
 	d.Set("maintenance_id", maintenance.ID)
-	d.Set("created", maintenance.Created.Format(time.RFC3339))
-	d.Set("modified", maintenance.Modified.Format(time.RFC3339))
-	d.Set("start", maintenance.Start.Format(time.RFC3339))
-	d.Set("end", maintenance.End.Format(time.RFC3339))
+	d.Set("created", formatDateTime(maintenance.Created))
+	d.Set("modified", formatDateTime(maintenance.Modified))
+	d.Set("start", formatDateTime(maintenance.Start))
+	d.Set("end", formatDateTime(maintenance.End))
 	d.Set("content", "")
 	d.Set("content_hash", createContentHash(maintenance.Content))
 	d.Set("subdomain_name", maintenance.FQDN)
