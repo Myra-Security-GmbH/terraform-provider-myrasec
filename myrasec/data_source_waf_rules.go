@@ -210,8 +210,8 @@ func dataSourceMyrasecWAFRulesRead(ctx context.Context, d *schema.ResourceData, 
 		data := map[string]any{
 			"id":             r.ID,
 			"uuid":           r.Uuid,
-			"created":        r.Created.Format(time.RFC3339),
-			"modified":       r.Modified.Format(time.RFC3339),
+			"created":        formatDateTime(r.Created),
+			"modified":       formatDateTime(r.Modified),
 			"subdomain_name": r.SubDomainName,
 			"description":    r.Description,
 			"direction":      r.Direction,
@@ -225,7 +225,7 @@ func dataSourceMyrasecWAFRulesRead(ctx context.Context, d *schema.ResourceData, 
 		}
 
 		if r.ExpireDate != nil {
-			data["expire_date"] = r.ExpireDate.Format(time.RFC3339)
+			data["expire_date"] = formatDateTime(r.ExpireDate)
 		}
 
 		if len(r.Conditions) > 0 {

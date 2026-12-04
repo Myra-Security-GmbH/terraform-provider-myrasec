@@ -86,8 +86,8 @@ func dataSourceMyrasecApiKeysRead(ctx context.Context, d *schema.ResourceData, m
 	for _, r := range keys {
 		keysData = append(keysData, map[string]any{
 			"id":       r.ID,
-			"created":  r.Created.Format(time.RFC3339),
-			"modified": r.Modified.Format(time.RFC3339),
+			"created":  formatDateTime(r.Created),
+			"modified": formatDateTime(r.Modified),
 			"name":     r.Name,
 			"key":      r.Key,
 		})

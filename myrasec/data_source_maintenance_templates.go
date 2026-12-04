@@ -48,11 +48,11 @@ func dataSourceMyrasecMaintenanceTemplates() *schema.Resource {
 						},
 						"name": {
 							Type:     schema.TypeString,
-							Required: true,
+							Computed: true,
 						},
 						"content_hash": {
 							Type:     schema.TypeString,
-							Required: true,
+							Computed: true,
 						},
 					},
 				},
@@ -82,15 +82,9 @@ func dataSourceMyrasecMaintenanceTemplatesRead(ctx context.Context, d *schema.Re
 	maintenanceTemplateData := make([]any, 0)
 
 	for _, mt := range templates {
-		var created string
-		if mt.Created != nil {
-			created = mt.Created.Format(time.RFC3339)
-		}
+		created := formatDateTime(mt.Created)
 
-		var modified string
-		if mt.Modified != nil {
-			modified = mt.Modified.Format(time.RFC3339)
-		}
+		modified := formatDateTime(mt.Modified)
 
 		data := map[string]any{
 			"id":           mt.ID,

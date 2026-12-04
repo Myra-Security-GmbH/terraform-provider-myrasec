@@ -114,8 +114,8 @@ func dataSourceMyrasecRedirectsRead(ctx context.Context, d *schema.ResourceData,
 	for _, r := range redirects {
 		redirectData = append(redirectData, map[string]any{
 			"id":             r.ID,
-			"created":        r.Created.Format(time.RFC3339),
-			"modified":       r.Modified.Format(time.RFC3339),
+			"created":        formatDateTime(r.Created),
+			"modified":       formatDateTime(r.Modified),
 			"type":           r.Type,
 			"sort":           r.Sort,
 			"enabled":        r.Enabled,

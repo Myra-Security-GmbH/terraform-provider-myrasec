@@ -86,7 +86,7 @@ func dataSourceMyrasecMaintenancesRead(ctx context.Context, d *schema.ResourceDa
 	}
 	params := map[string]string{}
 
-	maintenances, diags := listMaintenances(meta, f.subDomainName, params)
+	maintenances, diags := listMaintenances(ctx, meta, f.subDomainName, params)
 	if diags.HasError() {
 		return diags
 	}
@@ -94,22 +94,16 @@ func dataSourceMyrasecMaintenancesRead(ctx context.Context, d *schema.ResourceDa
 	maintenanceData := make([]any, 0)
 
 	for _, mp := range maintenances {
-		var created string
-		if mp.Created != nil {
-			created = mp.Created.Format(time.RFC3339)
-		}
+		created := formatDateTime(mp.Created)
 
-		var modified string
-		if mp.Modified != nil {
-			modified = mp.Modified.Format(time.RFC3339)
-		}
+		modified := formatDateTime(mp.Modified)
 
 		data := map[string]any{
 			"id":             mp.ID,
 			"created":        created,
 			"modified":       modified,
-			"start":          mp.Start.Format(time.RFC3339),
-			"end":            mp.End.Format(time.RFC3339),
+			"start":          formatDateTime(mp.Start),
+			"end":            formatDateTime(mp.End),
 			"active":         mp.Active,
 			"content_hash":   createContentHash(mp.Content),
 			"subdomain_name": mp.FQDN,
@@ -153,15 +147,22 @@ func parseMaintenanceFilter(d any) *maintenanceFilter {
 }
 
 // listMaintenances ...
-func listMaintenances(meta any, subdomainName string, params map[string]string) ([]myrasec.Maintenance, diag.Diagnostics) {
+func listMaintenances(ctx context.Context, meta any, subdomainName string, params map[string]string) ([]myrasec.Maintenance, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	client := meta.(*myrasec.API)
-	domain, err := client.FetchDomain(subdomainName)
+
+	// The name can be the one of the domain itself. That is looked up in the domain list:
+	// the lookup by a subdomain name needs the name in a subdomain list, where the domain
+	// itself is not always found.
+	domain, err := findDomainByExactName(ctx, client, subdomainName)
+	if err == nil && domain == nil {
+		domain, err = client.FetchDomainForSubdomainNameContext(ctx, subdomainName)
+	}
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
-			Summary:  "Error fetching domain for given domain name",
+			Summary:  "Error fetching domain for given subdomain name",
 			Detail:   formatError(err),
 		})
 		return nil, diags

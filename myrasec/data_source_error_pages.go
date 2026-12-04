@@ -83,15 +83,9 @@ func dataSourceMyrasecErrorPageRead(ctx context.Context, d *schema.ResourceData,
 
 	for _, ep := range errorPages {
 
-		var created string
-		if ep.Created != nil {
-			created = ep.Created.Format(time.RFC3339)
-		}
+		created := formatDateTime(ep.Created)
 
-		var modified string
-		if ep.Modified != nil {
-			modified = ep.Modified.Format(time.RFC3339)
-		}
+		modified := formatDateTime(ep.Modified)
 
 		data := map[string]any{
 			"id":             ep.ID,

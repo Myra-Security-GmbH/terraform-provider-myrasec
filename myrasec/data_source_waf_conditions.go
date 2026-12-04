@@ -115,8 +115,8 @@ func dataSourceMyrasecWAFConditionsRead(ctx context.Context, d *schema.ResourceD
 
 		wafConditionData = append(wafConditionData, map[string]any{
 			"id":                  r.ID,
-			"created":             r.Created.Format(time.RFC3339),
-			"modified":            r.Modified.Format(time.RFC3339),
+			"created":             formatDateTime(r.Created),
+			"modified":            formatDateTime(r.Modified),
 			"name":                r.Name,
 			"matching_type":       r.MatchingType,
 			"alias":               r.Alias,

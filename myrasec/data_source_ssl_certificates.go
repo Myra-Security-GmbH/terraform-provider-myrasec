@@ -164,28 +164,20 @@ func dataSourceMyrasecSSLCertificatesRead(ctx context.Context, d *schema.Resourc
 	certificateData := make([]any, 0)
 
 	for _, c := range certificates {
+		certificate := embeddedCertificate(c.Certificate)
 
-		var created string
-		if c.Created != nil {
-			created = c.Certificate.Created.Format(time.RFC3339)
-		}
-
-		var modified string
-		if c.Created != nil {
-			modified = c.Certificate.Modified.Format(time.RFC3339)
-		}
 		data := map[string]any{
 			"domain_name":          f.domainName,
-			"id":                   c.Certificate.ID,
-			"created":              created,
-			"modified":             modified,
+			"id":                   certificate.ID,
+			"created":              formatDateTime(certificate.Created),
+			"modified":             formatDateTime(certificate.Modified),
 			"configuration_name":   c.SslConfigurationName,
-			"subject":              c.Certificate.Subject,
-			"algorithm":            c.Certificate.Algorithm,
-			"valid_from":           formatDateTime(c.Certificate.ValidFrom),
-			"valid_to":             formatDateTime(c.Certificate.ValidTo),
-			"fingerprint":          c.Certificate.Fingerprint,
-			"serial_number":        c.Certificate.SerialNumber,
+			"subject":              certificate.Subject,
+			"algorithm":            certificate.Algorithm,
+			"valid_from":           formatDateTime(certificate.ValidFrom),
+			"valid_to":             formatDateTime(certificate.ValidTo),
+			"fingerprint":          certificate.Fingerprint,
+			"serial_number":        certificate.SerialNumber,
 			"subject_alternatives": c.SubjectAlternatives,
 			"wildcard":             c.Wildcard,
 			"extended_validation":  c.ExtendedValidation,
@@ -195,13 +187,15 @@ func dataSourceMyrasecSSLCertificatesRead(ctx context.Context, d *schema.Resourc
 		if len(c.Intermediates) > 0 {
 			intermediates := make([]map[string]any, 0)
 			for _, inter := range c.Intermediates {
+				intermediate := embeddedCertificate(inter.Certificate)
+
 				intermediates = append(intermediates, map[string]any{
-					"subject":       inter.Certificate.Subject,
-					"algorithm":     inter.Certificate.Algorithm,
-					"fingerprint":   inter.Certificate.Fingerprint,
-					"serial_number": inter.Certificate.SerialNumber,
-					"valid_from":    formatDateTime(inter.Certificate.ValidFrom),
-					"valid_to":      formatDateTime(inter.Certificate.ValidTo),
+					"subject":       intermediate.Subject,
+					"algorithm":     intermediate.Algorithm,
+					"fingerprint":   intermediate.Fingerprint,
+					"serial_number": intermediate.SerialNumber,
+					"valid_from":    formatDateTime(intermediate.ValidFrom),
+					"valid_to":      formatDateTime(intermediate.ValidTo),
 					"issuer":        inter.Issuer,
 				})
 			}
@@ -262,7 +256,7 @@ func listSSLCertificates(meta any, domainName string, params map[string]string) 
 		return nil, diags
 	}
 
-	certificates, err := listPages(params, func(row myrasec.SSLCertificate) int { return row.Certificate.ID }, func(params map[string]string) ([]myrasec.SSLCertificate, error) {
+	certificates, err := listPages(params, func(row myrasec.SSLCertificate) int { return embeddedCertificate(row.Certificate).ID }, func(params map[string]string) ([]myrasec.SSLCertificate, error) {
 		return client.ListSSLCertificates(domain.ID, params)
 	})
 	if err != nil {
@@ -275,6 +269,16 @@ func listSSLCertificates(meta any, domainName string, params map[string]string) 
 	}
 
 	return certificates, diags
+}
+
+// embeddedCertificate returns the certificate attributes of a listed certificate. For a
+// row without any of them the API client leaves them nil: empty ones are returned then.
+func embeddedCertificate(certificate *myrasec.Certificate) *myrasec.Certificate {
+	if certificate == nil {
+		return &myrasec.Certificate{}
+	}
+
+	return certificate
 }
 
 // sslCertificateFilter ...

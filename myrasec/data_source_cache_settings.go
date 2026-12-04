@@ -114,8 +114,8 @@ func dataSourceMyrasecCacheSettingsRead(ctx context.Context, d *schema.ResourceD
 	for _, r := range settings {
 		settingData = append(settingData, map[string]any{
 			"id":            r.ID,
-			"created":       r.Created.Format(time.RFC3339),
-			"modified":      r.Modified.Format(time.RFC3339),
+			"created":       formatDateTime(r.Created),
+			"modified":      formatDateTime(r.Modified),
 			"type":          r.Type,
 			"path":          r.Path,
 			"ttl":           r.TTL,

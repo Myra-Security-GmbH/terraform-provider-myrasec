@@ -110,8 +110,8 @@ func dataSourceMyrasecIPFiltersRead(ctx context.Context, d *schema.ResourceData,
 	for _, r := range filters {
 		data := map[string]any{
 			"id":       r.ID,
-			"created":  r.Created.Format(time.RFC3339),
-			"modified": r.Modified.Format(time.RFC3339),
+			"created":  formatDateTime(r.Created),
+			"modified": formatDateTime(r.Modified),
 			"type":     r.Type,
 			"value":    r.Value,
 			"enabled":  r.Enabled,
@@ -119,7 +119,7 @@ func dataSourceMyrasecIPFiltersRead(ctx context.Context, d *schema.ResourceData,
 		}
 
 		if r.ExpireDate != nil {
-			data["expire_date"] = r.ExpireDate.Format(time.RFC3339)
+			data["expire_date"] = formatDateTime(r.ExpireDate)
 		}
 
 		ipFilterData = append(ipFilterData, data)

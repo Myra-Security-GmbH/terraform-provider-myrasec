@@ -199,8 +199,8 @@ func dataSourceMyrasecTagWAFRulesRead(ctx context.Context, d *schema.ResourceDat
 		data := map[string]any{
 			"id":             r.ID,
 			"uuid":           r.Uuid,
-			"created":        r.Created.Format(time.RFC3339),
-			"modified":       r.Modified.Format(time.RFC3339),
+			"created":        formatDateTime(r.Created),
+			"modified":       formatDateTime(r.Modified),
 			"tag_id":         r.TagId,
 			"name":           r.Name,
 			"description":    r.Description,
@@ -215,7 +215,7 @@ func dataSourceMyrasecTagWAFRulesRead(ctx context.Context, d *schema.ResourceDat
 		}
 
 		if r.ExpireDate != nil {
-			data["expire_date"] = r.ExpireDate.Format(time.RFC3339)
+			data["expire_date"] = formatDateTime(r.ExpireDate)
 		}
 
 		if len(r.Conditions) > 0 {
