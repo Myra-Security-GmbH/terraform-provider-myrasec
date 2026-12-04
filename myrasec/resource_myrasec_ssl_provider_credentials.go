@@ -176,6 +176,10 @@ func resourceMyrasecSSLProviderCredentialsCreate(ctx context.Context, d *schema.
 		return diags
 	}
 
+	if resp.ID <= 0 {
+		return diag.Errorf("API returned SSL provider credentials without a positive ID")
+	}
+
 	d.SetId(strconv.Itoa(resp.ID))
 	setSSLProviderCredentialsData(d, resp)
 
@@ -247,22 +251,49 @@ func resourceMyrasecSSLProviderCredentialsUpdate(ctx context.Context, d *schema.
 	}
 
 	credentials.PrivateKey = ""
+
+	// A private key that replaces the stored one is not applied, so the state keeps the
+	// stored key. A key the state does not hold yet (as after an import) is taken over, the
+	// removal of a key from the configuration as well: there is no other key to keep.
+	storedKey, plannedKey := d.GetChange("private_key")
+	keepStoredKey := false
 	if d.HasChange("private_key") {
+		keepStoredKey = storedKey != "" && plannedKey != ""
+		detail := "The private key of the ACME account key pair cannot be replaced after creation. Contact Myra support to replace the key pair."
+		if keepStoredKey {
+			detail = "The private key of the ACME account key pair cannot be replaced after creation. The state keeps the stored key, so the plan shows this difference until the configuration is set back to the stored key. Contact Myra support to replace the key pair."
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Warning,
 			Summary:  "Changed private_key is not applied",
-			Detail:   "The private key of the ACME account key pair cannot be replaced after creation. Contact Myra support to replace the key pair.",
+			Detail:   detail,
 		})
 	}
 
 	resp, err := client.UpdateSSLProviderCredentials(credentials)
 	if err != nil {
+		// The SDK stores the planned values also when the update failed. The API never
+		// returns the secrets, so no refresh would bring the stored ones back and the
+		// change that failed would not be planned again.
+		keepStoredSSLProviderCredentialsSecrets(d, "eab_hmac", "private_key")
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error updating SSL provider credentials",
 			Detail:   formatError(err),
 		})
 		return diags
+	}
+
+	// The private key was not sent, whatever the answer holds. The stored one goes back
+	// before the answer is checked, so the error below does not leave the new key in the state.
+	if keepStoredKey {
+		d.Set("private_key", storedKey)
+	}
+
+	// The state takes its ID from the answer. Without one the next refresh would drop the
+	// credentials and the next apply would create them a second time.
+	if resp.ID <= 0 {
+		return append(diags, diag.Errorf("API returned SSL provider credentials without a positive ID")...)
 	}
 
 	setSSLProviderCredentialsData(d, resp)
@@ -312,7 +343,10 @@ func resourceMyrasecSSLProviderCredentialsImport(ctx context.Context, d *schema.
 	}
 
 	credentials, diags := findSSLProviderCredentials(credentialsID, meta)
-	if diags.HasError() || credentials == nil {
+	if diags.HasError() {
+		return nil, diagnosticsError(diags)
+	}
+	if credentials == nil {
 		return nil, fmt.Errorf("unable to find SSL provider credentials with ID = [%d]", credentialsID)
 	}
 
@@ -386,6 +420,16 @@ func findSSLProviderCredentials(credentialsID int, meta any) (*myrasec.SSLProvid
 	}
 
 	return credentials, diags
+}
+
+// keepStoredSSLProviderCredentialsSecrets puts the stored values of the passed write-only
+// attributes back in place of changed ones.
+func keepStoredSSLProviderCredentialsSecrets(d *schema.ResourceData, attributes ...string) {
+	for _, attribute := range attributes {
+		if stored, planned := d.GetChange(attribute); stored != planned {
+			d.Set(attribute, stored)
+		}
+	}
 }
 
 // setSSLProviderCredentialsData writes the API response to the state.
