@@ -178,8 +178,17 @@ func resourceMyrasecTagCreate(ctx context.Context, d *schema.ResourceData, meta 
 		return diags
 	}
 
+	if resp.ID <= 0 {
+		return diag.Errorf("API returned a tag without a positive ID")
+	}
+
 	d.SetId(fmt.Sprintf("%d", resp.ID))
-	return resourceMyrasecTagRead(ctx, d, meta)
+	diags = resourceMyrasecTagRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("created tag %d could not be found during read-back", resp.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecTagRead
@@ -248,18 +257,23 @@ func resourceMyrasecTagDelete(ctx context.Context, d *schema.ResourceData, meta 
 
 	var diags diag.Diagnostics
 
-	tag, err := buildTag(d)
+	tagID, err := strconv.Atoi(d.Id())
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
-			Summary:  "Error building Tag",
+			Summary:  "Error parsing tag ID",
 			Detail:   formatError(err),
 		})
 		return diags
 	}
 
-	_, err = client.DeleteTag(tag)
+	// The API takes the tag from the route. The stored values are not needed, so one of them
+	// that cannot be read does not stand in the way of the destroy.
+	_, err = client.DeleteTag(&myrasec.Tag{ID: tagID})
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting tag",
@@ -328,7 +342,7 @@ func buildTag(d *schema.ResourceData) (*myrasec.Tag, error) {
 		tag.ID = d.Get("tag_id").(int)
 	} else {
 		id, err := strconv.Atoi(d.Id())
-		if err != nil && id > 0 {
+		if err == nil && id > 0 {
 			tag.ID = id
 		}
 	}
@@ -361,7 +375,8 @@ func buildTag(d *schema.ResourceData) (*myrasec.Tag, error) {
 // buildTagAssignment
 func buildTagAssignments(assignment any) (*myrasec.TagAssignment, error) {
 	tagAssignment := &myrasec.TagAssignment{
-		Type:          assignment.(map[string]any)["type"].(string),
+		// The API only knows the types in upper case.
+		Type:          strings.ToUpper(assignment.(map[string]any)["type"].(string)),
 		SubDomainName: assignment.(map[string]any)["subdomain_name"].(string),
 	}
 
@@ -395,8 +410,8 @@ func setTagData(d *schema.ResourceData, tag *myrasec.Tag) {
 	d.Set("sort", tag.Sort)
 	d.Set("global", tag.Global)
 	d.Set("comment", tag.Comment)
-	d.Set("created", tag.Created.Format(time.RFC3339))
-	d.Set("modified", tag.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(tag.Created))
+	d.Set("modified", formatDateTime(tag.Modified))
 
 	assignments := make([]any, 0)
 	for _, a := range tag.Assignments {
@@ -405,8 +420,8 @@ func setTagData(d *schema.ResourceData, tag *myrasec.Tag) {
 		}
 		assignment := map[string]any{
 			"id":             a.ID,
-			"created":        a.Created.Format(time.RFC3339),
-			"modified":       a.Modified.Format(time.RFC3339),
+			"created":        formatDateTime(a.Created),
+			"modified":       formatDateTime(a.Modified),
 			"type":           a.Type,
 			"title":          a.Title,
 			"subdomain_name": a.SubDomainName,
