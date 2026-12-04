@@ -15,27 +15,23 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// createDropped stands for a create that gets no answer: the connection is closed.
-const createDropped = -1
-
 // TestCreateFallback covers the create of the resources that look for an equal object after a
-// failed create and take it over.
+// failed create and take it over without a diagnostic. The API accepts only one object with
+// the compared attributes, so the lookup finds at most one. That object can be older than the
+// create (set by hand or by another resource) and is taken over all the same.
 //
 // A create that failed without such an object must end in one error that holds the reason of
 // the failed create and the failed lookup. It must not set an ID.
 //
-// The tag information takes an object over only after a create with an unknown outcome (a
-// server error or no answer): the API accepts a second information with the same key, so a
-// create it refuses never stands for an existing one and is not followed by a lookup.
+// The IP filter and the domain have a fallback of their own with their own tests. The tag
+// information has none, see TestTagInformationCreate.
 func TestCreateFallback(t *testing.T) {
 	const stamp = "2026-10-01T00:00:00Z"
+	const refusal = "create refused"
 	const lookupFailed = "for automatic import"
 
 	cacheSetting := func(id int, settingType, path string) map[string]any {
 		return map[string]any{"id": id, "type": settingType, "path": path, "ttl": 60, "notFoundTtl": 10, "created": stamp, "modified": stamp}
-	}
-	tagInformation := func(id int, key, value, comment string) map[string]any {
-		return map[string]any{"id": id, "key": key, "value": value, "comment": comment, "created": stamp, "modified": stamp}
 	}
 	redirect := func(id int, source, destination string) map[string]any {
 		return map[string]any{
@@ -57,14 +53,6 @@ func TestCreateFallback(t *testing.T) {
 		others []map[string]any
 		// summary is the summary of the error of a failed create
 		summary string
-		// takeover is the summary of the warning a takeover is reported with, empty for the
-		// resources that take over without one
-		takeover string
-		// statuses are the answers of the failed create that are tried
-		statuses []int
-		// onlyUnknownOutcome marks the resource that does not look for an equal object after
-		// a create the API refused
-		onlyUnknownOutcome bool
 	}{
 		{
 			name:     "myrasec_cache_setting",
@@ -74,7 +62,6 @@ func TestCreateFallback(t *testing.T) {
 			equal:    cacheSetting(7, "exact", "/index.html"),
 			others:   []map[string]any{cacheSetting(8, "prefix", "/index.html"), cacheSetting(9, "exact", "/index.html.gz")},
 			summary:  "Error creating cache setting",
-			statuses: []int{http.StatusBadRequest},
 		},
 		{
 			name:     "myrasec_tag_cache_setting",
@@ -84,7 +71,6 @@ func TestCreateFallback(t *testing.T) {
 			equal:    cacheSetting(7, "exact", "/index.html"),
 			others:   []map[string]any{cacheSetting(8, "prefix", "/index.html"), cacheSetting(9, "exact", "/index.html.gz")},
 			summary:  "Error creating tag cache setting",
-			statuses: []int{http.StatusBadRequest},
 		},
 		{
 			name:     "myrasec_redirect",
@@ -94,26 +80,9 @@ func TestCreateFallback(t *testing.T) {
 				"subdomain_name": "www.example.com", "domain_id": 1, "type": "permanent", "matching_type": "exact",
 				"source": "/old", "destination": "/new",
 			},
-			equal:    redirect(7, "/old", "/new"),
-			others:   []map[string]any{redirect(8, "/old", "/newer"), redirect(9, "/older", "/new")},
-			summary:  "Error creating redirect",
-			statuses: []int{http.StatusBadRequest},
-		},
-		{
-			name:     "myrasec_tag_information",
-			resource: resourceMyrasecTagInformation,
-			path:     "/tags/1/information",
-			config:   map[string]any{"tag_id": 1, "key": "environment", "value": "production", "comment": "set by the team"},
-			equal:    tagInformation(7, "environment", "production", "set by the team"),
-			others: []map[string]any{
-				tagInformation(8, "environment", "staging", "set by the team"),
-				tagInformation(9, "environment", "production", ""),
-				tagInformation(10, "environment-name", "production", "set by the team"),
-			},
-			summary:            "Error creating tag information",
-			takeover:           "Existing tag information taken over",
-			statuses:           []int{http.StatusBadRequest, http.StatusForbidden, http.StatusInternalServerError, createDropped},
-			onlyUnknownOutcome: true,
+			equal:   redirect(7, "/old", "/new"),
+			others:  []map[string]any{redirect(8, "/old", "/newer"), redirect(9, "/older", "/new")},
+			summary: "Error creating redirect",
 		},
 	}
 
@@ -133,10 +102,10 @@ func TestCreateFallback(t *testing.T) {
 			fullPage[i]["id"] = 100 + i
 		}
 
-		// run creates the resource against a stand-in of the API. The stand-in answers the
-		// create with status (0 lets it succeed with the equal object) and lists listed (nil
-		// lets the list fail), paged like the API.
-		run := func(t *testing.T, status int, listed []any) (d *schema.ResourceData, diags diag.Diagnostics, requests []string) {
+		// run creates the resource against a stand-in of the API. The stand-in refuses the
+		// create. With created it lets the create succeed with the equal object. It lists
+		// listed (nil lets the list fail), paged like the API.
+		run := func(t *testing.T, created bool, listed []any) (d *schema.ResourceData, diags diag.Diagnostics, requests []string) {
 			t.Helper()
 
 			// The handler runs on the goroutine of the test server.
@@ -147,15 +116,8 @@ func TestCreateFallback(t *testing.T) {
 
 				requests = append(requests, r.Method)
 				switch {
-				case r.Method == http.MethodPost && r.URL.Path == res.path && status == createDropped:
-					conn, _, err := w.(http.Hijacker).Hijack()
-					if err != nil {
-						t.Errorf("hijack: %v", err)
-						return
-					}
-					conn.Close()
-				case r.Method == http.MethodPost && r.URL.Path == res.path && status != 0:
-					accessError(w, status, "create failed")
+				case r.Method == http.MethodPost && r.URL.Path == res.path && !created:
+					accessError(w, http.StatusBadRequest, refusal)
 				case r.Method == http.MethodPost && r.URL.Path == res.path:
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(map[string]any{"error": false, "targetObject": []any{res.equal}})
@@ -207,7 +169,7 @@ func TestCreateFallback(t *testing.T) {
 		}
 
 		t.Run(res.name+"/the create succeeds", func(t *testing.T) {
-			d, diags, requests := run(t, 0, rows(res.equal))
+			d, diags, requests := run(t, true, rows(res.equal))
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -219,90 +181,52 @@ func TestCreateFallback(t *testing.T) {
 			}
 		})
 
-		for _, status := range res.statuses {
-			// reason is the text of the failed create in the diagnostics.
-			name, reason := "the create answers "+strconv.Itoa(status), "create failed"
-			if status == createDropped {
-				name, reason = "the create gets no answer", `Post "`
-			}
+		for _, tc := range []struct {
+			name string
+			// listed are the objects the API lists, nil lets the list fail
+			listed []any
+			// lists is the number of list requests of the lookup
+			lists int
+			found bool
+			// lookup is the text of the failed lookup
+			lookup string
+		}{
+			{name: "an equal object exists", listed: rows(append(slices.Clone(res.others), res.equal)...), lists: 1, found: true},
+			{name: "the equal object is on the second page", listed: rows(append(slices.Clone(fullPage), res.equal)...), lists: 2, found: true},
+			{name: "no equal object exists", listed: rows(res.others...), lists: 1, lookup: lookupFailed},
+			{name: "nothing is listed", listed: []any{}, lists: 1, lookup: lookupFailed},
+			{name: "the list fails", lists: 1, lookup: "list denied"},
+		} {
+			t.Run(res.name+"/"+tc.name, func(t *testing.T) {
+				d, diags, requests := run(t, false, tc.listed)
+				wantLookup(t, requests, tc.lists, !tc.found)
 
-			if res.onlyUnknownOutcome && status > 0 && status < http.StatusInternalServerError {
-				t.Run(res.name+"/"+name+"/an equal object exists", func(t *testing.T) {
-					d, diags, requests := run(t, status, rows(res.equal))
-					if !slices.Equal(requests, []string{http.MethodPost}) {
-						t.Errorf("requests = %v, want the create only", requests)
-					}
+				if !tc.found {
 					if d.Id() != "" {
 						t.Errorf("ID = %q, want none", d.Id())
 					}
 					if len(diags) != 1 || diags[0].Severity != diag.Error || diags[0].Summary != res.summary {
 						t.Fatalf("diagnostics = %v, want one error with the summary %q", diags, res.summary)
 					}
-					if detail := diags[0].Detail; !strings.Contains(detail, reason) || strings.Contains(detail, "Automatic import") {
-						t.Errorf("error %q, want the reason of the failed create without a lookup", detail)
-					}
-				})
-				continue
-			}
-
-			for _, tc := range []struct {
-				name string
-				// listed are the objects the API lists, nil lets the list fail
-				listed []any
-				// lists is the number of list requests of the lookup
-				lists int
-				found bool
-				// lookup is the text of the failed lookup
-				lookup string
-			}{
-				{name: "an equal object exists", listed: rows(append(slices.Clone(res.others), res.equal)...), lists: 1, found: true},
-				{name: "the equal object is on the second page", listed: rows(append(slices.Clone(fullPage), res.equal)...), lists: 2, found: true},
-				{name: "no equal object exists", listed: rows(res.others...), lists: 1, lookup: lookupFailed},
-				{name: "nothing is listed", listed: []any{}, lists: 1, lookup: lookupFailed},
-				{name: "the list fails", lists: 1, lookup: "list denied"},
-			} {
-				t.Run(res.name+"/"+name+"/"+tc.name, func(t *testing.T) {
-					d, diags, requests := run(t, status, tc.listed)
-					wantLookup(t, requests, tc.lists, !tc.found)
-
-					if !tc.found {
-						if d.Id() != "" {
-							t.Errorf("ID = %q, want none", d.Id())
-						}
-						if len(diags) != 1 || diags[0].Severity != diag.Error || diags[0].Summary != res.summary {
-							t.Fatalf("diagnostics = %v, want one error with the summary %q", diags, res.summary)
-						}
-						for _, want := range []string{reason, tc.lookup} {
-							if !strings.Contains(diags[0].Detail, want) {
-								t.Errorf("error %q does not hold %q", diags[0].Detail, want)
-							}
-						}
-						return
-					}
-
-					if diags.HasError() {
-						t.Fatalf("the create failed: %v", diags)
-					}
-					if d.Id() != "7" {
-						t.Errorf("ID = %q, want the one of the equal object", d.Id())
-					}
-					if res.takeover == "" {
-						if len(diags) != 0 {
-							t.Errorf("diagnostics = %v, want none", diags)
-						}
-						return
-					}
-					// The takeover is reported: it names the failed create and the object.
-					if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != res.takeover {
-						t.Fatalf("diagnostics = %v, want the warning %q", diags, res.takeover)
-					}
-					for _, want := range []string{reason, "ID 7"} {
+					for _, want := range []string{refusal, tc.lookup} {
 						if !strings.Contains(diags[0].Detail, want) {
-							t.Errorf("warning %q does not hold %q", diags[0].Detail, want)
+							t.Errorf("error %q does not hold %q", diags[0].Detail, want)
 						}
 					}
-				})
-			}
+					return
+				}
+
+				if diags.HasError() {
+					t.Fatalf("the create failed: %v", diags)
+				}
+				if d.Id() != "7" {
+					t.Errorf("ID = %q, want the one of the equal object", d.Id())
+				}
+				// These resources take the object over without a diagnostic.
+				if len(diags) != 0 {
+					t.Errorf("diagnostics = %v, want none", diags)
+				}
+			})
 		}
 	}
 }

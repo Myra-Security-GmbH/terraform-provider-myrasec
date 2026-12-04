@@ -395,9 +395,16 @@ func createContentHash(content string) string {
 }
 
 // createOutcomeUnknown reports whether a failed create can have been carried out by the API
-// all the same: no answer of the API came back or the API answered with a server error. A
-// create the API refused (4xx) was not carried out.
+// all the same: the API answered with a server error, the request got no answer or the
+// answer could not be read. Not carried out was a create the API refused (4xx) and one the
+// client refused to send to an insecure endpoint.
+//
+// It only decides on a hint in the error. It is no ground to take an existing object over.
 func createOutcomeUnknown(err error) bool {
+	if errors.Is(err, myrasec.ErrInsecureEndpoint) {
+		return false
+	}
+
 	var apiErr *myrasec.APIError
 	if !errors.As(err, &apiErr) {
 		return true

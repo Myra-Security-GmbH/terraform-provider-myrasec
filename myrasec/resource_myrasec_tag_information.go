@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -12,6 +13,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
+
+// tagInformationCreateUnknown is added to the error of a create with an unknown outcome, see
+// createOutcomeUnknown.
+const tagInformationCreateUnknown = "The API did not confirm the create and may have stored the tag information all the same. " +
+	"Check the tag before the next apply: the API accepts a second information with the same key, so another apply can create a duplicate. " +
+	"An information that was stored can be imported with its ID (terraform import <address> <tag ID>:<information ID>)."
 
 // resourceMyrasecTagInformation ...
 func resourceMyrasecTagInformation() *schema.Resource {
@@ -94,44 +101,25 @@ func resourceMyrasecTagInformationCreate(ctx context.Context, d *schema.Resource
 		return diags
 	}
 
-	// The answer of the create gets its own variable: a failed create returns none and the
-	// lookup below needs the information that was built from the configuration.
+	// A failed create is reported as it is and never followed by a lookup of an equal
+	// information. The API accepts several information with the same key, value and comment
+	// on one tag, so an equal one cannot be told apart from the one this create asked for:
+	// it can belong to another resource or be set by hand.
 	created, err := client.CreateTagInformation(information, tagID.(int))
-	if err == nil {
-		setTagInformationData(d, created, tagID.(int))
-		return diags
-	}
-
-	// The API has no rule against a second information with the same key, so a create it
-	// refuses never stands for an information that already exists. The refusal is reported
-	// as it is. Only a create with an unknown outcome is followed by the lookup: the API can
-	// have stored the information although a server error or no answer came back.
-	if !createOutcomeUnknown(err) {
+	if err != nil {
+		detail := formatError(err)
+		if createOutcomeUnknown(err) {
+			detail = strings.TrimRight(detail, "\n") + "\n" + tagInformationCreateUnknown
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error creating tag information",
-			Detail:   formatError(err),
+			Detail:   detail,
 		})
 		return diags
 	}
 
-	info, errImport := importExistingTagInformation(information, tagID.(int), meta)
-	if errImport != nil {
-		log.Printf("[DEBUG] auto-import failed: %s", errImport)
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error creating tag information",
-			Detail:   formatError(fmt.Errorf("%w\nAutomatic import also failed: %v", err, errImport)),
-		})
-		return diags
-	}
-
-	setTagInformationData(d, info, tagID.(int))
-	diags = append(diags, diag.Diagnostic{
-		Severity: diag.Warning,
-		Summary:  "Existing tag information taken over",
-		Detail:   fmt.Sprintf("The create of the tag information failed: %v\nThe tag already has an information with this key, value and comment (ID %d). This resource manages it from now on.", err, info.ID),
-	})
+	setTagInformationData(d, created, tagID.(int))
 
 	return diags
 }
@@ -360,29 +348,4 @@ func setTagInformationData(d *schema.ResourceData, information *myrasec.TagInfor
 	d.Set("key", information.Key)
 	d.Set("value", information.Value)
 	d.Set("comment", information.Comment)
-}
-
-// importExistingTagInformation returns the information of the tag that has the key, the value
-// and the comment of the passed one. The search of the API matches every key and value that
-// holds the searched key, so the lookup reads all pages.
-func importExistingTagInformation(info *myrasec.TagInformation, tagID int, meta any) (*myrasec.TagInformation, error) {
-	client := meta.(*myrasec.API)
-
-	params := map[string]string{
-		"search": info.Key,
-	}
-
-	found, err := findInPages(params, func(row myrasec.TagInformation) int { return row.ID }, func(params map[string]string) ([]myrasec.TagInformation, error) {
-		return client.ListTagInformation(tagID, params)
-	}, func(row myrasec.TagInformation) bool {
-		return row.Key == info.Key && row.Value == info.Value && row.Comment == info.Comment
-	})
-	if err != nil {
-		return nil, err
-	}
-	if found == nil {
-		return nil, fmt.Errorf("unable to find existing tag information for automatic import")
-	}
-
-	return found, nil
 }
