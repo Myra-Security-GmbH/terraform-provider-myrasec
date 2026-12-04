@@ -284,15 +284,18 @@ func resourceMyrasecSSLProviderCredentialsUpdate(ctx context.Context, d *schema.
 		return diags
 	}
 
+	// The private key was not sent, whatever the answer holds. The stored one goes back
+	// before the answer is checked, so the error below does not leave the new key in the state.
+	if keepStoredKey {
+		d.Set("private_key", storedKey)
+	}
+
 	// The state takes its ID from the answer. Without one the next refresh would drop the
 	// credentials and the next apply would create them a second time.
 	if resp.ID <= 0 {
 		return append(diags, diag.Errorf("API returned SSL provider credentials without a positive ID")...)
 	}
 
-	if keepStoredKey {
-		d.Set("private_key", storedKey)
-	}
 	setSSLProviderCredentialsData(d, resp)
 
 	return diags

@@ -387,6 +387,33 @@ func TestSSLProviderCredentialsUpdate(t *testing.T) {
 		}
 	})
 
+	// The private key is never sent, also not when the answer to the update holds no ID.
+	// The state keeps the stored key on that error path too and the change is planned again.
+	t.Run("the answer to the update holds no ID and the private key changed", func(t *testing.T) {
+		t.Parallel()
+		answer := sslProviderCredentialsJSON(map[string]any{"comment": "new key"})
+		delete(answer, "id")
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{sslProviderCredentialsUpdate: lifecycleData(answer)})
+
+		prior := sslProviderCredentialsState(map[string]string{"private_key": sslProviderCredentialsKey})
+		config := sslProviderCredentialsConfig(map[string]any{"cert": sslProviderCredentialsCert, "private_key": "new-" + sslProviderCredentialsKey, "comment": "new key"})
+		state, diags := lifecycleApply(t, resourceMyrasecSSLProviderCredentials(), client, prior, config)
+
+		if len(diags) != 2 || diags[0].Severity != diag.Warning || diags[0].Summary != "Changed private_key is not applied" ||
+			diags[1].Severity != diag.Error || diags[1].Summary != "API returned SSL provider credentials without a positive ID" {
+			t.Fatalf("diagnostics = %v, want the warning on the private key and the error on the ID", diags)
+		}
+		if state == nil || state.ID != "3" {
+			t.Fatalf("state = %v, want the credentials 3", state)
+		}
+		if got := state.Attributes["private_key"]; got != sslProviderCredentialsKey {
+			t.Errorf("private_key of the state is not the stored key")
+		}
+		if changed, _ := lifecyclePlan(t, resourceMyrasecSSLProviderCredentials(), state, config); !slices.Contains(changed, "private_key") {
+			t.Errorf("plan after the update changes %v, want private_key among it", changed)
+		}
+	})
+
 	// A refused update changed nothing at the API. The secrets of the state are the only
 	// record of what the API holds, so they stay and the change is planned again.
 	for _, tc := range []struct {
