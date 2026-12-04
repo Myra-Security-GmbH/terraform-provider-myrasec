@@ -105,6 +105,48 @@ func cacheSettingBody(t *testing.T, body map[string]any) string {
 	return lifecycleText(t, read)
 }
 
+// TestCacheSettingCreate pins that the state of a new cache setting comes from the answer to
+// the create and that a create fails on an answer without the ID of the new cache setting:
+// nothing could be read or kept for it. A general domain name stands for all subdomains of
+// the domain whose ID it holds, so no domain has to be looked up.
+func TestCacheSettingCreate(t *testing.T) {
+	t.Parallel()
+
+	const create = "POST /domain/1/ALL-1/cache-settings"
+
+	t.Run("stores the cache setting of the answer", func(t *testing.T) {
+		t.Parallel()
+		api, client := lifecycleClient(t, map[string]lifecycleAnswer{create: lifecycleData(cacheSettingJSON(nil))})
+
+		state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, nil, cacheSettingConfig(map[string]any{"subdomain_name": "ALL-1"}))
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := cacheSettingState(map[string]string{"subdomain_name": "ALL-1"}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+		if got, want := api.routes(), []string{create}; !slices.Equal(got, want) {
+			t.Errorf("requests = %v, want %v", got, want)
+		}
+	})
+
+	for name, id := range map[string]int{"no ID": 0, "a negative ID": -1} {
+		t.Run("the answer to the create holds "+name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{create: lifecycleData(cacheSettingJSON(map[string]any{"id": id}))})
+
+			state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, nil, cacheSettingConfig(map[string]any{"subdomain_name": "ALL-1"}))
+			lifecycleWantError(t, diags, "API returned a cache setting without a positive ID", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+			if got, want := api.routes(), []string{create}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 // TestCacheSettingRead pins the refresh. The cache setting is looked up in the list of the
 // subdomain. The state takes every attribute of it and its ID in setting_id. A cache setting
 // that is not listed is dropped from the state.
@@ -133,6 +175,22 @@ func TestCacheSettingRead(t *testing.T) {
 			t.Fatalf("diagnostics = %v, want none", diags)
 		}
 		if want := cacheSettingState(nil); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
+
+	t.Run("reads a cache setting without dates", func(t *testing.T) {
+		t.Parallel()
+		setting := cacheSettingJSON(nil)
+		delete(setting, "created")
+		delete(setting, "modified")
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{cacheSettingList: lifecycleData(setting)})
+
+		state, diags := resourceMyrasecCacheSetting().RefreshWithoutUpgrade(context.Background(), cacheSettingState(nil), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := cacheSettingState(map[string]string{"created": "", "modified": ""}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
 			t.Errorf("state = %v, want %v", state, want.Attributes)
 		}
 	})
@@ -308,24 +366,27 @@ func TestCacheSettingReplace(t *testing.T) {
 }
 
 // TestCacheSettingDelete pins the destroy: the delete goes to the route of the cache
-// setting, which names the domain, the subdomain and the ID. A refused delete keeps the
-// cache setting in the state.
+// setting, which names the domain, the subdomain and the ID, so the destroy needs no other
+// value of the state. A cache setting that is gone already is deleted, every other refusal
+// keeps the cache setting in the state.
 func TestCacheSettingDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		// without is an attribute the state does not hold
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
 		without string
 	}{
 		{name: "deletes the cache setting by its route"},
 		{name: "takes the ID of the resource for a state without setting_id", without: "setting_id"},
+		{name: "does not need the dates of the state", state: map[string]string{"created": "yesterday", "modified": "yesterday"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{cacheSettingDelete: lifecycleData()})
 
-			prior := cacheSettingState(nil)
+			prior := cacheSettingState(tc.state)
 			delete(prior.Attributes, tc.without)
 			state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, prior, nil)
 			if len(diags) != 0 {
@@ -336,6 +397,24 @@ func TestCacheSettingDelete(t *testing.T) {
 			}
 			if got, want := api.routes(), []string{cacheSettingDelete}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range readErrorCases {
+		if !tc.removed {
+			continue
+		}
+		t.Run("the cache setting is gone already/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				cacheSettingDelete: lifecycleRefusal(tc.status, tc.message),
+				cacheSettingList:   lifecycleData(),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, cacheSettingState(nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing cache setting failed: state=%v diags=%v", state, diags)
 			}
 		})
 	}

@@ -44,6 +44,62 @@ func tagCacheSettingState(overrides map[string]string) *terraform.InstanceState 
 	return &terraform.InstanceState{ID: attributes["id"], Attributes: attributes}
 }
 
+// TestTagCacheSettingCreate pins that the state of a new cache setting comes from the list
+// of the tag and what a create does with an answer it cannot keep a cache setting for.
+func TestTagCacheSettingCreate(t *testing.T) {
+	t.Parallel()
+
+	const create = "POST /tag/3/cache-settings"
+	config := map[string]any{"tag_id": 3, "path": "/assets", "type": "prefix", "ttl": 3600, "not_found_ttl": 60, "sort": 5}
+
+	t.Run("stores the listed cache setting of the answer", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			create:              lifecycleData(tagCacheSettingJSON(nil)),
+			tagCacheSettingList: lifecycleData(tagCacheSettingJSON(map[string]any{"id": 6, "path": "/other"}), tagCacheSettingJSON(nil)),
+		})
+
+		state, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, nil, config)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := tagCacheSettingState(nil); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
+
+	// Without the ID of the new cache setting nothing can be read or kept, so the create
+	// fails.
+	for name, id := range map[string]int{"no ID": 0, "a negative ID": -1} {
+		t.Run("the answer to the create holds "+name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{create: lifecycleData(tagCacheSettingJSON(map[string]any{"id": id}))})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, nil, config)
+			lifecycleWantError(t, diags, "API returned a tag cache setting without a positive ID", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+			if got, want := api.routes(), []string{create}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	// A create that ends without a state and without an error would let the next apply
+	// create the cache setting a second time.
+	t.Run("the new cache setting is not listed", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			create:              lifecycleData(tagCacheSettingJSON(nil)),
+			tagCacheSettingList: lifecycleData(tagCacheSettingJSON(map[string]any{"id": 6, "path": "/other"})),
+		})
+
+		_, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, nil, config)
+		lifecycleWantError(t, diags, "created tag cache setting 7 could not be found during read-back", "")
+	})
+}
+
 // TestTagCacheSettingRead pins the refresh. The cache setting is looked up in the list of
 // the tag. The state takes every attribute of it and its ID in setting_id. A cache setting
 // that is not listed is dropped from the state.
@@ -72,6 +128,22 @@ func TestTagCacheSettingRead(t *testing.T) {
 			t.Fatalf("diagnostics = %v, want none", diags)
 		}
 		if want := tagCacheSettingState(nil); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
+
+	t.Run("reads a cache setting without dates", func(t *testing.T) {
+		t.Parallel()
+		setting := tagCacheSettingJSON(nil)
+		delete(setting, "created")
+		delete(setting, "modified")
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagCacheSettingList: lifecycleData(setting)})
+
+		state, diags := resourceMyrasecTagCacheSetting().RefreshWithoutUpgrade(context.Background(), tagCacheSettingState(nil), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := tagCacheSettingState(map[string]string{"created": "", "modified": ""}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
 			t.Errorf("state = %v, want %v", state, want.Attributes)
 		}
 	})
@@ -252,24 +324,27 @@ func TestTagCacheSettingUpdate(t *testing.T) {
 }
 
 // TestTagCacheSettingDelete pins the destroy: the delete goes to the route of the cache
-// setting, which names the tag and the ID. A refused delete keeps the cache setting in the
-// state.
+// setting, which names the tag and the ID, so the destroy needs no other value of the state.
+// A cache setting that is gone already is deleted, every other refusal keeps the cache
+// setting in the state.
 func TestTagCacheSettingDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		// without is an attribute the state does not hold
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
 		without string
 	}{
 		{name: "deletes the cache setting by its route"},
 		{name: "takes the ID of the resource for a state without setting_id", without: "setting_id"},
+		{name: "does not need the dates of the state", state: map[string]string{"created": "yesterday", "modified": "yesterday"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{tagCacheSettingDelete: lifecycleData()})
 
-			prior := tagCacheSettingState(nil)
+			prior := tagCacheSettingState(tc.state)
 			delete(prior.Attributes, tc.without)
 			state, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, prior, nil)
 			if len(diags) != 0 {
@@ -280,6 +355,24 @@ func TestTagCacheSettingDelete(t *testing.T) {
 			}
 			if got, want := api.routes(), []string{tagCacheSettingDelete}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range readErrorCases {
+		if !tc.removed {
+			continue
+		}
+		t.Run("the cache setting is gone already/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				tagCacheSettingDelete: lifecycleRefusal(tc.status, tc.message),
+				tagCacheSettingList:   lifecycleData(),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, tagCacheSettingState(nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing cache setting failed: state=%v diags=%v", state, diags)
 			}
 		})
 	}
@@ -320,6 +413,17 @@ func TestTagCacheSettingDelete(t *testing.T) {
 		if state == nil || state.ID != "7" {
 			t.Errorf("state = %v, want the cache setting 7", state)
 		}
+		if got := api.routes(); len(got) != 0 {
+			t.Errorf("requests = %v, want none", got)
+		}
+	})
+
+	t.Run("ID is not a number", func(t *testing.T) {
+		t.Parallel()
+		api, client := lifecycleClient(t, nil)
+
+		_, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, tagCacheSettingState(map[string]string{"id": "seven"}), nil)
+		lifecycleWantError(t, diags, "Error parsing tag cache setting ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
 		}

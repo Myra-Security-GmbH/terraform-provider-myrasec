@@ -50,6 +50,7 @@ func resourceMyrasecRedirect() *schema.Resource {
 			"subdomain_name": {
 				Type:     schema.TypeString,
 				Required: true,
+				ForceNew: true,
 				StateFunc: func(i any) string {
 					name := i.(string)
 					if myrasec.IsGeneralDomainName(name) {
@@ -58,9 +59,9 @@ func resourceMyrasecRedirect() *schema.Resource {
 					return strings.ToLower(name)
 				},
 				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
-					return myrasec.RemoveTrailingDot(old) == myrasec.RemoveTrailingDot(new)
+					return sameRedirectSubdomain(old, new)
 				},
-				Description: "The Subdomain for the redirect.",
+				Description: "The Subdomain for the redirect. Changing it forces a new redirect.",
 			},
 			"source": {
 				Type:        schema.TypeString,
@@ -115,6 +116,22 @@ func resourceMyrasecRedirect() *schema.Resource {
 	}
 }
 
+// sameRedirectSubdomain reports whether two notations name the same subdomain, so that the
+// name the API answers does not replace the redirect. The API answers a general domain name
+// with the plain ID of the domain (ALL-0042 as ALL-42) and keeps the case of another name
+// as it was sent. A trailing dot makes no difference.
+func sameRedirectSubdomain(a, b string) bool {
+	a, b = myrasec.RemoveTrailingDot(a), myrasec.RemoveTrailingDot(b)
+
+	idA, errA := myrasec.ExtractDomainIdFromGeneralDomainName(a)
+	idB, errB := myrasec.ExtractDomainIdFromGeneralDomainName(b)
+	if errA == nil && errB == nil {
+		return idA == idB
+	}
+
+	return strings.EqualFold(a, b)
+}
+
 // resourceMyrasecRedirectCreate ...
 func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
@@ -138,8 +155,17 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 
 	resp, err := client.CreateRedirect(redirect, domainID, subDomainName)
 	if err == nil {
+		if resp.ID <= 0 {
+			return diag.Errorf("API returned a redirect without a positive ID")
+		}
+
 		d.SetId(fmt.Sprintf("%d", resp.ID))
-		return resourceMyrasecRedirectRead(ctx, d, meta)
+		diags = resourceMyrasecRedirectRead(ctx, d, meta)
+		if !diags.HasError() && d.Id() == "" {
+			return diag.Errorf("created redirect %d could not be found during read-back", resp.ID)
+		}
+
+		return diags
 	}
 
 	redirect, errImport := importExistingRedirect(redirect, domainID, subDomainName, meta)
@@ -257,23 +283,18 @@ func resourceMyrasecRedirectDelete(ctx context.Context, d *schema.ResourceData, 
 
 	log.Printf("[INFO] Deleting redirect: %v", redirectID)
 
-	redirect, err := buildRedirect(d)
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building redirect",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
 	domainID, subDomainName, diags := findSubdomainNameAndDomainID(d, meta)
 	if diags.HasError() {
 		return diags
 	}
 
-	_, err = client.DeleteRedirect(redirect, domainID, subDomainName)
+	// The API takes the redirect from the route. The other stored values are not needed, so
+	// one of them that cannot be read does not stand in the way of the destroy.
+	_, err = client.DeleteRedirect(&myrasec.Redirect{ID: redirectID}, domainID, subDomainName)
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting redirect",
@@ -380,8 +401,8 @@ func findRedirect(redirectID int, meta any, subDomainName string, domainID int) 
 func setRedirectData(d *schema.ResourceData, redirect *myrasec.Redirect, domainID int) {
 	d.SetId(strconv.Itoa(redirect.ID))
 	d.Set("redirect_id", redirect.ID)
-	d.Set("created", redirect.Created.Format(time.RFC3339))
-	d.Set("modified", redirect.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(redirect.Created))
+	d.Set("modified", formatDateTime(redirect.Modified))
 	d.Set("type", redirect.Type)
 	d.Set("subdomain_name", redirect.SubDomainName)
 	d.Set("source", redirect.Source)
