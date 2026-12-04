@@ -1,5 +1,5 @@
-github.com/Myra-Security-GmbH/myrasec-go/v2 v2.66.0 h1:xk8MAExUIl5zZRUPEpepukWJlfKlXN4YcB0MY0hBDlU=
-github.com/Myra-Security-GmbH/myrasec-go/v2 v2.66.0/go.mod h1:+9r66/N2Qa/Yh27622vO4dVz7EcaL2Nr9CCCgKaCGSc=
+github.com/Myra-Security-GmbH/myrasec-go/v2 v2.67.0 h1:BFwsLgoUuxD0vJAyWqU2LDrRwp+nnhG29llXiT2AlIc=
+github.com/Myra-Security-GmbH/myrasec-go/v2 v2.67.0/go.mod h1:+9r66/N2Qa/Yh27622vO4dVz7EcaL2Nr9CCCgKaCGSc=
 github.com/Myra-Security-GmbH/signature v1.1.0 h1:/Tv8SilN0P8k5fKArvQHkf9iJWU5H34TSvgEyyZ32f4=
 github.com/Myra-Security-GmbH/signature v1.1.0/go.mod h1:kyX4FQ2XWvJQnvxkWmcyUIqG0jAzGL22fQMf2RTvoj0=
 github.com/agext/levenshtein v1.2.3 h1:YB2fHEn0UJagG8T1rrWknE3ZQzWM06O8AMAatNn7lmo=
