@@ -286,6 +286,10 @@ func resourceMyrasecSSLCertificateRequestCreate(ctx context.Context, d *schema.R
 		return diags
 	}
 
+	if resp.ID <= 0 {
+		return diag.Errorf("API returned an SSL certificate request without a positive ID")
+	}
+
 	d.SetId(strconv.Itoa(resp.ID))
 	setSSLCertificateRequestData(d, resp)
 
@@ -471,7 +475,10 @@ func resourceMyrasecSSLCertificateRequestImport(ctx context.Context, d *schema.R
 	}
 
 	request, diags := findSSLCertificateRequest(requestID, meta)
-	if diags.HasError() || request == nil {
+	if diags.HasError() {
+		return nil, diagnosticsError(diags)
+	}
+	if request == nil {
 		return nil, fmt.Errorf("unable to find SSL certificate request with ID = [%d]", requestID)
 	}
 

@@ -166,6 +166,22 @@ func TestSSLCertificateRequestCreate(t *testing.T) {
 		})
 	}
 
+	t.Run("the API answers the create without an ID", func(t *testing.T) {
+		t.Parallel()
+		api, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			sslCertificateRequestCrudCreate: lifecycleData(sslCertificateRequestCrudJSON(map[string]any{"id": nil})),
+		})
+
+		state, diags := lifecycleApply(t, resourceMyrasecSSLCertificateRequest(), client, nil, letsEncrypt)
+		lifecycleWantError(t, diags, "API returned an SSL certificate request without a positive ID", "")
+		if state != nil {
+			t.Errorf("state = %v, want none", state)
+		}
+		if got, want := api.routes(), []string{sslCertificateRequestCrudCreate}; !slices.Equal(got, want) {
+			t.Errorf("requests = %v, want %v", got, want)
+		}
+	})
+
 	for _, tc := range []apiErrorCase{
 		{name: "invalid", status: http.StatusBadRequest, message: "The names belong to no registered domain: www.example.com"},
 		{name: "forbidden without body", status: http.StatusForbidden},
@@ -355,7 +371,7 @@ func TestSSLCertificateRequestImport(t *testing.T) {
 		}
 	})
 
-	// The text of the error is not asserted.
+	// A read the API refuses is reported with the answer of the API, not as a missing request.
 	for _, tc := range []apiErrorCase{
 		{name: "forbidden with a message", status: http.StatusForbidden, message: "read denied"},
 		{name: "forbidden without body", status: http.StatusForbidden},
@@ -364,8 +380,14 @@ func TestSSLCertificateRequestImport(t *testing.T) {
 		t.Run("the request is not readable/"+tc.name, func(t *testing.T) {
 			t.Parallel()
 			_, states, err := run(t, "5", map[string]lifecycleAnswer{sslCertificateRequestCrudSingle: lifecycleRefusal(tc.status, tc.message)})
-			if err == nil || len(states) != 0 {
-				t.Errorf("imported = %v, error = %v, want an error and nothing imported", states, err)
+			if err == nil || !strings.Contains(err.Error(), "Error loading SSL certificate request") || !strings.Contains(err.Error(), wantErrorDetail(tc.status, tc.message)) {
+				t.Errorf("error = %v, want the error of the read with the answer of the API", err)
+			}
+			if err != nil && strings.Contains(err.Error(), "unable to find") {
+				t.Errorf("error = %v, want the request not reported as missing", err)
+			}
+			if len(states) != 0 {
+				t.Errorf("imported = %v with the error, want nothing", states)
 			}
 		})
 	}
