@@ -182,6 +182,46 @@ func TestErrorPageCreate(t *testing.T) {
 		})
 	}
 
+	// The ID of a new page comes from the read after the save. A create that ends without
+	// one has to say so, otherwise Terraform would end the apply without a resource and
+	// without a reason.
+	for _, tc := range []struct {
+		name string
+		// listed is the answer to the list after the save
+		listed  lifecycleAnswer
+		summary string
+		detail  string
+	}{
+		{
+			name:    "the created page is not found at the read",
+			listed:  lifecycleData(errorPageListed(map[string]any{"id": 3, "errorCode": 404, "subDomainName": general})),
+			summary: "created error page [500] of subdomain [" + general + "] could not be found during read-back",
+		},
+		{
+			name:    "the read after the create is refused",
+			listed:  lifecycleRefusal(http.StatusInternalServerError, "server error"),
+			summary: "Error loading error pages",
+			detail:  "server error",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				errorPageSave: lifecycleData(errorPageListed(map[string]any{"subDomainName": general})),
+				errorPageList: tc.listed,
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecErrorPage(), client, nil, errorPageConfig(map[string]any{"subdomain_name": general}))
+			lifecycleWantError(t, diags, tc.summary, tc.detail)
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+			if got, want := api.routes(), []string{errorPageSave, errorPageList}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
 	// Without the domain of the subdomain there is no route to save the page to.
 	for _, tc := range []struct {
 		name   string
@@ -247,6 +287,25 @@ func TestErrorPageRead(t *testing.T) {
 		}
 		if search := api.last(errorPageList).query.Get("search"); search != errorPageSubdomain {
 			t.Errorf("list request searched for %q, want %q", search, errorPageSubdomain)
+		}
+	})
+
+	t.Run("reads a page without dates", func(t *testing.T) {
+		t.Parallel()
+		page := errorPageJSON(nil)
+		delete(page, "created")
+		delete(page, "modified")
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			errorPageList:   lifecycleData(errorPageListed(nil)),
+			errorPageSingle: lifecycleData(page),
+		})
+
+		state, diags := resourceMyrasecErrorPage().RefreshWithoutUpgrade(context.Background(), stale(), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := errorPageState(map[string]string{"created": "", "modified": ""}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
 		}
 	})
 
@@ -368,6 +427,53 @@ func TestErrorPageUpdate(t *testing.T) {
 		})
 	}
 
+	// The state of an update is read back from the API. A read that fails or does not find
+	// the page is reported, the save itself went through.
+	for _, tc := range []struct {
+		name string
+		// answers are the answers to the read after the save
+		answers  map[string]lifecycleAnswer
+		summary  string
+		detail   string
+		requests []string
+	}{
+		{
+			name:     "the list is refused",
+			answers:  map[string]lifecycleAnswer{errorPageList: lifecycleRefusal(http.StatusInternalServerError, "server error")},
+			summary:  "Error loading error pages",
+			detail:   "server error",
+			requests: []string{errorPageSave, errorPageList},
+		},
+		{
+			name:     "the page is not listed",
+			answers:  map[string]lifecycleAnswer{errorPageList: lifecycleData(errorPageListed(map[string]any{"id": 3, "errorCode": 404}))},
+			summary:  "updated error page [500] of subdomain [" + errorPageSubdomain + "] could not be found during read-back",
+			requests: []string{errorPageSave, errorPageList},
+		},
+		{
+			name: "the read of the page is refused",
+			answers: map[string]lifecycleAnswer{
+				errorPageList:   lifecycleData(errorPageListed(nil)),
+				errorPageSingle: lifecycleRefusal(http.StatusInternalServerError, "server error"),
+			},
+			summary:  "Error loading error page content",
+			detail:   "server error",
+			requests: []string{errorPageSave, errorPageList, errorPageSingle},
+		},
+	} {
+		t.Run("read-back/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.answers[errorPageSave] = lifecycleData(errorPageListed(nil))
+			api, client := lifecycleClient(t, tc.answers)
+
+			_, diags := lifecycleApply(t, resourceMyrasecErrorPage(), client, errorPageState(nil), changed())
+			lifecycleWantError(t, diags, tc.summary, tc.detail)
+			if got := api.routes(); !slices.Equal(got, tc.requests) {
+				t.Errorf("requests = %v, want %v", got, tc.requests)
+			}
+		})
+	}
+
 	for _, attribute := range []string{"created", "modified"} {
 		t.Run(attribute+" is not a date", func(t *testing.T) {
 			t.Parallel()
@@ -383,27 +489,37 @@ func TestErrorPageUpdate(t *testing.T) {
 }
 
 // TestErrorPageDelete pins the destroy: the page is deleted by its subdomain and error code.
+// The request carries nothing else, so the destroy needs no other value of the state.
 func TestErrorPageDelete(t *testing.T) {
 	t.Parallel()
 
-	t.Run("sends the subdomain and the error code", func(t *testing.T) {
-		t.Parallel()
-		api, client := lifecycleClient(t, map[string]lifecycleAnswer{errorPageDelete: lifecycleData()})
+	for _, tc := range []struct {
+		name string
+		// state overwrites attributes of the state
+		state map[string]string
+	}{
+		{name: "sends the subdomain and the error code"},
+		{name: "does not need the dates of the state", state: map[string]string{"created": "yesterday", "modified": "yesterday"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{errorPageDelete: lifecycleData()})
 
-		state, diags := lifecycleApply(t, resourceMyrasecErrorPage(), client, errorPageState(nil), nil)
-		if len(diags) != 0 {
-			t.Fatalf("diagnostics = %v, want none", diags)
-		}
-		if state != nil {
-			t.Errorf("state = %v after the destroy, want none", state)
-		}
-		if got, want := api.routes(), []string{errorPageDelete}; !slices.Equal(got, want) {
-			t.Fatalf("requests = %v, want %v", got, want)
-		}
-		if got, want := lifecycleText(t, api.last(errorPageDelete).body), lifecycleText(t, errorPageSelection(errorPageSubdomain, 500, "")); got != want {
-			t.Errorf("delete body = %s, want %s", got, want)
-		}
-	})
+			state, diags := lifecycleApply(t, resourceMyrasecErrorPage(), client, errorPageState(tc.state), nil)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if state != nil {
+				t.Errorf("state = %v after the destroy, want none", state)
+			}
+			if got, want := api.routes(), []string{errorPageDelete}; !slices.Equal(got, want) {
+				t.Fatalf("requests = %v, want %v", got, want)
+			}
+			if got, want := lifecycleText(t, api.last(errorPageDelete).body), lifecycleText(t, errorPageSelection(errorPageSubdomain, 500, "")); got != want {
+				t.Errorf("delete body = %s, want %s", got, want)
+			}
+		})
+	}
 
 	for _, tc := range []apiErrorCase{
 		{name: "forbidden", status: http.StatusForbidden, message: "delete denied"},
