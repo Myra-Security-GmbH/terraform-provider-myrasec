@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -464,6 +466,30 @@ func TestConfiguredString(t *testing.T) {
 			got, set := configuredString(tc.config, "comment")
 			if got != tc.want || set != tc.set {
 				t.Errorf("configuredString() = %q, %t, want %q, %t", got, set, tc.want, tc.set)
+			}
+		})
+	}
+}
+
+// TestCreateOutcomeUnknown pins which failed creates can have been carried out by the API.
+func TestCreateOutcomeUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "the API refuses the request", err: &myrasec.APIError{StatusCode: http.StatusBadRequest}},
+		{name: "the API denies the access", err: &myrasec.APIError{StatusCode: http.StatusForbidden}},
+		{name: "the API limits the rate", err: &myrasec.APIError{StatusCode: http.StatusTooManyRequests}},
+		{name: "the API answers with a server error", err: &myrasec.APIError{StatusCode: http.StatusInternalServerError}, want: true},
+		{name: "a gateway answers", err: fmt.Errorf("create: %w", &myrasec.APIError{StatusCode: http.StatusBadGateway}), want: true},
+		{name: "the request gets no answer", err: &url.Error{Op: "Post", URL: "https://api.example.com/", Err: io.ErrUnexpectedEOF}, want: true},
+		{name: "the answer cannot be read", err: errors.New("unexpected result type"), want: true},
+		{name: "the client refuses an insecure endpoint", err: fmt.Errorf("%w: http://192.0.2.1/", myrasec.ErrInsecureEndpoint)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := createOutcomeUnknown(tc.err); got != tc.want {
+				t.Errorf("createOutcomeUnknown(%v) = %t, want %t", tc.err, got, tc.want)
 			}
 		})
 	}
