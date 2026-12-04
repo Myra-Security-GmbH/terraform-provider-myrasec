@@ -144,8 +144,17 @@ func resourceMyrasecWaitingRoomCreate(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
+	if resp.ID <= 0 {
+		return diag.Errorf("API returned a waiting room without a positive ID")
+	}
+
 	d.SetId(fmt.Sprintf("%d", resp.ID))
-	return resourceMyrasecWaitingRoomRead(ctx, d, meta)
+	diags = resourceMyrasecWaitingRoomRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("created waiting room %d could not be found during read-back", resp.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecWaitingRoomRead ...
@@ -211,6 +220,25 @@ func resourceMyrasecWaitingRoomUpdate(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
+	// The state holds only the hash of the content, so a change that leaves the content alone
+	// has none to send. The API refuses a write without content: send the content it holds.
+	if waitingroom.Content == "" {
+		current, err := client.GetWaitingRoom(waitingRoomID)
+		if isNotFoundError(err) {
+			return diag.Errorf("waiting room %d no longer exists, run terraform plan again", waitingRoomID)
+		}
+		if err != nil {
+			diags = append(diags, diag.Diagnostic{
+				Severity: diag.Error,
+				Summary:  "Error fetching waiting room",
+				Detail:   formatError(err),
+			})
+			return diags
+		}
+		waitingroom.Content = current.Content
+	}
+	content := waitingroom.Content
+
 	creationLock.Lock() // Ensure only one resource is created at a time
 	defer creationLock.Unlock()
 
@@ -226,6 +254,8 @@ func resourceMyrasecWaitingRoomUpdate(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
+	// The answer to an update carries no content. The waiting room holds the one that was sent.
+	waitingroom.Content = content
 	setWaitingRoomData(d, waitingroom)
 
 	return diags
@@ -249,17 +279,9 @@ func resourceMyrasecWaitingRoomDelete(ctx context.Context, d *schema.ResourceDat
 
 	log.Printf("[INFO] Deleting waiting room setting: %v", waitingRoomID)
 
-	waitingroom, err := buildWaitingRoom(d, meta)
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building waiting room setting",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
-	_, err = client.DeleteWaitingRoom(waitingroom)
+	// The API takes the waiting room from the route. The stored values are not needed, so
+	// one of them that cannot be read does not stand in the way of the destroy.
+	_, err = client.DeleteWaitingRoom(&myrasec.WaitingRoom{ID: waitingRoomID})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -317,7 +339,7 @@ func buildWaitingRoom(d *schema.ResourceData, meta any) (*myrasec.WaitingRoom, e
 
 		vhosts, err := client.ListAllSubdomains(params)
 		if err != nil {
-			return nil, errors.New("error fetching vhosts")
+			return nil, fmt.Errorf("error fetching vhosts: %w", err)
 		}
 
 		if len(vhosts) == 1 {
@@ -394,8 +416,8 @@ func findWaitingRoomForSubDomain(waitingRoomID int, meta any, subDomainName stri
 func setWaitingRoomData(d *schema.ResourceData, waitingRoom *myrasec.WaitingRoom) {
 	d.SetId(strconv.Itoa(waitingRoom.ID))
 	d.Set("waitingroom_id", waitingRoom.ID)
-	d.Set("created", waitingRoom.Created.Format(time.RFC3339))
-	d.Set("modified", waitingRoom.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(waitingRoom.Created))
+	d.Set("modified", formatDateTime(waitingRoom.Modified))
 	d.Set("name", waitingRoom.Name)
 	d.Set("vhost_id", waitingRoom.VhostId)
 	d.Set("subdomain_name", waitingRoom.SubDomainName)

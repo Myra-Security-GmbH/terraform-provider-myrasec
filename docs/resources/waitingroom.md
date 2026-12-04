@@ -31,11 +31,11 @@ The following arguments are supported:
 * `created` (*Computed*) Date of creation.
 * `modified` (*Computed*) Date of last modification.
 * `vhost_id` (*Computed*) The VHost ID for the Waiting Room.
-* `subdomain_name` (**Required**) Identifies the subdomain via a FQDN (Full Qualified Domain Name) that the Waiting Room belongs to. This value is optional and is determined from the VHost based on its ID.
-* `name` (**Required**) Name of the Waiting Room.
-* `max_concurrent` (**Required**) The maximum number of visitors allowed on the Origin server at the same time. As soon as this value is exceeded, each additional visitor is directed to the waiting room.
-* `session_timeout` (**Required**) Defines the duration in seconds during which an inactive session may access the Origin server. If the same session does not access the server again during this time, access for that session will be disabled.
-* `wait_refresh` (**Required**) Defines the duration in seconds after which the waiting page is reloaded. If the session is not accessed again after the third reload, the session will be removed from the queue.
-* `paths` (**Required**) Defines a specific path within the apex domain or subdomain for which the waiting room is to be valid. The path needs to be defined as a regular expression. The default value in the PATH field is ".". If the default value "." is used as the path, the waiting pages and settings of all waiting rooms with a specific path of the corresponding apex domain or subdomain are overwritten.
-* `content` (**Required**) The HTML content of the Waiting Room.
+* `subdomain_name` (**Required**) Identifies the subdomain via a FQDN (Full Qualified Domain Name) that the Waiting Room belongs to. A change replaces the Waiting Room.
+* `name` (Optional) Name of the Waiting Room. The API refuses a Waiting Room without a name.
+* `max_concurrent` (Optional) The maximum number of visitors allowed on the Origin server at the same time. As soon as this value is exceeded, each additional visitor is directed to the waiting room. Default `1000`.
+* `session_timeout` (Optional) Defines the duration in seconds during which an inactive session may access the Origin server. If the same session does not access the server again during this time, access for that session will be disabled. Default `50`.
+* `wait_refresh` (Optional) Defines the duration in seconds after which the waiting page is reloaded. If the session is not accessed again after the third reload, the session will be removed from the queue. Default `60`.
+* `paths` (**Required**) Defines the paths within the apex domain or subdomain for which the waiting room is to be valid. Each path needs to be defined as a regular expression. There is no default: at least one path is needed, the API refuses an empty list. If "." is used as the path, the waiting pages and settings of all waiting rooms with a specific path of the corresponding apex domain or subdomain are overwritten.
+* `content` (Optional) The HTML content of the Waiting Room. It is needed to create the Waiting Room, also when a change replaces it: the API refuses a Waiting Room without content. An update without it keeps the content the Waiting Room has.
 * `content_hash` (*Computed*) In the tfstate file only the hash of the content is stored.
