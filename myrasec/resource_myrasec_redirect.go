@@ -6,6 +6,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -94,8 +95,8 @@ func resourceMyrasecRedirect() *schema.Resource {
 			"sort": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Default:     0,
-				Description: "The ascending order for the redirect rules.",
+				Computed:    true,
+				Description: "The ascending order for the redirect rules. Without it a new redirect is placed behind the existing ones of the subdomain.",
 			},
 			"expert_mode": {
 				Type:        schema.TypeBool,
@@ -132,6 +133,10 @@ func sameRedirectSubdomain(a, b string) bool {
 	return strings.EqualFold(a, b)
 }
 
+// redirectCreates lets the creates of redirects reach the API one after the other in this
+// provider process, see cacheSettingCreates.
+var redirectCreates sync.Mutex
+
 // resourceMyrasecRedirectCreate ...
 func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
@@ -153,7 +158,20 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
+	redirectCreates.Lock()
+	if !sortConfigured(d) {
+		siblings, err := listPages(map[string]string{}, func(row myrasec.Redirect) int { return row.ID }, func(params map[string]string) ([]myrasec.Redirect, error) {
+			return client.ListRedirects(domainID, subDomainName, params)
+		})
+		if err != nil {
+			redirectCreates.Unlock()
+			return sortPlacementError("redirect", err)
+		}
+		redirect.Sort = sortBehind(siblings, func(row myrasec.Redirect) int { return row.Sort }, 0)
+	}
 	resp, err := client.CreateRedirect(redirect, domainID, subDomainName)
+	redirectCreates.Unlock()
+
 	if err == nil {
 		if resp.ID <= 0 {
 			return diag.Errorf("API returned a redirect without a positive ID")

@@ -6,6 +6,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -144,8 +145,8 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			"sort": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Default:     1,
-				Description: "The order in which the rules take action.",
+				Computed:    true,
+				Description: "The order in which the rules take action. Without it a new rule is placed behind the existing ones of the subdomain.",
 			},
 			"sync": {
 				Type:        schema.TypeBool,
@@ -436,6 +437,10 @@ func suppressStoredConditionForm(k, oldValue, newValue string, d *schema.Resourc
 	return false
 }
 
+// wafRuleCreates lets the creates of WAF rules reach the API one after the other in this
+// provider process, see cacheSettingCreates.
+var wafRuleCreates sync.Mutex
+
 // resourceMyrasecWAFRuleCreate ...
 func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
@@ -457,7 +462,22 @@ func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, m
 		return diags
 	}
 
+	wafRuleCreates.Lock()
+	if !sortConfigured(d) {
+		// The list holds the rules of every subdomain of the domain.
+		params := map[string]string{"subDomain": myrasec.EnsureTrailingDot(subDomainName)}
+		siblings, err := listPages(params, func(row myrasec.WAFRule) int { return row.ID }, func(params map[string]string) ([]myrasec.WAFRule, error) {
+			return client.ListWAFRules(domainID, params)
+		})
+		if err != nil {
+			wafRuleCreates.Unlock()
+			return sortPlacementError("WAF rule", err)
+		}
+		rule.Sort = sortBehind(siblings, func(row myrasec.WAFRule) int { return row.Sort }, 1)
+	}
 	resp, err := client.CreateWAFRule(rule, domainID, subDomainName)
+	wafRuleCreates.Unlock()
+
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

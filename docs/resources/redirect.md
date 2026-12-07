@@ -36,4 +36,6 @@ The following arguments are supported:
 * `type` (**Required**) Type of redirection. Valid types are: `permanent` and `redirect`.
 * `enabled` (Optional) Define wether this redirect is enabled or not. Default `true`.
 * `expert_mode` (Optional) Disable redirect loop detection. Default `false`.
-* `sort` (Optional) The ascending order for the redirect rules. Default `0`.
+* `sort` (Optional) The ascending order for the redirect rules. Without it a new redirect is placed behind the existing ones of the subdomain and keeps the value the API holds for it, also when the API moves it. A redirect that is replaced is placed behind the others again. See the note below.
+
+**NOTE** Two redirects of one subdomain must not have the same configured `sort`. The API stores each value once: a write that asks for a value in use moves the redirect that has it and every one behind it up by one, which the next plan shows as a change. A redirect without `sort` only asks for a value when it is created, so both kinds can be mixed. When both kinds are created in the same apply, one with a configured `sort` can still be moved once. The next plan shows that and its apply sets the value back.

@@ -6,6 +6,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -93,8 +94,8 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 			"sort": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Default:     1,
-				Description: "The order in which the rules take action.",
+				Computed:    true,
+				Description: "The order in which the rules take action. Without it a new rule is placed behind the existing ones of the tag.",
 			},
 			"sync": {
 				Type:        schema.TypeBool,
@@ -213,6 +214,10 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 	}
 }
 
+// tagWAFRuleCreates lets the creates of the WAF rules of tags reach the API one after the
+// other in this provider process, see cacheSettingCreates.
+var tagWAFRuleCreates sync.Mutex
+
 // resourceMyrasecTagWAFRuleCreate ...
 func resourceMyrasecTagWAFRuleCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
@@ -244,7 +249,20 @@ func resourceMyrasecTagWAFRuleCreate(ctx context.Context, d *schema.ResourceData
 	// NOTE: This is a temporary "fix"
 	time.Sleep(200 * time.Millisecond)
 
+	tagWAFRuleCreates.Lock()
+	if !sortConfigured(d) {
+		siblings, err := listPages(map[string]string{}, func(row myrasec.TagWAFRule) int { return row.ID }, func(params map[string]string) ([]myrasec.TagWAFRule, error) {
+			return client.ListTagWAFRules(tag.ID, params)
+		})
+		if err != nil {
+			tagWAFRuleCreates.Unlock()
+			return sortPlacementError("tag WAF rule", err)
+		}
+		rule.Sort = sortBehind(siblings, func(row myrasec.TagWAFRule) int { return row.Sort }, 1)
+	}
 	resp, err := client.CreateTagWAFRule(rule, tag.ID)
+	tagWAFRuleCreates.Unlock()
+
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

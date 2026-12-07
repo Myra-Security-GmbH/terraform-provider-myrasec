@@ -2,6 +2,7 @@ package myrasec
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -325,11 +326,12 @@ func TestRedirectUpdate(t *testing.T) {
 			},
 		},
 		{
+			// The sort has no default: without a configured one the update sends the stored one.
 			name:   "sends the defaults for the attributes the configuration leaves out",
 			prior:  map[string]string{"enabled": "false", "expert_mode": "true"},
 			config: map[string]any{"subdomain_name": redirectSubdomain, "source": "/old", "destination": "/new", "type": "permanent", "matching_type": "prefix"},
-			body:   map[string]any{"comment": "", "sort": 0, "enabled": true, "expertMode": false},
-			state:  map[string]string{"comment": "", "sort": "0", "enabled": "true", "expert_mode": "false"},
+			body:   map[string]any{"comment": "", "enabled": true, "expertMode": false},
+			state:  map[string]string{"comment": "", "enabled": "true", "expert_mode": "false"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -629,4 +631,36 @@ func TestRedirectImport(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRedirectSort pins the sort of a redirect among the redirects of its subdomain, see
+// lifecycleSortCases. The API takes 0 for a write without a sort and the client leaves a 0
+// out. A general domain name stands for all subdomains of its domain, so no domain is
+// looked up. The API answers it with the plain ID of the domain and stores no expert mode.
+func TestRedirectSort(t *testing.T) {
+	t.Parallel()
+
+	lifecycleSortCases(t, lifecycleSortFixture{
+		resource: "myrasec_redirect", what: "redirect", first: 0, absent: 0,
+		list: "GET /domain/1/redirects/ALL-1", create: "POST /domain/1/redirects/ALL-1",
+		item: "/domain/1/redirects/ALL-1/%d", removal: "/domain/1/redirects/ALL-1/%d",
+		client: lifecycleClient,
+		routes: (*lifecycleAPI).routes,
+		config: func(n int) map[string]any {
+			return map[string]any{"subdomain_name": "ALL-1", "source": fmt.Sprintf("/old-%d", n), "destination": "/new", "type": "permanent", "matching_type": "prefix"}
+		},
+		stored: func(id int, body map[string]any) map[string]any {
+			redirect := redirectJSON(map[string]any{"source": fmt.Sprintf("/other-%d", id)})
+			delete(redirect, "comment")
+			maps.Copy(redirect, body)
+			redirect["subDomainName"] = "ALL-1"
+			delete(redirect, "expertMode")
+			delete(redirect, "sort")
+			return redirect
+		},
+		change: "comment", value: "changed",
+		equal: func(n int) map[string]any {
+			return map[string]any{"source": fmt.Sprintf("/old-%d", n), "destination": "/new", "type": "permanent", "matchingType": "prefix"}
+		},
+	})
 }

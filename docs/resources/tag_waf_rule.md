@@ -26,7 +26,7 @@ resource "myrasec_tag_waf_rule" "tag_waf" {
 }
 ```
 
-**NOTE** The `sort` parameter has to be different for every WAF rule belonging to a specific subdomain - two of the WAF rules cannot share the same sort value.
+**NOTE** Two WAF rules of one tag must not have the same configured `sort`. The API stores each value once: a write that asks for a value in use moves the rule that has it and every one behind it up by one, which the next plan shows as a change. A rule without `sort` only asks for a value when it is created, so both kinds can be mixed. When both kinds are created in the same apply, one with a configured `sort` can still be moved once. The next plan shows that and its apply sets the value back.
 
 ## Import example
 Importing an existing tag WAF rule requires the tag ID and the ID of the WAF rule you want to import.
@@ -48,7 +48,7 @@ The following arguments are supported:
 * `description` (Optional) Your notes on this rule. Default `""`.
 * `log_identifier` (Optional) A comment to identify the matching rule in the access log. Default `""`.
 * `expire_date` (Optional) Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. The value is an RFC3339 date (`2027-01-01T12:00:00+01:00`), the offset may also be written without the colon as the API returns it (`2027-01-01T12:00:00+0100`). It is compared as a point in time, so the same instant written with another time zone offset causes no diff. A fraction of a second is dropped. An unset date is read back as an empty string.
-* `sort` (Optional) The order in which the rules take action. Default `1`.
+* `sort` (Optional) The order in which the rules take action. Without it a new rule is placed behind the existing ones of the tag and keeps the value the API holds for it, also when the API moves it. A rule that is replaced is placed behind the others again. See the note above.
 * `sync` (Optional) Whether the rule is synchronized to the edge nodes. Default `false`.
 * `template` (Optional) Whether the rule is a template that is not applied to traffic. Not sent to the API for tag WAF rules. Default `false`.
 * `process_next` (Optional) After a rule has been applied, the rule chain will be executed as determined. Default `false`.

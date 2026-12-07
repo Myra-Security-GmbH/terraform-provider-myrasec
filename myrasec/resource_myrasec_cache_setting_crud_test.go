@@ -2,6 +2,7 @@ package myrasec
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -260,11 +261,12 @@ func TestCacheSettingUpdate(t *testing.T) {
 			},
 		},
 		{
+			// The sort has no default: without a configured one the update sends the stored one.
 			name:   "sends the defaults for the attributes the configuration leaves out",
 			prior:  map[string]string{"enabled": "false", "enforce": "true"},
 			config: map[string]any{"subdomain_name": cacheSettingSubdomain, "path": "/assets", "type": "prefix", "ttl": 3600, "not_found_ttl": 60},
-			body:   map[string]any{"comment": "", "sort": 0, "enabled": true, "enforce": false},
-			state:  map[string]string{"comment": "", "sort": "0", "enabled": "true", "enforce": "false"},
+			body:   map[string]any{"comment": "", "enabled": true, "enforce": false},
+			state:  map[string]string{"comment": "", "enabled": "true", "enforce": "false"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -596,4 +598,34 @@ func TestCacheSettingImport(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCacheSettingSort pins the sort of a cache setting among the cache settings of its
+// subdomain, see lifecycleSortCases. The API takes 0 for a write without a sort and the
+// client leaves a 0 out. A general domain name stands for all subdomains of its domain, so
+// no domain is looked up.
+func TestCacheSettingSort(t *testing.T) {
+	t.Parallel()
+
+	lifecycleSortCases(t, lifecycleSortFixture{
+		resource: "myrasec_cache_setting", what: "cache setting", first: 0, absent: 0,
+		list: "GET /domain/1/ALL-1/cache-settings", create: "POST /domain/1/ALL-1/cache-settings",
+		item: "/domain/1/ALL-1/cache-settings/%d", removal: "/domain/1/ALL-1/cache-settings/%d",
+		client: lifecycleClient,
+		routes: (*lifecycleAPI).routes,
+		config: func(n int) map[string]any {
+			return map[string]any{"subdomain_name": "ALL-1", "path": fmt.Sprintf("/assets-%d", n), "type": "prefix", "ttl": 3600, "not_found_ttl": 60}
+		},
+		stored: func(id int, body map[string]any) map[string]any {
+			setting := cacheSettingJSON(map[string]any{"path": fmt.Sprintf("/other-%d", id)})
+			delete(setting, "comment")
+			maps.Copy(setting, body)
+			delete(setting, "sort")
+			return setting
+		},
+		change: "comment", value: "changed",
+		equal: func(n int) map[string]any {
+			return map[string]any{"path": fmt.Sprintf("/assets-%d", n), "type": "prefix", "ttl": 3600, "notFoundTtl": 60}
+		},
+	})
 }

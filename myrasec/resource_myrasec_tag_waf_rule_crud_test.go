@@ -2,6 +2,7 @@ package myrasec
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -156,8 +158,9 @@ func TestTagWAFRuleCreate(t *testing.T) {
 			state:  tagWAFRuleState(nil, nil),
 		},
 		{
+			// The sort has no default, a rule without one is placed behind the others.
 			name:   "sends the defaults for the attributes the configuration leaves out",
-			config: map[string]any{"tag_id": 3, "name": "log all", "direction": "in", "actions": []any{map[string]any{"type": "log"}}},
+			config: map[string]any{"tag_id": 3, "name": "log all", "direction": "in", "sort": 1, "actions": []any{map[string]any{"type": "log"}}},
 			body: map[string]any{
 				"tagId": 3, "name": "log all", "description": "", "logIdentifier": "", "direction": "in",
 				"sort": 1, "sync": false, "processNext": false, "enabled": true,
@@ -475,24 +478,25 @@ func TestTagWAFRuleUpdate(t *testing.T) {
 			}),
 		},
 		{
+			// The sort has no default: without a configured one the update sends the stored one.
 			name:   "sends the defaults for the attributes the configuration leaves out",
 			prior:  map[string]string{"expire_date": "", "process_next": "true", "enabled": "false"},
 			config: map[string]any{"tag_id": 3, "name": "block admin", "direction": "in", "actions": []any{map[string]any{"type": "block"}}},
 			body: map[string]any{
 				"id": 7, "modified": "2026-10-02T11:30:00+0200", "tagId": 3,
 				"name": "block admin", "description": "", "logIdentifier": "",
-				"sort": 1, "sync": false, "processNext": false, "enabled": true,
+				"sort": 3, "sync": false, "processNext": false, "enabled": true,
 				"conditions": []any{}, "actions": []any{map[string]any{"type": "block"}},
 			},
 			answer: map[string]any{
 				"id": 7, "uuid": "0b5a3c1e-6d2f-4a8b-9c7d-1e2f3a4b5c6d", "ruleType": "tag", "template": false, "tagId": 3,
 				"name": "block admin", "description": "", "logIdentifier": "", "direction": "in",
-				"sort": 1, "sync": false, "processNext": false, "enabled": true,
+				"sort": 3, "sync": false, "processNext": false, "enabled": true,
 				"created": "2026-10-01T10:00:00+0200", "modified": "2026-10-03T09:00:00+0200",
 				"conditions": []any{}, "actions": []any{map[string]any{"name": "Block", "type": "block", "availablePhases": 1}},
 			},
 			state: tagWAFRuleState(map[string]string{
-				"description": "", "log_identifier": "", "sort": "1", "sync": "false", "expire_date": "",
+				"description": "", "log_identifier": "", "sync": "false", "expire_date": "",
 				"modified": "2026-10-03T09:00:00+02:00",
 			}, map[string][]map[string]string{"actions": {{"available_phases": "1", "name": "Block", "type": "block", "custom_key": "", "value": ""}}}),
 		},
@@ -869,4 +873,38 @@ func TestTagWAFRulePlanValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTagWAFRuleSort pins the sort of a rule among the rules of its tag, see
+// lifecycleSortCases. The client always sends the sort of a rule, the API refuses a rule
+// without one. The API answers every rule with the conditions and the actions of
+// tagWAFRuleJSON, which are the ones of the configuration.
+func TestTagWAFRuleSort(t *testing.T) {
+	t.Parallel()
+
+	lifecycleSortCases(t, lifecycleSortFixture{
+		resource: "myrasec_tag_waf_rule", what: "tag WAF rule", first: 1, absent: -1,
+		list: tagWAFRuleList, create: tagWAFRuleCreate,
+		item: "/tag/3/waf-rules/%d", removal: "/tag/3/waf-rules/%d",
+		client: func(t *testing.T, answers map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API) {
+			return lifecycleClient(t, tagWAFRuleAnswers(answers))
+		},
+		routes: (*lifecycleAPI).routes,
+		config: func(n int) map[string]any {
+			config := tagWAFRuleConfig(map[string]any{"name": fmt.Sprintf("rule %d", n)})
+			delete(config, "sort")
+			return config
+		},
+		stored: func(id int, body map[string]any) map[string]any {
+			rule := tagWAFRuleJSON(map[string]any{"name": fmt.Sprintf("other %d", id)})
+			for _, name := range []string{"name", "description", "logIdentifier", "direction", "sync", "processNext", "enabled"} {
+				if value, sent := body[name]; sent {
+					rule[name] = value
+				}
+			}
+			delete(rule, "sort")
+			return rule
+		},
+		change: "description", value: "changed",
+	})
 }

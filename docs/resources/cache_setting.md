@@ -34,7 +34,9 @@ The following arguments are supported:
 * `path` (**Required**) Path which must match to cache response.
 * `ttl` (**Required**) Time to live.
 * `not_found_ttl` (**Required**) How long an object will be cached. Origin responses with the HTTP codes 404 will be cached.
-* `sort` (Optional) The order in which the cache rules take action as long as the cache sorting is activated. Default `0`.
+* `sort` (Optional) The order in which the cache rules take action as long as the cache sorting is activated. Without it a new cache setting is placed behind the existing ones of the subdomain and keeps the value the API holds for it, also when the API moves it. A cache setting that is replaced is placed behind the others again. See the note below.
 * `enabled` (Optional) Define wether this cache setting is enabled or not. Default `true`.
 * `enforce` (Optional) Enforce cache TTL allows you to set the cache TTL (Cache Control: max-age) in the backend regardless of the response sent from your Origin. Default `false`.
 * `comment` A comment to describe this cache setting.
+
+**NOTE** Two cache settings of one subdomain must not have the same configured `sort`. The API stores each value once: a write that asks for a value in use moves the cache setting that has it and every one behind it up by one, which the next plan shows as a change. A cache setting without `sort` only asks for a value when it is created, so both kinds can be mixed. When both kinds are created in the same apply, one with a configured `sort` can still be moved once. The next plan shows that and its apply sets the value back.

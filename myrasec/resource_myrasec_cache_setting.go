@@ -6,6 +6,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -81,8 +82,8 @@ func resourceMyrasecCacheSetting() *schema.Resource {
 			"sort": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Default:     0,
-				Description: "The order in which the cache rules take action as long as the cache sorting is activated.",
+				Computed:    true,
+				Description: "The order in which the cache rules take action as long as the cache sorting is activated. Without it a new cache setting is placed behind the existing ones of the subdomain.",
 			},
 			"enabled": {
 				Type:        schema.TypeBool,
@@ -115,6 +116,12 @@ func resourceMyrasecCacheSetting() *schema.Resource {
 	}
 }
 
+// cacheSettingCreates lets the creates of cache settings reach the API one after the other
+// in this provider process. A create without a configured sort reads the highest sort value
+// of its siblings first. A sibling created between that read and the create could get the
+// same value and the API would move it, with every sibling behind it.
+var cacheSettingCreates sync.Mutex
+
 // resourceMyrasecCacheSettingCreate ...
 func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
@@ -136,7 +143,20 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 		return diags
 	}
 
+	cacheSettingCreates.Lock()
+	if !sortConfigured(d) {
+		siblings, err := listPages(map[string]string{}, func(row myrasec.CacheSetting) int { return row.ID }, func(params map[string]string) ([]myrasec.CacheSetting, error) {
+			return client.ListCacheSettings(domainID, subDomainName, params)
+		})
+		if err != nil {
+			cacheSettingCreates.Unlock()
+			return sortPlacementError("cache setting", err)
+		}
+		setting.Sort = sortBehind(siblings, func(row myrasec.CacheSetting) int { return row.Sort }, 0)
+	}
 	resp, err := client.CreateCacheSetting(setting, domainID, subDomainName)
+	cacheSettingCreates.Unlock()
+
 	if err == nil {
 		if resp.ID <= 0 {
 			return diag.Errorf("API returned a cache setting without a positive ID")

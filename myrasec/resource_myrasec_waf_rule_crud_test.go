@@ -371,8 +371,9 @@ func TestWAFRuleCreate(t *testing.T) {
 			state:  wafRuleState(nil, nil),
 		},
 		{
+			// The sort has no default, a rule without one is placed behind the others.
 			name:   "sends the defaults for the attributes the configuration leaves out",
-			config: map[string]any{"subdomain_name": wafRuleSubdomain, "name": "log all", "direction": "in", "actions": []any{map[string]any{"type": "log"}}},
+			config: map[string]any{"subdomain_name": wafRuleSubdomain, "name": "log all", "direction": "in", "sort": 1, "actions": []any{map[string]any{"type": "log"}}},
 			body: map[string]any{
 				"name": "log all", "description": "", "logIdentifier": "", "direction": "in",
 				"sort": 1, "sync": false, "processNext": false, "enabled": true,
@@ -944,14 +945,14 @@ func TestWAFRuleUpdate(t *testing.T) {
 		{
 			// A configuration without a conditions block keeps the conditions of the rule: the
 			// update sends the ones of the state. The API builds them anew and gives them new
-			// IDs.
+			// IDs. The sort has no default either, the update sends the stored one.
 			name:   "sends the defaults for the attributes the configuration leaves out",
 			prior:  map[string]string{"expire_date": "", "process_next": "true", "enabled": "false"},
 			config: map[string]any{"subdomain_name": wafRuleSubdomain, "name": "block admin", "direction": "in", "actions": []any{map[string]any{"type": "block"}}},
 			body: map[string]any{
 				"id": 7, "modified": "2026-10-02T11:30:00+0200",
 				"name": "block admin", "description": "", "logIdentifier": "",
-				"sort": 1, "sync": false, "processNext": false, "enabled": true,
+				"sort": 3, "sync": false, "processNext": false, "enabled": true,
 				"conditions": []any{
 					map[string]any{"name": "url", "matchingType": "PREFIX", "value": "/admin"},
 					map[string]any{"name": "custom_header", "matchingType": "EXACT", "key": "X-Token", "value": "placeholder"},
@@ -962,7 +963,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 				"id": 7, "uuid": "0b5a3c1e-6d2f-4a8b-9c7d-1e2f3a4b5c6d", "ruleType": "domain", "template": false,
 				"subDomainName": wafRuleSubdomain + ".", "vhostId": 42,
 				"name": "block admin", "description": "", "logIdentifier": "", "direction": "in",
-				"sort": 1, "sync": false, "processNext": false, "enabled": true,
+				"sort": 3, "sync": false, "processNext": false, "enabled": true,
 				"created": "2026-10-01T10:00:00+0200", "modified": "2026-10-03T09:00:00+0200",
 				"conditions": []any{
 					map[string]any{"id": 73, "name": "url", "matchingType": "PREFIX", "value": "/admin", "alias": "Url", "category": "URL", "availablePhases": 1},
@@ -971,7 +972,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 				"actions": []any{map[string]any{"name": "Block", "type": "block", "availablePhases": 1}},
 			},
 			state: wafRuleState(map[string]string{
-				"description": "", "log_identifier": "", "sort": "1", "sync": "false", "expire_date": "",
+				"description": "", "log_identifier": "", "sync": "false", "expire_date": "",
 				"modified": "2026-10-03T09:00:00+02:00",
 			}, map[string][]map[string]string{
 				"conditions": {
@@ -1533,4 +1534,39 @@ func TestWAFRulePlanValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWAFRuleSort pins the sort of a rule among the rules of its subdomain, see
+// lifecycleSortCases. The client always sends the sort of a rule, the API refuses a rule
+// without one. A general domain name stands for all subdomains of its domain, so no domain
+// is looked up. The API answers every rule with the conditions and the actions of
+// wafRuleJSON, which are the ones of the configuration.
+func TestWAFRuleSort(t *testing.T) {
+	t.Parallel()
+
+	lifecycleSortCases(t, lifecycleSortFixture{
+		resource: "myrasec_waf_rule", what: "WAF rule", first: 1, absent: -1,
+		list: wafRuleList, create: "POST /domain/1/ALL-1/waf-rules",
+		item: "/domain/1/ALL-1/waf-rules/%d", removal: "/domain/waf-rules/%d",
+		// The list holds the rules of every subdomain of the domain.
+		filter: map[string]string{"subDomain": "ALL-1."},
+		client: wafRuleClient,
+		routes: wafRuleRoutes,
+		config: func(n int) map[string]any {
+			config := wafRuleConfig(map[string]any{"subdomain_name": "ALL-1", "name": fmt.Sprintf("rule %d", n)})
+			delete(config, "sort")
+			return config
+		},
+		stored: func(id int, body map[string]any) map[string]any {
+			rule := wafRuleJSON(map[string]any{"subDomainName": "ALL-1.", "name": fmt.Sprintf("other %d", id)})
+			for _, name := range []string{"name", "description", "logIdentifier", "direction", "sync", "processNext", "enabled"} {
+				if value, sent := body[name]; sent {
+					rule[name] = value
+				}
+			}
+			delete(rule, "sort")
+			return rule
+		},
+		change: "description", value: "changed",
+	})
 }
