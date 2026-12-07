@@ -181,6 +181,8 @@ func TestWaitingRoomCreate(t *testing.T) {
 		summary string
 		// requests are the requests that follow the lookup of the subdomain
 		requests []string
+		// kept is the ID the state holds next to the error, empty for no state
+		kept string
 	}{
 		{
 			name:     "the answer to the create holds no ID",
@@ -189,11 +191,15 @@ func TestWaitingRoomCreate(t *testing.T) {
 			requests: []string{"POST /waiting-room"},
 		},
 		{
+			// The request created the waiting room, so the create keeps its ID next to the
+			// error: Terraform then holds the resource as tainted and the next apply replaces
+			// it instead of creating a second one.
 			name:     "the created waiting room is not found at the read",
 			created:  lifecycleData(waitingroomWritten(nil)),
 			read:     lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
 			summary:  "created waiting room 7 could not be found during read-back",
 			requests: []string{"POST /waiting-room", "GET /waiting-room/7"},
+			kept:     "7",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -206,8 +212,8 @@ func TestWaitingRoomCreate(t *testing.T) {
 
 			state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, nil, waitingroomConfig(nil))
 			lifecycleWantError(t, diags, tc.summary, "")
-			if state != nil {
-				t.Errorf("state = %v, want none", state)
+			if (tc.kept == "" && state != nil) || (tc.kept != "" && (state == nil || state.ID != tc.kept)) {
+				t.Errorf("state = %v, want the ID %q", state, tc.kept)
 			}
 			if got, want := api.routes(), append([]string{"GET /subdomains"}, tc.requests...); !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)

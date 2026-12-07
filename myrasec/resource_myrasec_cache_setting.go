@@ -160,6 +160,8 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 	d.SetId(fmt.Sprintf("%d", setting.ID))
 	diags = resourceMyrasecCacheSettingRead(ctx, d, meta)
 	if !diags.HasError() && d.Id() == "" {
+		// The ID stays empty here: this run did not create the setting. Kept as tainted, the
+		// next apply would delete an object that is not its own.
 		return diag.Errorf("existing cache setting %d could not be found during read-back", setting.ID)
 	}
 

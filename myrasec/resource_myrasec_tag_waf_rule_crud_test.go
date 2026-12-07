@@ -325,9 +325,9 @@ func TestTagWAFRuleCreate(t *testing.T) {
 		})
 	}
 
-	// A create that ends without a state and without an error would let the next apply
-	// create the rule a second time. The read after the create asks for the tag and for its
-	// rules.
+	// The request created the rule, so the create keeps its ID next to the error: Terraform
+	// then holds the resource as tainted and the next apply replaces it instead of creating a
+	// second one. The read after the create asks for the tag and for its rules.
 	for name, answers := range map[string]map[string]lifecycleAnswer{
 		"is not listed":             {tagWAFRuleList: lifecycleData(other)},
 		"is in a list that is gone": {tagWAFRuleList: lifecycleGone},
@@ -340,9 +340,9 @@ func TestTagWAFRuleCreate(t *testing.T) {
 			_, client := lifecycleClient(t, tagWAFRuleAnswers(answers))
 
 			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
-			lifecycleWantError(t, diags, "created WAF rule 7 could not be found during read-back", "")
-			if state != nil {
-				t.Errorf("state = %v, want none", state)
+			lifecycleWantError(t, diags, "created tag WAF rule 7 could not be found during read-back", "")
+			if state == nil || state.ID != "7" {
+				t.Errorf("state = %v, want the rule 7 kept for the next run", state)
 			}
 		})
 	}

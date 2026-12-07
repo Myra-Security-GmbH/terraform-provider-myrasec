@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -153,6 +154,9 @@ func TestMaintenanceTemplateCreate(t *testing.T) {
 		})
 	}
 
+	// The request created the template, so the create keeps its ID next to the error: Terraform
+	// then holds the resource as tainted and the next apply replaces it instead of creating a
+	// second one.
 	other := maintenanceTemplateCrudJSON(map[string]any{"id": 3, "name": "other", "content": "<html><body>Other</body></html>"})
 	for name, listed := range map[string]lifecycleAnswer{"is not listed": lifecyclePages([]map[string]any{other}), "does not exist": lifecycleGone} {
 		t.Run("the created template "+name+" at the read", func(t *testing.T) {
@@ -164,14 +168,38 @@ func TestMaintenanceTemplateCreate(t *testing.T) {
 
 			state, diags := lifecycleApply(t, resourceMyrasecMaintenanceTemplate(), client, nil, config)
 			lifecycleWantError(t, diags, "created maintenance template 9 could not be found during read-back", "")
-			if state != nil {
-				t.Errorf("state = %v, want none", state)
+			if state == nil || state.ID != "9" {
+				t.Errorf("state = %v, want the template 9 kept for the next run", state)
 			}
 			if got, want := lifecycleRoutesWithoutLookups(api), []string{maintenanceTemplateCrudCreate, maintenanceTemplateCrudList}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v after the lookups of the domain", got, want)
 			}
 		})
 	}
+
+	// The same create over the protocol: Terraform gets the error together with a state
+	// that holds the ID. An object a create hands back with an error is what Terraform keeps
+	// as tainted. An error without a state would leave it with nothing.
+	t.Run("the created template is not listed at the read, over the protocol", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+			maintenanceTemplateCrudCreate: lifecycleData(maintenanceTemplateCrudJSON(nil)),
+			maintenanceTemplateCrudList:   lifecyclePages([]map[string]any{other}),
+		})
+		p := newProtocolResource(t, "myrasec_maintenance_template", client)
+
+		none := tftypes.NewValue(p.schema.ValueType(), nil)
+		planned := p.object(map[string]any{"domain_name": "example.com", "name": "Back soon", "content": maintenanceTemplateCrudPage})
+		state, diagnostics := lifecycleApplyAnswer(t, p, none, p.plan(none, planned), planned)
+		lifecycleWantProtocolError(t, diagnostics, "created maintenance template 9 could not be found during read-back")
+		if state.IsNull() {
+			t.Fatal("state = none, want the template 9 kept for the next run")
+		}
+		var id string
+		if err := p.attributes(state)["id"].As(&id); err != nil || id != "9" {
+			t.Errorf("ID of the state = %q (error %v), want 9", id, err)
+		}
+	})
 
 	t.Run("the API answers the create without an ID", func(t *testing.T) {
 		t.Parallel()

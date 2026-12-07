@@ -72,17 +72,21 @@ func TestSettingsRead(t *testing.T) {
 // TestSettingsDelete pins the destroy of settings whose subdomain or domain is gone: there
 // is nothing left to reset, so the API answering "does not exist" to the reset counts as
 // done. Every other refusal is reported and keeps the state. The reset is repeated after a
-// server error, that case takes the real waits between the attempts.
+// server error: TestSettingsWriteIsRepeatedAfterAServerError has that case, with a wait that
+// does not hold the tests up.
 func TestSettingsDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range readErrorCases {
+		if tc.status == http.StatusInternalServerError {
+			continue
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{settingsCrudWrite: lifecycleRefusal(tc.status, tc.message)})
 
 			state, diags := lifecycleApply(t, resourceMyrasecSettings(), client, settingsCrudState(), nil)
-			if got, want := api.routes(), settingsWriteRequests(settingsCrudWrite, tc.status); !slices.Equal(got, want) {
+			if got, want := api.routes(), []string{settingsCrudWrite}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
 			}
 			if tc.removed {
@@ -101,7 +105,10 @@ func TestSettingsDelete(t *testing.T) {
 
 // TestSettingsReadBack pins that settings the read after a write does not find are an error
 // of that write. The read drops the resource from the state: without the error Terraform
-// would be handed a create or an update that ended with nothing and without a reason.
+// would be handed a create or an update that ended with nothing and without a reason. The
+// provider returns no state with the error. Settings have no ID of the API and a second
+// write of them makes no second object, so nothing has to be kept after a create. After an
+// update Terraform keeps the state it had. The next refresh drops the settings.
 func TestSettingsReadBack(t *testing.T) {
 	t.Parallel()
 
@@ -130,7 +137,6 @@ func TestSettingsReadBack(t *testing.T) {
 		}
 	})
 
-	// The state an update returns with this error is not asserted.
 	t.Run("update", func(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
@@ -141,8 +147,11 @@ func TestSettingsReadBack(t *testing.T) {
 
 		none := tftypes.NewValue(p.schema.ValueType(), nil)
 		state := p.apply(none, p.plan(none, config(p, true)), config(p, true))
-		_, diagnostics := lifecycleApplyAnswer(t, p, state, p.plan(state, config(p, false)), config(p, false))
+		updated, diagnostics := lifecycleApplyAnswer(t, p, state, p.plan(state, config(p, false)), config(p, false))
 		lifecycleWantProtocolError(t, diagnostics, missing)
+		if !updated.IsNull() {
+			t.Errorf("state = %v, want none", updated)
+		}
 		if got, want := lifecycleRoutesWithoutLookups(api), []string{settingsCrudRead, settingsCrudWrite, settingsCrudRead, settingsCrudWrite, settingsCrudRead}; !slices.Equal(got, want) {
 			t.Errorf("requests = %v, want %v", got, want)
 		}

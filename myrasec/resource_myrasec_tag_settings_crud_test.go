@@ -54,8 +54,8 @@ func TestTagSettingsRead(t *testing.T) {
 		_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagSettingsCrudRead: lifecycleGone})
 
 		_, diags := resourceMyrasecTagSettings().RefreshWithoutUpgrade(context.Background(), tagSettingsCrudState(), client)
-		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find tag" || diags[0].Detail != "Unable to find tag with ID = [7]" {
-			t.Errorf("diagnostics = %v, want the warning for the tag", diags)
+		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find tag settings" || diags[0].Detail != "Unable to find the settings of tag [7]" {
+			t.Errorf("diagnostics = %v, want the warning for the settings of the tag", diags)
 		}
 	})
 
@@ -80,8 +80,9 @@ func TestTagSettingsRead(t *testing.T) {
 // TestTagSettingsDelete pins the destroy of settings whose tag is gone. The destroy reads
 // the tag and then resets its settings. The API answering "does not exist" to either request
 // counts as done: there is nothing left to reset. Every other refusal is reported and keeps
-// the state. The reset is repeated after a server error, that case takes the real waits
-// between the attempts.
+// the state. The reset is repeated after a server error: that case is left to
+// TestSettingsWriteIsRepeatedAfterAServerError, which has a wait that does not hold the tests
+// up.
 func TestTagSettingsDelete(t *testing.T) {
 	t.Parallel()
 
@@ -89,17 +90,16 @@ func TestTagSettingsDelete(t *testing.T) {
 		name    string
 		route   string
 		summary string
-		// requests are the requests of a destroy whose request is answered with the status
-		requests func(status int) []string
+		// requests are the requests of a destroy whose request is refused
+		requests []string
 	}{
-		{name: "tag", route: tagSettingsCrudTag, summary: "Error fetching tag for given ID", requests: func(int) []string {
-			return []string{tagSettingsCrudTag}
-		}},
-		{name: "reset", route: tagSettingsCrudWrite, summary: "Error deleting tag settings", requests: func(status int) []string {
-			return append([]string{tagSettingsCrudTag}, settingsWriteRequests(tagSettingsCrudWrite, status)...)
-		}},
+		{name: "tag", route: tagSettingsCrudTag, summary: "Error fetching tag for given ID", requests: []string{tagSettingsCrudTag}},
+		{name: "reset", route: tagSettingsCrudWrite, summary: "Error deleting tag settings", requests: []string{tagSettingsCrudTag, tagSettingsCrudWrite}},
 	} {
 		for _, tc := range readErrorCases {
+			if request.route == tagSettingsCrudWrite && tc.status == http.StatusInternalServerError {
+				continue
+			}
 			t.Run(request.name+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				api, client := lifecycleClient(t, tagSettingsCrudAnswers(map[string]lifecycleAnswer{
@@ -108,7 +108,7 @@ func TestTagSettingsDelete(t *testing.T) {
 				}))
 
 				state, diags := lifecycleApply(t, resourceMyrasecTagSettings(), client, tagSettingsCrudState(), nil)
-				if got, want := api.routes(), request.requests(tc.status); !slices.Equal(got, want) {
+				if got, want := api.routes(), request.requests; !slices.Equal(got, want) {
 					t.Errorf("requests = %v, want %v", got, want)
 				}
 				if tc.removed {
@@ -129,7 +129,9 @@ func TestTagSettingsDelete(t *testing.T) {
 // TestTagSettingsReadBack pins that settings the read after a write does not find are an
 // error of that write. The read drops the resource from the state: without the error
 // Terraform would be handed a create or an update that ended with nothing and without a
-// reason.
+// reason. The provider returns no state with the error. Settings have no ID of the API and a
+// second write of them makes no second object, so nothing has to be kept after a create.
+// After an update Terraform keeps the state it had. The next refresh drops the settings.
 func TestTagSettingsReadBack(t *testing.T) {
 	t.Parallel()
 
@@ -158,7 +160,6 @@ func TestTagSettingsReadBack(t *testing.T) {
 		}
 	})
 
-	// The state an update returns with this error is not asserted.
 	t.Run("update", func(t *testing.T) {
 		t.Parallel()
 		_, client := lifecycleClient(t, tagSettingsCrudAnswers(map[string]lifecycleAnswer{
@@ -169,7 +170,10 @@ func TestTagSettingsReadBack(t *testing.T) {
 
 		none := tftypes.NewValue(p.schema.ValueType(), nil)
 		state := p.apply(none, p.plan(none, config(p, true)), config(p, true))
-		_, diagnostics := lifecycleApplyAnswer(t, p, state, p.plan(state, config(p, false)), config(p, false))
+		updated, diagnostics := lifecycleApplyAnswer(t, p, state, p.plan(state, config(p, false)), config(p, false))
 		lifecycleWantProtocolError(t, diagnostics, missing)
+		if !updated.IsNull() {
+			t.Errorf("state = %v, want none", updated)
+		}
 	})
 }

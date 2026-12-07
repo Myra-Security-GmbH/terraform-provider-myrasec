@@ -131,6 +131,10 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 		d.SetId(fmt.Sprintf("%d", resp.ID))
 		diags = resourceMyrasecTagCacheSettingRead(ctx, d, meta)
 		if !diags.HasError() && d.Id() == "" {
+			// The request created the cache setting although the read does not find it. With its ID
+			// Terraform keeps the resource as tainted and the next apply replaces it. Without
+			// the ID it would be in no state and the next apply would create a second one.
+			d.SetId(fmt.Sprintf("%d", resp.ID))
 			return diag.Errorf("created tag cache setting %d could not be found during read-back", resp.ID)
 		}
 
@@ -151,6 +155,8 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 	d.SetId(fmt.Sprintf("%d", setting.ID))
 	diags = resourceMyrasecTagCacheSettingRead(ctx, d, meta)
 	if !diags.HasError() && d.Id() == "" {
+		// The ID stays empty here: this run did not create the setting. Kept as tainted, the
+		// next apply would delete an object that is not its own.
 		return diag.Errorf("existing tag cache setting %d could not be found during read-back", setting.ID)
 	}
 

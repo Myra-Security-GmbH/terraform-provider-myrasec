@@ -353,7 +353,9 @@ func findErrorPage(subDomainName string, id int, idIsCode bool, meta any, domain
 
 	errorPage, err := client.GetErrorPage(domainID, found.ID)
 	if err != nil {
-		// The page was deleted after the list was read.
+		// The list held the page under an ID the API no longer knows. The page was deleted
+		// after the list was read. Or it was saved again, through the API or the dashboard:
+		// a save gives the page a new ID.
 		if isNotFoundError(err) {
 			return nil, missingErrorPage(subDomainName, id)
 		}

@@ -609,7 +609,11 @@ func resourceMyrasecTagSettingsRead(ctx context.Context, d *schema.ResourceData,
 		// The settings are gone with their tag.
 		if isNotFoundError(err) {
 			d.SetId("")
-			return lookupDiagnostics("tag", tagId.(int), err)
+			return diag.Diagnostics{{
+				Severity: diag.Warning,
+				Summary:  "Unable to find tag settings",
+				Detail:   fmt.Sprintf("Unable to find the settings of tag [%d]", tagId.(int)),
+			}}
 		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

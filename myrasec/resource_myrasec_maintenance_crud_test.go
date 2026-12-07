@@ -248,8 +248,9 @@ func TestMaintenanceRead(t *testing.T) {
 }
 
 // TestMaintenanceMissingAfterCreateAndAtImport pins the two places where a maintenance the
-// read does not find is an error. A create that ended without a state and without an error
-// would let the next apply create the maintenance a second time. An import has nothing to
+// read does not find is an error. The request of a create made the maintenance, so the
+// create keeps its ID next to the error: Terraform then holds the resource as tainted and
+// the next apply replaces it instead of creating a second one. An import has nothing to
 // take over.
 func TestMaintenanceMissingAfterCreateAndAtImport(t *testing.T) {
 	t.Parallel()
@@ -268,8 +269,8 @@ func TestMaintenanceMissingAfterCreateAndAtImport(t *testing.T) {
 			config := maintenanceConfig("<html><body>Back soon</body></html>", time.Now().Add(2*time.Hour))
 			created, diags := lifecycleApply(t, resourceMyrasecMaintenance(), client, nil, config)
 			lifecycleWantError(t, diags, "created maintenance 7 could not be found during read-back", "")
-			if created != nil {
-				t.Errorf("state = %v, want none", created)
+			if created == nil || created.ID != "7" {
+				t.Errorf("state = %v, want the maintenance 7 kept for the next run", created)
 			}
 		})
 

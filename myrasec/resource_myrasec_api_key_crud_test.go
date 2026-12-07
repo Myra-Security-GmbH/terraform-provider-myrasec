@@ -29,6 +29,12 @@ const (
 	apiKeySecret = "placeholder-secret"
 )
 
+// apiKeyRoutes returns the routes of the recorded requests without the lookups of the user.
+// How often the client asks for the user of the credentials is not compared.
+func apiKeyRoutes(api *lifecycleAPI) []string {
+	return slices.DeleteFunc(api.routes(), func(route string) bool { return route == apiKeyUser })
+}
+
 // apiKeyClient starts the stand-in with the passed answers and returns it with a client that
 // talks to it. The stand-in knows the user 12 unless the answers say otherwise.
 func apiKeyClient(t *testing.T, answers map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API) {
@@ -137,8 +143,9 @@ func TestApiKeyCreate(t *testing.T) {
 
 // TestApiKeyRead pins the refresh. The key is looked up in the list of the keys of the user.
 // The list holds no secret, so the stored one stays. A key that is not listed is dropped
-// from the state with a warning, like a key the API answers "does not exist" for. Every
-// other API error keeps the state and fails the run.
+// from the state with a warning. Every API error keeps the state and fails the run, also
+// "does not exist": the keys belong to the user of the credentials, who exists as long as
+// the credentials work, so that answer says nothing about the key.
 func TestApiKeyRead(t *testing.T) {
 	t.Parallel()
 
@@ -214,12 +221,32 @@ func TestApiKeyRead(t *testing.T) {
 	})
 
 	// The client asks for the user of the credentials and then for the keys of that user.
-	lifecycleGoneRead(t, resourceMyrasecApiKey, apiKeyClient, stale, func() map[string]lifecycleAnswer {
-		return map[string]lifecycleAnswer{apiKeyList: lifecycleData(apiKeyJSON(nil))}
-	},
-		lifecycleReadRequest{name: "user", route: apiKeyUser, summary: "Error loading API keys"},
-		lifecycleReadRequest{name: "list", route: apiKeyList, summary: "Error loading API keys"},
-	)
+	for request, route := range map[string]string{"user": apiKeyUser, "list": apiKeyList} {
+		for _, tc := range readErrorCases {
+			t.Run(request+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyList: lifecycleData(apiKeyJSON(nil)), route: lifecycleRefusal(tc.status, tc.message)})
+
+				state, diags := resourceMyrasecApiKey().RefreshWithoutUpgrade(context.Background(), stale(), client)
+				lifecycleWantError(t, diags, "Error loading API keys", wantErrorDetail(tc.status, tc.message))
+				if want := stale(); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+					t.Errorf("state after the API error = %v, want the unchanged %v", state, want.Attributes)
+				}
+			})
+		}
+
+		// The text of a lost connection depends on the moment it is lost and is not compared.
+		t.Run(request+"/lost connection", func(t *testing.T) {
+			t.Parallel()
+			_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyList: lifecycleData(apiKeyJSON(nil)), route: lifecycleLostConnection})
+
+			state, diags := resourceMyrasecApiKey().RefreshWithoutUpgrade(context.Background(), stale(), client)
+			lifecycleWantError(t, diags, "Error loading API keys", "")
+			if want := stale(); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+				t.Errorf("state after the lost connection = %v, want the unchanged %v", state, want.Attributes)
+			}
+		})
+	}
 
 	t.Run("ID is not a number", func(t *testing.T) {
 		t.Parallel()
@@ -294,13 +321,13 @@ func TestApiKeyReplace(t *testing.T) {
 		if err != nil || len(destroy.Diagnostics) != 0 {
 			t.Fatalf("destroy: %v, diagnostics = %v", err, destroy.Diagnostics)
 		}
-		if got, want := api.routes(), []string{apiKeyUser, apiKeyDelete}; !slices.Equal(got, want) {
-			t.Fatalf("requests of the destroy = %v, want %v", got, want)
+		if got, want := apiKeyRoutes(api), []string{apiKeyDelete}; !slices.Equal(got, want) {
+			t.Fatalf("requests of the destroy = %v, want %v after the lookups of the user", got, want)
 		}
 
 		created := p.apply(none, p.plan(none, config), config)
-		if got, want := api.routes(), []string{apiKeyUser, apiKeyDelete, apiKeyUser, apiKeyCreate}; !slices.Equal(got, want) {
-			t.Fatalf("requests = %v, want %v", got, want)
+		if got, want := apiKeyRoutes(api), []string{apiKeyDelete, apiKeyCreate}; !slices.Equal(got, want) {
+			t.Fatalf("requests = %v, want %v next to the lookups of the user", got, want)
 		}
 		if got, want := lifecycleText(t, api.last(apiKeyCreate).body), lifecycleText(t, renamed); got != want {
 			t.Errorf("create body = %s, want %s", got, want)
@@ -315,11 +342,19 @@ func TestApiKeyReplace(t *testing.T) {
 	})
 }
 
-// TestApiKeyDelete pins the destroy: the delete goes to the route of the user and the ID of
-// the key. The API takes the key from the route, so the destroy needs no other value of the
-// state. The body must not carry the key or its secret.
+// TestApiKeyDelete pins the destroy. The provider asks for the user of the credentials
+// first, then the delete goes to the route of the user and the ID of the key. The API takes
+// the key from the route, so the destroy needs no other value of the state. The body must
+// not carry the key or its secret.
+//
+// The API answers the delete of a key it does not find with a 403, with the "does not
+// exist" message or without a body. It answers a delete it does not allow with a 403 as
+// well. The key counts as deleted only when the list of the keys of the user answers and
+// does not hold it.
 func TestApiKeyDelete(t *testing.T) {
 	t.Parallel()
+
+	other := apiKeyJSON(map[string]any{"id": 6, "name": "other", "key": "other-placeholder-key"})
 
 	for _, tc := range []struct {
 		name string
@@ -344,8 +379,8 @@ func TestApiKeyDelete(t *testing.T) {
 			if state != nil {
 				t.Errorf("state = %v after the destroy, want none", state)
 			}
-			if got, want := api.routes(), []string{apiKeyUser, apiKeyDelete}; !slices.Equal(got, want) {
-				t.Fatalf("requests = %v, want %v", got, want)
+			if got, want := apiKeyRoutes(api), []string{apiKeyDelete}; !slices.Equal(got, want) || api.routes()[0] != apiKeyUser {
+				t.Fatalf("requests = %v, want the lookup of the user first and then %v", api.routes(), want)
 			}
 			body := api.last(apiKeyDelete).body
 			for _, secret := range []string{"key", "secret"} {
@@ -356,38 +391,96 @@ func TestApiKeyDelete(t *testing.T) {
 		})
 	}
 
-	// A key the API no longer holds counts as deleted. The client asks for the user of the
-	// credentials before it deletes, so either request can get that answer.
-	for request, route := range map[string]string{"user": apiKeyUser, "delete": apiKeyDelete} {
-		for _, tc := range readErrorCases {
-			if !tc.removed {
-				continue
-			}
-			t.Run("the key is gone already/"+request+"/"+tc.name, func(t *testing.T) {
-				t.Parallel()
-				_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyDelete: lifecycleData(), route: lifecycleRefusal(tc.status, tc.message)})
-
-				state, diags := lifecycleApply(t, resourceMyrasecApiKey(), client, apiKeyState(nil), nil)
-				if len(diags) != 0 || state != nil {
-					t.Fatalf("the destroy of a missing API key failed: state=%v diags=%v", state, diags)
-				}
-			})
-		}
+	// The two forms of the 403 the API answers the delete with.
+	forbidden := []apiErrorCase{
+		{name: "does not exist", status: http.StatusForbidden, message: "The entity does not exist."},
+		{name: "forbidden without body", status: http.StatusForbidden},
 	}
 
-	for _, tc := range []apiErrorCase{
-		{name: "forbidden", status: http.StatusForbidden, message: "delete denied"},
-		{name: "forbidden without body", status: http.StatusForbidden},
-		{name: "server error", status: http.StatusInternalServerError, message: "server error"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, tc := range forbidden {
+		t.Run("the key is gone already/"+tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyDelete: lifecycleRefusal(tc.status, tc.message)})
+			api, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyDelete: lifecycleRefusal(tc.status, tc.message), apiKeyList: lifecycleData(other)})
+
+			state, diags := lifecycleApply(t, resourceMyrasecApiKey(), client, apiKeyState(nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing API key failed: state=%v diags=%v", state, diags)
+			}
+			if got, want := apiKeyRoutes(api), []string{apiKeyDelete, apiKeyList}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v next to the lookups of the user", got, want)
+			}
+		})
+
+		t.Run("the key is still listed/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := apiKeyClient(t, map[string]lifecycleAnswer{
+				apiKeyDelete: lifecycleRefusal(tc.status, tc.message),
+				apiKeyList:   lifecycleData(other, apiKeyJSON(nil)),
+			})
 
 			state, diags := lifecycleApply(t, resourceMyrasecApiKey(), client, apiKeyState(nil), nil)
 			lifecycleWantError(t, diags, "Error deleting API key", wantErrorDetail(tc.status, tc.message))
+			if strings.Contains(diags[0].Detail, "also failed") {
+				t.Errorf("detail = %q, want it without a word about the list", diags[0].Detail)
+			}
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused delete, want the API key 7", state)
+			}
+		})
+
+		t.Run("the list of the keys fails/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := apiKeyClient(t, map[string]lifecycleAnswer{
+				apiKeyDelete: lifecycleRefusal(tc.status, tc.message),
+				apiKeyList:   lifecycleRefusal(http.StatusInternalServerError, "list failed"),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecApiKey(), client, apiKeyState(nil), nil)
+			lifecycleWantError(t, diags, "Error deleting API key", wantErrorDetail(tc.status, tc.message))
+			if detail := diags[0].Detail; !strings.Contains(detail, "Checking whether the API key still exists also failed") || !strings.Contains(detail, "list failed") {
+				t.Errorf("detail = %q, want the error of the list in it as well", detail)
+			}
+			if state == nil || state.ID != "7" {
+				t.Errorf("state = %v after a refused delete, want the API key 7", state)
+			}
+		})
+	}
+
+	// An answer to the lookup of the user says nothing about the key, whatever it is. No
+	// answer is registered for the delete: the stand-in fails the test for a request to it.
+	for _, tc := range readErrorCases {
+		t.Run("the user is not readable/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyUser: lifecycleRefusal(tc.status, tc.message)})
+
+			state, diags := lifecycleApply(t, resourceMyrasecApiKey(), client, apiKeyState(nil), nil)
+			lifecycleWantError(t, diags, "Error loading the user of the API key", wantErrorDetail(tc.status, tc.message))
+			if state == nil || state.ID != "7" {
+				t.Errorf("state = %v, want the API key 7", state)
+			}
+		})
+	}
+
+	// Every other error of the delete is reported. No answer is registered for the list:
+	// the stand-in fails the test for a request to it. The text of a lost connection depends
+	// on the moment it is lost and is not compared.
+	for _, tc := range []struct {
+		name   string
+		answer lifecycleAnswer
+		detail string
+	}{
+		{name: "refused", answer: lifecycleRefusal(http.StatusBadRequest, "delete refused"), detail: "delete refused"},
+		{name: "server error", answer: lifecycleRefusal(http.StatusInternalServerError, "server error"), detail: "server error"},
+		{name: "lost connection", answer: lifecycleLostConnection},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyDelete: tc.answer})
+
+			state, diags := lifecycleApply(t, resourceMyrasecApiKey(), client, apiKeyState(nil), nil)
+			lifecycleWantError(t, diags, "Error deleting API key", tc.detail)
+			if state == nil || state.ID != "7" {
+				t.Errorf("state = %v after a failed delete, want the API key 7", state)
 			}
 		})
 	}
@@ -454,7 +547,7 @@ func TestApiKeyImport(t *testing.T) {
 		want    string
 	}{
 		{name: "no key with the ID", answers: map[string]lifecycleAnswer{apiKeyList: lifecycleData(other)}, want: "unable to find API key with ID = [7]"},
-		{name: "the list does not exist", answers: map[string]lifecycleAnswer{apiKeyList: lifecycleGone}, want: "unable to find API key with ID = [7]"},
+		{name: "the list is answered with does not exist", answers: map[string]lifecycleAnswer{apiKeyList: lifecycleGone}, want: "The entity does not exist."},
 		{name: "the list is refused", answers: map[string]lifecycleAnswer{apiKeyList: lifecycleRefusal(http.StatusForbidden, "list denied")}, want: "list denied"},
 		{name: "the user is not readable", answers: map[string]lifecycleAnswer{apiKeyUser: lifecycleRefusal(http.StatusUnauthorized, "invalid credentials")}, want: "invalid credentials"},
 	} {
