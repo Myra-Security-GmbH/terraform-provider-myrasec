@@ -286,18 +286,12 @@ func resourceMyrasecDomainDelete(ctx context.Context, d *schema.ResourceData, me
 
 	log.Printf("[INFO] Deleting Domain: %v", domainID)
 
-	domain, err := buildDomain(d)
+	// The API takes the domain from the route and reads nothing of the request body.
+	_, err = client.DeleteDomain(&myrasec.Domain{ID: domainID})
 	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building domain",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
-	_, err = client.DeleteDomain(domain)
-	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting domain",
@@ -445,8 +439,8 @@ func setDomainData(d *schema.ResourceData, domain *myrasec.Domain) {
 	d.Set("template", domain.Template)
 	d.Set("reversed", domain.Reversed)
 	d.Set("verified", !domain.IsPendingVerification())
-	d.Set("created", domain.Created.Format(time.RFC3339))
-	d.Set("modified", domain.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(domain.Created))
+	d.Set("modified", formatDateTime(domain.Modified))
 }
 
 // importExistingDomain ...

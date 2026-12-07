@@ -113,9 +113,18 @@ func resourceMyrasecMaintenanceTemplateCreate(ctx context.Context, d *schema.Res
 		})
 		return diags
 	}
+
+	if resp.ID <= 0 {
+		return diag.Errorf("API returned a maintenance template without a positive ID")
+	}
 	d.SetId(fmt.Sprintf("%d", resp.ID))
 
-	return resourceMyrasecMaintenanceTemplateRead(ctx, d, meta)
+	diags = resourceMyrasecMaintenanceTemplateRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("created maintenance template %d could not be found during read-back", resp.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecMaintenanceTemplateRead ...
@@ -129,6 +138,7 @@ func resourceMyrasecMaintenanceTemplateRead(ctx context.Context, d *schema.Resou
 			Summary:  "Error parsing resource information",
 			Detail:   formatError(fmt.Errorf("[domain_name] is not set")),
 		})
+		return diags
 	}
 
 	domainName := name.(string)
@@ -243,16 +253,6 @@ func resourceMyrasecMaintenanceTemplateDelete(ctx context.Context, d *schema.Res
 
 	log.Printf("[INFO] Deleting maintenance template: %v", maintenanceTemplateID)
 
-	template, err := buildMaintenanceTemplate(d)
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building maintenance template",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
 	domainName := d.Get("domain_name").(string)
 
 	domainID, domainDiag := findDomainIDByDomainName(d, meta, domainName)
@@ -260,8 +260,12 @@ func resourceMyrasecMaintenanceTemplateDelete(ctx context.Context, d *schema.Res
 		return domainDiag
 	}
 
-	_, err = client.DeleteMaintenanceTemplate(template, domainID)
+	// The API takes the template from the route and reads nothing of the request body.
+	_, err = client.DeleteMaintenanceTemplate(&myrasec.MaintenanceTemplate{ID: maintenanceTemplateID}, domainID)
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting maintenance template",
@@ -294,7 +298,6 @@ func resourceMyrasecMaintenanceTemplateImport(ctx context.Context, d *schema.Res
 
 	d.SetId(strconv.Itoa(maintenanceTemplateID))
 	d.Set("domain_name", domainName)
-	d.Set("maintenance_id", template.ID)
 	d.Set("name", template.Name)
 	d.Set("content", "")
 	d.Set("content_hash", createContentHash(template.Content))
@@ -363,8 +366,8 @@ func findMaintenanceTemplate(maintenanceTemplateID int, meta any, domainID int) 
 func setMaintenanceTemplateData(d *schema.ResourceData, template *myrasec.MaintenanceTemplate, domainID int) {
 	d.SetId(strconv.Itoa(template.ID))
 	d.Set("maintenance_template_id", template.ID)
-	d.Set("created", template.Created.Format(time.RFC3339))
-	d.Set("modified", template.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(template.Created))
+	d.Set("modified", formatDateTime(template.Modified))
 	d.Set("name", template.Name)
 	d.Set("content", "")
 	d.Set("content_hash", createContentHash(template.Content))
