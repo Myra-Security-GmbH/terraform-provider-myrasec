@@ -479,6 +479,20 @@ func TestTagImport(t *testing.T) {
 		}
 	})
 
+	// The state takes the flag of a tag of all organizations from the API.
+	t.Run("takes the flag of a tag of all organizations", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagSingle: lifecycleData(tagAnswer(map[string]any{"global": true}))})
+
+		states, err := lifecycleImport(t, resourceMyrasecTag(), client, "edge:7")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := tagState(map[string]string{"global": "true"}); len(states) != 1 || !maps.Equal(states[0].Attributes, want.Attributes) {
+			t.Errorf("imported = %v, want %v", states, want.Attributes)
+		}
+	})
+
 	for _, id := range []string{"", "7", "edge", ":7", "edge:", "edge:seven", "edge:7:8"} {
 		t.Run("malformed ID "+strconv.Quote(id), func(t *testing.T) {
 			t.Parallel()
@@ -515,6 +529,23 @@ func TestTagRead(t *testing.T) {
 			t.Errorf("state = %v, want %v", state, want.Attributes)
 		}
 	})
+
+	// The flag of a tag of all organizations is the one the API holds, whatever the state
+	// held before.
+	for _, global := range []bool{true, false} {
+		t.Run("refreshes the flag of a tag of all organizations to "+strconv.FormatBool(global), func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagSingle: lifecycleData(tagAnswer(map[string]any{"global": global}))})
+
+			state, diags := resourceMyrasecTag().RefreshWithoutUpgrade(context.Background(), tagState(map[string]string{"global": strconv.FormatBool(!global)}), client)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if want := tagState(map[string]string{"global": strconv.FormatBool(global)}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+				t.Errorf("state = %v, want %v", state, want.Attributes)
+			}
+		})
+	}
 
 	t.Run("ID is not a number", func(t *testing.T) {
 		t.Parallel()

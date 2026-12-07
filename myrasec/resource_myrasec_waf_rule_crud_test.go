@@ -260,6 +260,51 @@ func TestWAFRuleCreate(t *testing.T) {
 				"name": "log all", "description": "", "log_identifier": "", "sort": "1", "sync": "false", "expire_date": "",
 			}, map[string]string{"available_phases": "1", "name": "Log", "type": "log", "custom_key": "", "value": ""}),
 		},
+		{
+			// A rule for responses has the direction "out". The API takes only conditions and
+			// actions for it that are available after the origin.
+			name: "creates a rule for responses",
+			config: wafRuleConfig(map[string]any{
+				"name": "mark pages", "description": "marks the pages of the shop", "log_identifier": "pages", "direction": "out",
+				"conditions": []any{
+					map[string]any{"name": "content_type", "matching_type": "PREFIX", "value": "text/html"},
+					map[string]any{"name": "custom_header", "matching_type": "EXACT", "key": "X-Token", "value": "placeholder"},
+				},
+				"actions": []any{
+					map[string]any{"type": "add_header", "custom_key": "X-Checked", "value": "yes"},
+					map[string]any{"type": "remove_header", "value": "Server"},
+				},
+			}),
+			body: map[string]any{
+				"name": "mark pages", "description": "marks the pages of the shop", "logIdentifier": "pages", "direction": "out",
+				"sort": 3, "sync": true, "processNext": false, "enabled": true, "expireDate": "2027-01-01T12:00:00+0100",
+				"conditions": []any{
+					map[string]any{"name": "content_type", "matchingType": "PREFIX", "value": "text/html"},
+					map[string]any{"name": "custom_header", "matchingType": "EXACT", "key": "X-Token", "value": "placeholder"},
+				},
+				"actions": []any{
+					map[string]any{"type": "add_header", "customKey": "X-Checked", "value": "yes"},
+					map[string]any{"type": "remove_header", "value": "Server"},
+				},
+			},
+			answer: wafRuleJSON(map[string]any{
+				"name": "mark pages", "description": "marks the pages of the shop", "logIdentifier": "pages", "direction": "out",
+				"conditions": []any{
+					map[string]any{"id": 71, "name": "content_type", "matchingType": "PREFIX", "value": "text/html", "alias": "Content-Type", "category": "HEADER", "availablePhases": 2},
+					map[string]any{"id": 72, "name": "custom_header", "matchingType": "EXACT", "key": "X-Token", "value": "placeholder", "alias": "Custom header", "category": "HEADER", "availablePhases": 3},
+				},
+				"actions": []any{
+					map[string]any{"name": "Add header", "type": "add_header", "availablePhases": 3, "customKey": "X-Checked", "value": "yes"},
+					map[string]any{"name": "Remove header", "type": "remove_header", "availablePhases": 3, "value": "Server"},
+				},
+			}),
+			state: wafRuleState(map[string]string{
+				"name": "mark pages", "description": "marks the pages of the shop", "log_identifier": "pages", "direction": "out",
+			},
+				map[string]string{"available_phases": "3", "name": "Add header", "type": "add_header", "custom_key": "X-Checked", "value": "yes"},
+				map[string]string{"available_phases": "3", "name": "Remove header", "type": "remove_header", "custom_key": "", "value": "Server"},
+			),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
