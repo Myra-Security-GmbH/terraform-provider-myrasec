@@ -1,6 +1,7 @@
 package myrasec
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -39,6 +40,9 @@ type sslCertificateCrudFixtures struct {
 	// certificate is self-signed for www.example.com and belongs to the ECDSA key ecKey, an
 	// "EC PRIVATE KEY"
 	certificate, ecKey string
+	// mirroredKey is an "EC PRIVATE KEY" whose public point is the one of ecKey with the
+	// opposite Y coordinate: the two keys share the X coordinate
+	mirroredKey string
 	// otherCertificate and otherKey are a second self-signed ECDSA pair
 	otherCertificate, otherKey string
 	// rsaCertificate is self-signed for www.example.org and belongs to the RSA key rsaKey,
@@ -105,6 +109,17 @@ var sslCertificateCrudGenerated = sync.OnceValue(func() sslCertificateCrudFixtur
 	sec1, err := x509.MarshalECPrivateKey(key)
 	check(err)
 	fixtures.certificate, fixtures.ecKey = selfSigned(1, "www.example.com", &key.PublicKey, key), block("EC PRIVATE KEY", sec1)
+
+	// For the private scalar d of a key and the order n of the curve, the scalar n-d belongs
+	// to the public point with the same X and the opposite Y.
+	scalar, err := key.Bytes()
+	check(err)
+	opposite := new(big.Int).Sub(elliptic.P256().Params().N, new(big.Int).SetBytes(scalar))
+	mirrored, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), opposite.FillBytes(make([]byte, len(scalar))))
+	check(err)
+	sec1, err = x509.MarshalECPrivateKey(mirrored)
+	check(err)
+	fixtures.mirroredKey = block("EC PRIVATE KEY", sec1)
 
 	other := ecKey()
 	sec1, err = x509.MarshalECPrivateKey(other)
@@ -455,6 +470,12 @@ func TestSSLCertificatePlanChecksCertificateAndKey(t *testing.T) {
 		{name: "certificate with a broken content", certificate: garbage("CERTIFICATE"), key: fixtures.ecKey, want: "x509"},
 		{name: "key that is no PEM", certificate: fixtures.certificate, key: "placeholder-key", want: "failed to decode PEM block for private key"},
 		{name: "key of another certificate", certificate: fixtures.certificate, key: fixtures.otherKey, want: "private key does not match the certificate's public key"},
+		{
+			// A key that was generated on its own differs in both coordinates of its public
+			// point. This one differs in Y only.
+			name:        "EC key whose public point has the X of the certificate and another Y",
+			certificate: fixtures.certificate, key: fixtures.mirroredKey, want: "private key does not match the certificate's public key",
+		},
 		{name: "RSA key of another certificate", certificate: fixtures.rsaCertificate, key: fixtures.otherRSAKey, want: "private key does not match the certificate's public key"},
 		{name: "EC key for an RSA certificate", certificate: fixtures.rsaCertificate, key: fixtures.ecKey, want: "private key does not match the certificate's public key"},
 		{name: "RSA key for an EC certificate", certificate: fixtures.certificate, key: fixtures.rsaKey, want: "private key does not match the certificate's public key"},
@@ -473,6 +494,33 @@ func TestSSLCertificatePlanChecksCertificateAndKey(t *testing.T) {
 			}
 		})
 	}
+
+	// The case of the mirrored key says something about Y only as long as its fixture is
+	// what it claims to be.
+	t.Run("the mirrored key has the X of the key of the certificate and another Y", func(t *testing.T) {
+		t.Parallel()
+		// point returns the coordinates of the public point of a key. The encoded point is a
+		// byte for its form, then X and Y with the same length.
+		point := func(key string) (x, y []byte) {
+			block, _ := pem.Decode([]byte(key))
+			parsed, err := x509.ParseECPrivateKey(block.Bytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := parsed.PublicKey.Bytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			size := (len(encoded) - 1) / 2
+			return encoded[1 : 1+size], encoded[1+size:]
+		}
+
+		x, y := point(fixtures.ecKey)
+		mirroredX, mirroredY := point(fixtures.mirroredKey)
+		if !bytes.Equal(x, mirroredX) || bytes.Equal(y, mirroredY) {
+			t.Errorf("mirrored point = (%x, %x), want the X and another Y of (%x, %x)", mirroredX, mirroredY, x, y)
+		}
+	})
 }
 
 // TestSSLCertificateImport pins the import by "<domain name>:<certificate ID>": the domain
