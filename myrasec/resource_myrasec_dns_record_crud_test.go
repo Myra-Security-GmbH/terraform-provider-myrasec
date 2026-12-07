@@ -185,6 +185,27 @@ func dnsRecordCases() []dnsRecordCase {
 			}).Attributes,
 		},
 		{
+			// The API stores the fail timeout in seconds and answers with them. The create
+			// sends the value as it is configured.
+			name:   "A record with a fail timeout in minutes",
+			domain: dnsRecordForward,
+			config: map[string]any{
+				"domain_name": "example.com", "name": "www", "record_type": "A", "value": "192.0.2.10", "ttl": 300,
+				"upstream_options": []any{map[string]any{"fail_timeout": "5m"}},
+			},
+			body: map[string]any{
+				"name": "www", "recordType": "A", "value": "192.0.2.10", "ttl": 300, "active": true, "enabled": true,
+				"upstreamOptions": map[string]any{"backup": false, "down": false, "failTimeout": "5m", "maxFails": 100, "weight": 1},
+			},
+			answer: dnsRecordJSON(map[string]any{
+				"upstreamOptions": map[string]any{
+					"id": 9, "backup": false, "down": false, "failTimeout": "300", "maxFails": 100, "weight": 1,
+					"created": "2026-10-01T10:00:00+0200", "modified": "2026-10-01T10:05:00+0200",
+				},
+			}),
+			state: dnsRecordState(map[string]string{"upstream_options.0.fail_timeout": "300"}).Attributes,
+		},
+		{
 			name:   "AAAA record",
 			domain: dnsRecordForward,
 			config: map[string]any{"domain_name": "example.com", "name": "www", "record_type": "AAAA", "value": "2001:db8::10", "ttl": 300},
@@ -368,6 +389,49 @@ func TestDNSRecordCreate(t *testing.T) {
 		})
 	}
 
+	t.Run("the API answers the create without an ID", func(t *testing.T) {
+		t.Parallel()
+		api, client := dnsRecordClient(t, map[string]lifecycleAnswer{dnsRecordForward.create(): lifecycleData(dnsRecordJSON(map[string]any{"id": nil}))})
+
+		state, diags := lifecycleApply(t, resourceMyrasecDNSRecord(), client, nil, config)
+		lifecycleWantError(t, diags, "API returned a DNS record without a positive ID", "")
+		if state != nil {
+			t.Errorf("state = %v, want none", state)
+		}
+		if got, want := lifecycleRoutesWithoutLookups(api), []string{dnsRecordForward.create()}; !slices.Equal(got, want) {
+			t.Errorf("requests = %v, want %v after the lookups of the domain", got, want)
+		}
+	})
+
+	t.Run("the created record is not found by the read", func(t *testing.T) {
+		t.Parallel()
+		api, client := dnsRecordClient(t, map[string]lifecycleAnswer{
+			dnsRecordForward.create(): lifecycleData(dnsRecordJSON(nil)),
+			dnsRecordForward.single(): lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
+		})
+
+		_, diags := lifecycleApply(t, resourceMyrasecDNSRecord(), client, nil, config)
+		lifecycleWantError(t, diags, "created DNS record 5 could not be found during read-back", "")
+		if got, want := lifecycleRoutesWithoutLookups(api), []string{dnsRecordForward.create(), dnsRecordForward.single()}; !slices.Equal(got, want) {
+			t.Errorf("requests = %v, want %v after the lookups of the domain", got, want)
+		}
+	})
+
+	// The record exists, so the state keeps its ID for the next run.
+	t.Run("the read after the create fails", func(t *testing.T) {
+		t.Parallel()
+		_, client := dnsRecordClient(t, map[string]lifecycleAnswer{
+			dnsRecordForward.create(): lifecycleData(dnsRecordJSON(nil)),
+			dnsRecordForward.single(): lifecycleRefusal(http.StatusInternalServerError, "server error"),
+		})
+
+		state, diags := lifecycleApply(t, resourceMyrasecDNSRecord(), client, nil, config)
+		lifecycleWantError(t, diags, "Error loading DNS record", "server error")
+		if state == nil || state.ID != "5" {
+			t.Errorf("state = %v, want the record 5", state)
+		}
+	})
+
 	t.Run("the domain list is refused", func(t *testing.T) {
 		t.Parallel()
 		api, client := dnsRecordClient(t, map[string]lifecycleAnswer{lifecycleDomainList: lifecycleRefusal(http.StatusForbidden, "list denied")})
@@ -424,14 +488,103 @@ func TestDNSRecordPlanChecksTheValue(t *testing.T) {
 	}
 }
 
+// TestDNSRecordFailTimeoutUnits pins the plan for the fail timeout of the upstream options.
+// The API takes a number of seconds or a number with the unit s, m, h or d, stores the
+// seconds and answers with them. A configured value of the stored duration plans no change,
+// every other value is planned as it is written.
+func TestDNSRecordFailTimeoutUnits(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		stored, configured string
+		changed            bool
+	}{
+		{stored: "60", configured: "60"},
+		{stored: "60", configured: "60s"},
+		{stored: "60", configured: "1m"},
+		{stored: "90", configured: "90s"},
+		{stored: "3600", configured: "1h"},
+		{stored: "3600", configured: "60m"},
+		{stored: "86400", configured: "1d"},
+		{stored: "86400", configured: "24h"},
+		{stored: "5", configured: "05"},
+		{stored: "60", configured: "61", changed: true},
+		{stored: "60", configured: "1", changed: true},
+		{stored: "60", configured: "2m", changed: true},
+		{stored: "60", configured: "1h", changed: true},
+		{stored: "60", configured: "1d", changed: true},
+		{stored: "3600", configured: "1m", changed: true},
+		{stored: "86400", configured: "1h", changed: true},
+		// forms the API refuses
+		{stored: "60", configured: "1M", changed: true},
+		{stored: "60", configured: "60S", changed: true},
+		{stored: "1", configured: "1x", changed: true},
+		{stored: "60", configured: "60 s", changed: true},
+		{stored: "60", configured: "1m0s", changed: true},
+		{stored: "60", configured: "one minute", changed: true},
+		{stored: "60", configured: "+60", changed: true},
+		{stored: "0", configured: "none", changed: true},
+		// numbers that are too large to compare
+		{stored: "99999999999999999999", configured: "99999999999999999998", changed: true},
+		// durations that would wrap around into the stored seconds
+		{stored: "44", configured: "307445734561825861m", changed: true},
+		{stored: "3584", configured: "5124095576030432h", changed: true},
+		{stored: "61184", configured: "213503982334602d", changed: true},
+		// the largest duration the API stores
+		{stored: "2147483640", configured: "35791394m"},
+		{stored: "2147483640", configured: "35791395m", changed: true},
+	} {
+		t.Run(tc.stored+" stored and "+strconv.Quote(tc.configured)+" configured", func(t *testing.T) {
+			t.Parallel()
+			_, client := dnsRecordClient(t, nil)
+
+			state := dnsRecordState(map[string]string{"upstream_options.0.fail_timeout": tc.stored})
+			config := map[string]any{
+				"domain_name": "example.com", "name": "www", "record_type": "A", "value": "192.0.2.10", "ttl": 300,
+				"upstream_options": []any{map[string]any{"fail_timeout": tc.configured}},
+			}
+			changed, err := lifecyclePlanWith(t, resourceMyrasecDNSRecord(), client, state, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{}
+			if tc.changed {
+				want = []string{"upstream_options.0.fail_timeout"}
+			}
+			if !slices.Equal(changed, want) {
+				t.Errorf("plan changes %v, want %v", changed, want)
+			}
+		})
+	}
+
+	t.Run("a fail timeout of 0 is planned for a new record", func(t *testing.T) {
+		t.Parallel()
+		_, client := dnsRecordClient(t, nil)
+
+		config := map[string]any{
+			"domain_name": "example.com", "name": "www", "record_type": "A", "value": "192.0.2.10", "ttl": 300,
+			"upstream_options": []any{map[string]any{"fail_timeout": "0"}},
+		}
+		changed, err := lifecyclePlanWith(t, resourceMyrasecDNSRecord(), client, nil, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(changed, "upstream_options.0.fail_timeout") {
+			t.Errorf("plan changes %v, want the fail timeout among them", changed)
+		}
+	})
+}
+
 // TestDNSRecordDelete pins the destroy: the delete goes to the route of the domain and the
-// ID of the record. The API takes the record from the route, the body is not asserted.
+// ID of the record. The API takes the record from the route, the body is not asserted. A
+// record that is gone already counts as deleted.
 func TestDNSRecordDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		// without is an attribute the state does not hold
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
 		without string
 		// lookup tells whether the destroy has to ask for the domain
 		lookup bool
@@ -439,12 +592,18 @@ func TestDNSRecordDelete(t *testing.T) {
 		{name: "deletes the record by its ID"},
 		{name: "takes the ID of the resource for a state without record_id", without: "record_id"},
 		{name: "looks the domain up for a state without domain_id", without: "domain_id", lookup: true},
+		{
+			name: "deletes a record whose state holds dates that cannot be read",
+			state: map[string]string{
+				"created": "yesterday", "modified": "yesterday", "upstream_options.0.created": "yesterday", "upstream_options.0.modified": "yesterday",
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := dnsRecordClient(t, map[string]lifecycleAnswer{dnsRecordForward.delete(): lifecycleDeleted})
 
-			prior := dnsRecordState(nil)
+			prior := dnsRecordState(tc.state)
 			delete(prior.Attributes, tc.without)
 			state, diags := lifecycleApply(t, resourceMyrasecDNSRecord(), client, prior, nil)
 			if len(diags) != 0 {
@@ -458,6 +617,34 @@ func TestDNSRecordDelete(t *testing.T) {
 			}
 			if got := lifecycleLookedUp(api); got != tc.lookup {
 				t.Errorf("the destroy asked for the domain: %t, want %t", got, tc.lookup)
+			}
+		})
+	}
+
+	// The API answers the delete of a record that does not exist like the read of one.
+	// Whether the provider then asks for the record again is not asserted, the stand-in
+	// answers that read like the delete and lists no record.
+	for _, tc := range []apiErrorCase{
+		{name: "missing record", status: http.StatusForbidden, message: "The entity does not exist."},
+		{name: "missing record with the status 404", status: http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := dnsRecordClient(t, map[string]lifecycleAnswer{
+				dnsRecordForward.delete(): lifecycleRefusal(tc.status, tc.message),
+				dnsRecordForward.single(): lifecycleRefusal(tc.status, tc.message),
+				dnsRecordForward.list():   lifecycleData(),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecDNSRecord(), client, dnsRecordState(nil), nil)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if state != nil {
+				t.Errorf("state = %v after the destroy, want none", state)
+			}
+			if got := api.routes(); !slices.Contains(got, dnsRecordForward.delete()) {
+				t.Errorf("requests = %v, want the delete", got)
 			}
 		})
 	}
@@ -541,6 +728,37 @@ func TestDNSRecordImport(t *testing.T) {
 			}
 			if got := lifecycleRoutesWithoutLookups(api); slices.ContainsFunc(got, func(route string) bool { return route != tc.domain.single() }) {
 				t.Errorf("requests = %v, want nothing but the lookups of the domain and the reads of the record", got)
+			}
+		})
+	}
+
+	// An answer without a date leaves the date of the state empty.
+	for _, tc := range []struct {
+		name   string
+		answer map[string]any
+		state  map[string]string
+	}{
+		{
+			name:   "record without dates",
+			answer: dnsRecordJSON(map[string]any{"created": nil, "modified": nil}),
+			state:  dnsRecordState(map[string]string{"created": "", "modified": ""}).Attributes,
+		},
+		{
+			name: "upstream options without dates",
+			answer: dnsRecordJSON(map[string]any{
+				"upstreamOptions": map[string]any{"id": 9, "backup": false, "down": false, "failTimeout": "1", "maxFails": 100, "weight": 1},
+			}),
+			state: dnsRecordState(map[string]string{"upstream_options.0.created": "", "upstream_options.0.modified": ""}).Attributes,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, states, err := run(t, "example.com:5", map[string]lifecycleAnswer{dnsRecordForward.single(): lifecycleData(tc.answer)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(states) != 1 || !maps.Equal(states[0].Attributes, tc.state) {
+				t.Errorf("imported = %v, want %v", states, tc.state)
 			}
 		})
 	}

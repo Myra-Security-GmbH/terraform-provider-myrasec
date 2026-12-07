@@ -233,16 +233,17 @@ func resourceMyrasecDNSRecord() *schema.Resource {
 							Description: "Marks the server as unavailable.",
 						},
 						"fail_timeout": {
-							Type:        schema.TypeString,
-							Optional:    true,
-							Default:     "1",
-							Description: "Double usage: 1. Time period in which the max_fails must occur until the upstream is deactivated. 2. Time period the upstream is deactivated until it is reactivated. The time during which the specified number of unsuccessful attempts \"Max fails\" to communicate with the server should happen to consider the server unavailable. Also the period of time the server will be considered unavailable. Default is 10 seconds.",
+							Type:             schema.TypeString,
+							Optional:         true,
+							Default:          "1",
+							DiffSuppressFunc: suppressEqualFailTimeout,
+							Description:      "Double usage: 1. Time period in which the max_fails must occur until the upstream is deactivated. 2. Time period the upstream is deactivated until it is reactivated. The time during which the specified number of unsuccessful attempts \"Max fails\" to communicate with the server should happen to consider the server unavailable. Also the period of time the server will be considered unavailable. A number of seconds or a number with the unit `s` (seconds), `m` (minutes), `h` (hours) or `d` (days), for example `30`, `30s` or `5m`. The API stores the value in seconds. Default is `1` (one second).",
 						},
 						"max_fails": {
 							Type:        schema.TypeInt,
 							Optional:    true,
 							Default:     100,
-							Description: "The number of unsuccessful attempts to communicate with the server that should happen in the duration set by \"Fail timeout\" to consider the server unavailable. Also the server is considered unavailable for the duration set by \"Fail timeout\". By default, the number of unsuccessful attempts is set to 1. Setting the value to zero disables the accounting of attempts. What is considered an unsuccessful attempt is defined by the \"Next upstream error handling\".",
+							Description: "The number of unsuccessful attempts to communicate with the server that should happen in the duration set by \"Fail timeout\" to consider the server unavailable. Also the server is considered unavailable for the duration set by \"Fail timeout\". Default is `100`. Setting the value to zero disables the accounting of attempts. What is considered an unsuccessful attempt is defined by the \"Next upstream error handling\".",
 						},
 						"weight": {
 							Type:        schema.TypeInt,
@@ -264,6 +265,50 @@ func resourceMyrasecDNSRecord() *schema.Resource {
 			customdiff.ComputedIf("alternative_cname_dnssec", nameChanged),
 		),
 	}
+}
+
+// failTimeoutPattern is the form the API accepts for the fail timeout of the upstream options
+var failTimeoutPattern = regexp.MustCompile(`^(\d+)([smhd])?$`)
+
+// failTimeoutSeconds returns the seconds the API stores for a fail timeout: the number,
+// multiplied by its unit. A number without a unit counts seconds. ok is false for a value
+// that does not have this form or is too large for the API to store.
+func failTimeoutSeconds(value string) (seconds int, ok bool) {
+	match := failTimeoutPattern.FindStringSubmatch(value)
+	if match == nil {
+		return 0, false
+	}
+
+	number, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0, false
+	}
+
+	factor := 1
+	switch match[2] {
+	case "m":
+		factor = 60
+	case "h":
+		factor = 3600
+	case "d":
+		factor = 86400
+	}
+
+	// The API stores the seconds as a 32 bit integer. A larger duration is refused there and
+	// must not wrap around into one that equals a stored value.
+	if number > math.MaxInt32/factor {
+		return 0, false
+	}
+	return number * factor, true
+}
+
+// suppressEqualFailTimeout drops the planned change between two fail timeouts of the same
+// duration. The API answers with the seconds, whatever unit the value was sent with.
+func suppressEqualFailTimeout(k string, old string, new string, d *schema.ResourceData) bool {
+	oldSeconds, oldOK := failTimeoutSeconds(old)
+	newSeconds, newOK := failTimeoutSeconds(new)
+
+	return oldOK && newOK && oldSeconds == newSeconds
 }
 
 // proxiedRecordTypes are the record types the active and the paused flag have an effect for.
@@ -419,8 +464,17 @@ func resourceMyrasecDNSRecordCreate(ctx context.Context, d *schema.ResourceData,
 		return diags
 	}
 
+	if resp.ID <= 0 {
+		return diag.Errorf("API returned a DNS record without a positive ID")
+	}
+
 	d.SetId(fmt.Sprintf("%d", resp.ID))
-	return resourceMyrasecDNSRecordRead(ctx, d, meta)
+	diags = resourceMyrasecDNSRecordRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("created DNS record %d could not be found during read-back", resp.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecDNSRecordRead ...
@@ -546,16 +600,6 @@ func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData,
 
 	log.Printf("[INFO] Deleting DNS record: %v", recordID)
 
-	record, err := buildDNSRecord(d)
-	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error building DNS record",
-			Detail:   formatError(err),
-		})
-		return diags
-	}
-
 	name, ok := d.GetOk("domain_name")
 	if !ok {
 		diags = append(diags, diag.Diagnostic{
@@ -573,8 +617,12 @@ func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData,
 		return domainDiag
 	}
 
-	_, err = client.DeleteDNSRecord(record, domainID)
+	// The API takes the record from the route and reads nothing of the request body.
+	_, err = client.DeleteDNSRecord(&myrasec.DNSRecord{ID: recordID}, domainID)
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting DNS record",
@@ -758,8 +806,8 @@ func setDNSRecordData(d *schema.ResourceData, record *myrasec.DNSRecord, domainN
 	d.Set("enabled", record.Enabled)
 	d.Set("priority", record.Priority)
 	d.Set("port", record.Port)
-	d.Set("created", record.Created.Format(time.RFC3339))
-	d.Set("modified", record.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(record.Created))
+	d.Set("modified", formatDateTime(record.Modified))
 	d.Set("comment", record.Comment)
 	d.Set("weight", record.Weight)
 	d.Set("caa_tag", record.CAATag)
@@ -774,8 +822,8 @@ func setDNSRecordData(d *schema.ResourceData, record *myrasec.DNSRecord, domainN
 		d.Set("upstream_options", []map[string]any{
 			{
 				"upstream_id":  record.UpstreamOptions.ID,
-				"created":      record.UpstreamOptions.Created.Format(time.RFC3339),
-				"modified":     record.UpstreamOptions.Modified.Format(time.RFC3339),
+				"created":      formatDateTime(record.UpstreamOptions.Created),
+				"modified":     formatDateTime(record.UpstreamOptions.Modified),
 				"backup":       record.UpstreamOptions.Backup,
 				"down":         record.UpstreamOptions.Down,
 				"fail_timeout": record.UpstreamOptions.FailTimeout,
