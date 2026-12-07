@@ -72,11 +72,12 @@ func TestFeatureSettingsCSPNoncePSKVectors(t *testing.T) {
 				t.Errorf("%s: invalid placeholder (%s) accepted", v.name, vector.Reason)
 				continue
 			}
+			inner := strings.Trim(vector.Value, "!")
 			for _, message := range messages {
 				if !strings.Contains(message, "csp_nonce_psk") {
 					t.Errorf("%s: the error for an invalid placeholder (%s) does not name the attribute: %s", v.name, vector.Reason, message)
 				}
-				if len(vector.Value) >= 8 && strings.Contains(message, vector.Value) {
+				if strings.Contains(message, vector.Value) || (len(inner) >= 8 && strings.Contains(message, inner)) {
 					t.Errorf("%s: the error for an invalid placeholder (%s) contains the value", v.name, vector.Reason)
 				}
 			}
