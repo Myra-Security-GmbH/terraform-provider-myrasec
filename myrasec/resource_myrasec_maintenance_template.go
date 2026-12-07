@@ -164,7 +164,7 @@ func resourceMyrasecMaintenanceTemplateRead(ctx context.Context, d *schema.Resou
 
 	if template == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setMaintenanceTemplateData(d, template, domainID)
@@ -348,17 +348,21 @@ func findMaintenanceTemplate(maintenanceTemplateID int, meta any, domainID int) 
 		return client.ListMaintenanceTemplates(domainID, params)
 	}, func(row myrasec.MaintenanceTemplate) bool { return row.ID == maintenanceTemplateID })
 	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error loading maintenance template",
-			Detail:   formatError(err),
-		})
-		return nil, diags
+		// A domain that no longer exists answers its list with "does not exist". The
+		// template is gone with it and is reported like one the list does not hold. Every
+		// other error stays an error.
+		return nil, lookupDiagnostics("maintenance template", maintenanceTemplateID, err)
 	}
 
 	if found != nil {
 		return found, diags
 	}
+
+	diags = append(diags, diag.Diagnostic{
+		Severity: diag.Warning,
+		Summary:  "Unable to find maintenance template",
+		Detail:   fmt.Sprintf("Unable to find maintenance template with ID = [%d]", maintenanceTemplateID),
+	})
 	return nil, diags
 }
 

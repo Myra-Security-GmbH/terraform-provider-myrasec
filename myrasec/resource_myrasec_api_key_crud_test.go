@@ -13,6 +13,7 @@ import (
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -136,7 +137,8 @@ func TestApiKeyCreate(t *testing.T) {
 
 // TestApiKeyRead pins the refresh. The key is looked up in the list of the keys of the user.
 // The list holds no secret, so the stored one stays. A key that is not listed is dropped
-// from the state, an API error keeps the state and fails the run.
+// from the state with a warning, like a key the API answers "does not exist" for. Every
+// other API error keeps the state and fails the run.
 func TestApiKeyRead(t *testing.T) {
 	t.Parallel()
 
@@ -206,28 +208,18 @@ func TestApiKeyRead(t *testing.T) {
 		_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyList: lifecycleData(other)})
 
 		state, diags := resourceMyrasecApiKey().RefreshWithoutUpgrade(context.Background(), stale(), client)
-		if diags.HasError() || state != nil {
-			t.Fatalf("missing API key was not dropped: state=%v diags=%v", state, diags)
+		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find API key" || state != nil {
+			t.Fatalf("missing API key was not dropped with a warning: state=%v diags=%v", state, diags)
 		}
 	})
 
-	for _, tc := range readErrorCases {
-		// The answers that stand for a missing object are not asserted: the read reports an
-		// error for them today.
-		if tc.removed {
-			continue
-		}
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyList: lifecycleRefusal(tc.status, tc.message)})
-
-			state, diags := resourceMyrasecApiKey().RefreshWithoutUpgrade(context.Background(), stale(), client)
-			lifecycleWantError(t, diags, "Error loading API keys", wantErrorDetail(tc.status, tc.message))
-			if want := stale(); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
-				t.Errorf("state after the API error = %v, want the unchanged %v", state, want.Attributes)
-			}
-		})
-	}
+	// The client asks for the user of the credentials and then for the keys of that user.
+	lifecycleGoneRead(t, resourceMyrasecApiKey, apiKeyClient, stale, func() map[string]lifecycleAnswer {
+		return map[string]lifecycleAnswer{apiKeyList: lifecycleData(apiKeyJSON(nil))}
+	},
+		lifecycleReadRequest{name: "user", route: apiKeyUser, summary: "Error loading API keys"},
+		lifecycleReadRequest{name: "list", route: apiKeyList, summary: "Error loading API keys"},
+	)
 
 	t.Run("ID is not a number", func(t *testing.T) {
 		t.Parallel()
@@ -364,6 +356,25 @@ func TestApiKeyDelete(t *testing.T) {
 		})
 	}
 
+	// A key the API no longer holds counts as deleted. The client asks for the user of the
+	// credentials before it deletes, so either request can get that answer.
+	for request, route := range map[string]string{"user": apiKeyUser, "delete": apiKeyDelete} {
+		for _, tc := range readErrorCases {
+			if !tc.removed {
+				continue
+			}
+			t.Run("the key is gone already/"+request+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				_, client := apiKeyClient(t, map[string]lifecycleAnswer{apiKeyDelete: lifecycleData(), route: lifecycleRefusal(tc.status, tc.message)})
+
+				state, diags := lifecycleApply(t, resourceMyrasecApiKey(), client, apiKeyState(nil), nil)
+				if len(diags) != 0 || state != nil {
+					t.Fatalf("the destroy of a missing API key failed: state=%v diags=%v", state, diags)
+				}
+			})
+		}
+	}
+
 	for _, tc := range []apiErrorCase{
 		{name: "forbidden", status: http.StatusForbidden, message: "delete denied"},
 		{name: "forbidden without body", status: http.StatusForbidden},
@@ -443,6 +454,7 @@ func TestApiKeyImport(t *testing.T) {
 		want    string
 	}{
 		{name: "no key with the ID", answers: map[string]lifecycleAnswer{apiKeyList: lifecycleData(other)}, want: "unable to find API key with ID = [7]"},
+		{name: "the list does not exist", answers: map[string]lifecycleAnswer{apiKeyList: lifecycleGone}, want: "unable to find API key with ID = [7]"},
 		{name: "the list is refused", answers: map[string]lifecycleAnswer{apiKeyList: lifecycleRefusal(http.StatusForbidden, "list denied")}, want: "list denied"},
 		{name: "the user is not readable", answers: map[string]lifecycleAnswer{apiKeyUser: lifecycleRefusal(http.StatusUnauthorized, "invalid credentials")}, want: "invalid credentials"},
 	} {

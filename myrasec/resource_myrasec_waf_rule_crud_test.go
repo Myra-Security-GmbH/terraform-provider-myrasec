@@ -15,6 +15,7 @@ import (
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -562,21 +563,28 @@ func TestWAFRuleCreate(t *testing.T) {
 
 	// A create that ends without a state and without an error would let the next apply
 	// create the rule a second time.
-	t.Run("the new rule is not listed", func(t *testing.T) {
-		t.Parallel()
-		_, client := wafRuleClient(t, map[string]lifecycleAnswer{
-			"POST /domain/1/ALL-1/waf-rules": lifecycleData(wafRuleJSON(map[string]any{"subDomainName": "ALL-1."})),
-			wafRuleList:                      lifecycleData(other),
-		})
+	for name, listed := range map[string]lifecycleAnswer{"is not listed": lifecycleData(other), "does not exist": lifecycleGone} {
+		t.Run("the new rule "+name, func(t *testing.T) {
+			t.Parallel()
+			_, client := wafRuleClient(t, map[string]lifecycleAnswer{
+				"POST /domain/1/ALL-1/waf-rules": lifecycleData(wafRuleJSON(map[string]any{"subDomainName": "ALL-1."})),
+				wafRuleList:                      listed,
+			})
 
-		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
-		lifecycleWantError(t, diags, "created WAF rule 7 could not be found during read-back", "")
-	})
+			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
+			lifecycleWantError(t, diags, "created WAF rule 7 could not be found during read-back", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+		})
+	}
 }
 
 // TestWAFRuleRead pins what a refresh takes from the list of the rules: the conditions and
 // the actions the API holds, with the ID, the alias, the category and the phases of each
-// condition.
+// condition. A rule that is not listed is dropped from the state with a warning, like one
+// whose list the API answers "does not exist" for. Every other API error keeps the state and
+// fails the run.
 func TestWAFRuleRead(t *testing.T) {
 	t.Parallel()
 
@@ -616,6 +624,21 @@ func TestWAFRuleRead(t *testing.T) {
 			t.Errorf("state = %v, want %v", state, want.Attributes)
 		}
 	})
+
+	t.Run("drops a rule that is not listed", func(t *testing.T) {
+		t.Parallel()
+		_, client := wafRuleClient(t, map[string]lifecycleAnswer{wafRuleList: lifecycleData(wafRuleJSON(map[string]any{"id": 6}))})
+
+		state, diags := resourceMyrasecWAFRule().RefreshWithoutUpgrade(context.Background(), wafRuleState(nil, nil), client)
+		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find WAF rule" || state != nil {
+			t.Fatalf("missing rule was not dropped with a warning: state=%v diags=%v", state, diags)
+		}
+	})
+
+	// The list answers "does not exist" for a domain that is gone.
+	lifecycleGoneRead(t, resourceMyrasecWAFRule, wafRuleClient, func() *terraform.InstanceState { return wafRuleState(nil, nil) }, func() map[string]lifecycleAnswer {
+		return map[string]lifecycleAnswer{wafRuleList: lifecycleData(wafRuleJSON(nil))}
+	}, lifecycleReadRequest{name: "list", route: wafRuleList, summary: "Error loading WAF rules"})
 }
 
 // wafRuleRebuilt answers the writes and the list of an API that holds the rule 7. Like the
@@ -1419,6 +1442,11 @@ func TestWAFRuleImport(t *testing.T) {
 			name:    "the list of the rules is refused",
 			answers: wafRuleDomainLookup(map[string]lifecycleAnswer{wafRuleList: lifecycleRefusal(http.StatusForbidden, "read denied")}),
 			want:    "read denied",
+		},
+		{
+			name:    "the list of the rules does not exist",
+			answers: wafRuleDomainLookup(map[string]lifecycleAnswer{wafRuleList: lifecycleGone}),
+			want:    "unable to find WAF rule for subdomain [www.example.com] with ID = [7]",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -283,6 +283,9 @@ func resourceMyrasecWaitingRoomDelete(ctx context.Context, d *schema.ResourceDat
 	// one of them that cannot be read does not stand in the way of the destroy.
 	_, err = client.DeleteWaitingRoom(&myrasec.WaitingRoom{ID: waitingRoomID})
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting waiting room setting",

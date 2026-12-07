@@ -505,7 +505,7 @@ func resourceMyrasecWAFRuleRead(ctx context.Context, d *schema.ResourceData, met
 	}
 	if rule == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setWAFRuleData(d, rule, domainID)
@@ -756,6 +756,11 @@ func findWAFRule(wafRuleID int, meta any, subDomainName string, domainID int) (*
 		return client.ListWAFRules(domainID, params)
 	}, func(row myrasec.WAFRule) bool { return row.ID == wafRuleID })
 	if err != nil {
+		// A domain that no longer exists answers its list with "does not exist". The rule is
+		// gone with it and is reported like one the list does not hold.
+		if isNotFoundError(err) {
+			return nil, lookupDiagnostics("WAF rule", wafRuleID, err)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading WAF rules",

@@ -112,7 +112,7 @@ func resourceMyrasecApiKeyRead(ctx context.Context, d *schema.ResourceData, meta
 
 	if key == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setApiKeyData(d, key)
@@ -142,6 +142,9 @@ func resourceMyrasecApiKeyDelete(ctx context.Context, d *schema.ResourceData, me
 	// nor its secret.
 	_, err = client.DeleteApiKey(&myrasec.APIKey{ID: keyID})
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting API key",
@@ -187,6 +190,11 @@ func findApiKey(keyID int, meta any) (*myrasec.APIKey, diag.Diagnostics) {
 
 	found, err := findInPages(params, func(row myrasec.APIKey) int { return row.ID }, client.ListApiKeys, func(row myrasec.APIKey) bool { return row.ID == keyID })
 	if err != nil {
+		// The keys are listed for their user. A list the API answers with "does not exist"
+		// holds no key, the key is reported like one the list leaves out.
+		if isNotFoundError(err) {
+			return nil, lookupDiagnostics("API key", keyID, err)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading API keys",

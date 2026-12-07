@@ -149,7 +149,12 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 	}
 
 	d.SetId(fmt.Sprintf("%d", setting.ID))
-	return resourceMyrasecTagCacheSettingRead(ctx, d, meta)
+	diags = resourceMyrasecTagCacheSettingRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("existing tag cache setting %d could not be found during read-back", setting.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecTagCacheSettingRead ...
@@ -182,7 +187,7 @@ func resourceMyrasecTagCacheSettingRead(ctx context.Context, d *schema.ResourceD
 	}
 	if setting == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setTagCacheSettingData(d, setting, tagID.(int))
@@ -316,6 +321,11 @@ func findTagCacheSetting(settingID int, tagID int, meta any) (*myrasec.CacheSett
 		return client.ListTagCacheSettings(tagID, params)
 	}, func(row myrasec.CacheSetting) bool { return row.ID == settingID })
 	if err != nil {
+		// A tag that no longer exists answers its list with "does not exist". The cache
+		// setting is gone with it and is reported like one the list does not hold.
+		if isNotFoundError(err) {
+			return nil, lookupDiagnostics("tag cache setting", settingID, err)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading tag cache settings",

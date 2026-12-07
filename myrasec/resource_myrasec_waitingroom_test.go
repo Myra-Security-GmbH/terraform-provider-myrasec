@@ -545,7 +545,8 @@ func TestWaitingRoomUpdate(t *testing.T) {
 
 // TestWaitingRoomDelete pins the destroy: the delete goes to the route of the ID of the
 // waiting room. The API takes the waiting room from the route, so the destroy needs no
-// other value of the state and the body is not asserted.
+// other value of the state and the body is not asserted. A waiting room that is gone already
+// counts as deleted.
 func TestWaitingRoomDelete(t *testing.T) {
 	t.Parallel()
 
@@ -574,6 +575,21 @@ func TestWaitingRoomDelete(t *testing.T) {
 			}
 			if got, want := api.routes(), []string{"DELETE /waiting-room/7"}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range readErrorCases {
+		if !tc.removed {
+			continue
+		}
+		t.Run("the waiting room is gone already/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{"DELETE /waiting-room/7": lifecycleRefusal(tc.status, tc.message)})
+
+			state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, waitingroomState(nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing waiting room failed: state=%v diags=%v", state, diags)
 			}
 		})
 	}

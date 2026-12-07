@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -325,36 +326,69 @@ func TestTagWAFRuleCreate(t *testing.T) {
 	}
 
 	// A create that ends without a state and without an error would let the next apply
-	// create the rule a second time.
-	t.Run("the new rule is not listed", func(t *testing.T) {
-		t.Parallel()
-		_, client := lifecycleClient(t, tagWAFRuleAnswers(map[string]lifecycleAnswer{
-			tagWAFRuleCreate: lifecycleData(tagWAFRuleJSON(nil)),
-			tagWAFRuleList:   lifecycleData(other),
-		}))
+	// create the rule a second time. The read after the create asks for the tag and for its
+	// rules.
+	for name, answers := range map[string]map[string]lifecycleAnswer{
+		"is not listed":             {tagWAFRuleList: lifecycleData(other)},
+		"is in a list that is gone": {tagWAFRuleList: lifecycleGone},
+		// The create reads the tag first and finds it, the read after it does not.
+		"belongs to a tag that is gone": {tagWAFRuleTag: lifecycleInTurn(tagWAFRuleAnswers(map[string]lifecycleAnswer{})[tagWAFRuleTag], lifecycleGone)},
+	} {
+		t.Run("the new rule "+name, func(t *testing.T) {
+			t.Parallel()
+			answers[tagWAFRuleCreate] = lifecycleData(tagWAFRuleJSON(nil))
+			_, client := lifecycleClient(t, tagWAFRuleAnswers(answers))
 
-		_, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
-		lifecycleWantError(t, diags, "created WAF rule 7 could not be found during read-back", "")
-	})
+			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
+			lifecycleWantError(t, diags, "created WAF rule 7 could not be found during read-back", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+		})
+	}
 }
 
-// TestTagWAFRuleRead pins that a refresh copes with a rule the API lists without dates.
+// TestTagWAFRuleRead pins the refresh: it copes with a rule the API lists without dates. A
+// rule that is not listed is dropped from the state with a warning, like one the API answers
+// "does not exist" for. Every other API error keeps the state and fails the run.
 func TestTagWAFRuleRead(t *testing.T) {
 	t.Parallel()
 
-	rule := tagWAFRuleJSON(nil)
-	for _, date := range []string{"created", "modified", "expireDate"} {
-		delete(rule, date)
-	}
-	_, client := lifecycleClient(t, tagWAFRuleAnswers(map[string]lifecycleAnswer{tagWAFRuleList: lifecycleData(rule)}))
+	t.Run("reads a rule without dates", func(t *testing.T) {
+		t.Parallel()
+		rule := tagWAFRuleJSON(nil)
+		for _, date := range []string{"created", "modified", "expireDate"} {
+			delete(rule, date)
+		}
+		_, client := lifecycleClient(t, tagWAFRuleAnswers(map[string]lifecycleAnswer{tagWAFRuleList: lifecycleData(rule)}))
 
-	state, diags := resourceMyrasecTagWAFRule().RefreshWithoutUpgrade(context.Background(), tagWAFRuleState(nil, nil), client)
-	if len(diags) != 0 {
-		t.Fatalf("diagnostics = %v, want none", diags)
-	}
-	if want := tagWAFRuleState(map[string]string{"created": "", "modified": "", "expire_date": ""}, nil); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
-		t.Errorf("state = %v, want %v", state, want.Attributes)
-	}
+		state, diags := resourceMyrasecTagWAFRule().RefreshWithoutUpgrade(context.Background(), tagWAFRuleState(nil, nil), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := tagWAFRuleState(map[string]string{"created": "", "modified": "", "expire_date": ""}, nil); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
+
+	t.Run("drops a rule that is not listed", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleClient(t, tagWAFRuleAnswers(map[string]lifecycleAnswer{tagWAFRuleList: lifecycleData(tagWAFRuleJSON(map[string]any{"id": 6}))}))
+
+		state, diags := resourceMyrasecTagWAFRule().RefreshWithoutUpgrade(context.Background(), tagWAFRuleState(nil, nil), client)
+		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find tag WAF rule" || state != nil {
+			t.Fatalf("missing rule was not dropped with a warning: state=%v diags=%v", state, diags)
+		}
+	})
+
+	// The read asks for the tag and then for its rules. Either answers "does not exist" for
+	// a tag that is gone.
+	lifecycleGoneRead(t, resourceMyrasecTagWAFRule, lifecycleClient, func() *terraform.InstanceState { return tagWAFRuleState(nil, nil) }, func() map[string]lifecycleAnswer {
+		return tagWAFRuleAnswers(map[string]lifecycleAnswer{tagWAFRuleList: lifecycleData(tagWAFRuleJSON(nil))})
+	},
+		lifecycleReadRequest{name: "tag", route: tagWAFRuleTag, summary: "Error loading tag"},
+		lifecycleReadRequest{name: "list", route: tagWAFRuleList, summary: "Error loading tag WAF rules"},
+	)
 }
 
 // TestTagWAFRuleConditionForm pins that the plan of a rule of a tag takes the form in which
@@ -819,16 +853,26 @@ func TestTagWAFRuleImport(t *testing.T) {
 		})
 	}
 
-	t.Run("the list of the rules is refused", func(t *testing.T) {
-		t.Parallel()
-		_, states, err := run(t, "3:7", tagWAFRuleAnswers(map[string]lifecycleAnswer{tagWAFRuleList: lifecycleRefusal(http.StatusForbidden, "read denied")}))
-		if err == nil || !strings.Contains(err.Error(), "read denied") {
-			t.Errorf("error = %v, want one that holds %q", err, "read denied")
-		}
-		if len(states) != 0 {
-			t.Errorf("imported = %v with the error, want nothing", states)
-		}
-	})
+	for _, tc := range []struct {
+		name    string
+		answers map[string]lifecycleAnswer
+		want    string
+	}{
+		{name: "the list of the rules is refused", answers: map[string]lifecycleAnswer{tagWAFRuleList: lifecycleRefusal(http.StatusForbidden, "read denied")}, want: "read denied"},
+		{name: "the list of the rules does not exist", answers: map[string]lifecycleAnswer{tagWAFRuleList: lifecycleGone}, want: "the imported resource does not exist"},
+		{name: "the tag does not exist", answers: map[string]lifecycleAnswer{tagWAFRuleTag: lifecycleGone}, want: "the imported resource does not exist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, states, err := run(t, "3:7", tagWAFRuleAnswers(tc.answers))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want one that holds %q", err, tc.want)
+			}
+			if len(states) != 0 {
+				t.Errorf("imported = %v with the error, want nothing", states)
+			}
+		})
+	}
 }
 
 // TestTagWAFRulePlanValidation pins that the plan of a rule of a tag checks its actions and

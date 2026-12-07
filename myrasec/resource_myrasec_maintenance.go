@@ -198,7 +198,12 @@ func resourceMyrasecMaintenanceCreate(ctx context.Context, d *schema.ResourceDat
 	}
 	d.SetId(fmt.Sprintf("%d", resp.ID))
 
-	return resourceMyrasecMaintenanceRead(ctx, d, meta)
+	diags = resourceMyrasecMaintenanceRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("created maintenance %d could not be found during read-back", resp.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecMaintenanceRead
@@ -227,7 +232,7 @@ func resourceMyrasecMaintenanceRead(ctx context.Context, d *schema.ResourceData,
 
 	if maintenance == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setMaintenanceData(d, maintenance, domainID)
@@ -442,12 +447,10 @@ func findMaintenance(maintenanceID int, meta any, subDomainName string, domainID
 		return client.ListMaintenances(domainID, subDomainName, params)
 	}, func(row myrasec.Maintenance) bool { return row.ID == maintenanceID })
 	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error loading maintenance",
-			Detail:   formatError(err),
-		})
-		return nil, diags
+		// A subdomain or a domain that no longer exists answers its list with "does not
+		// exist". The maintenance is gone with it and is reported like one the list does not
+		// hold. Every other error stays an error.
+		return nil, lookupDiagnostics("maintenance", maintenanceID, err)
 	}
 
 	if found != nil {

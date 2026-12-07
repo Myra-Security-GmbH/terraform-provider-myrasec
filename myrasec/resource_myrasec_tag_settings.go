@@ -566,7 +566,19 @@ func resourceMyrasecTagSettingsCreate(ctx context.Context, d *schema.ResourceDat
 
 	d.SetId(strconv.FormatInt(time.Now().Unix(), 10))
 
-	return resourceMyrasecTagSettingsRead(ctx, d, meta)
+	return readTagSettingsBack(ctx, d, meta, tag.ID)
+}
+
+// readTagSettingsBack reads the settings of a tag after they were written. A read that
+// drops the resource is an error here: the apply would otherwise end without the settings in
+// the state and without a word about it.
+func readTagSettingsBack(ctx context.Context, d *schema.ResourceData, meta any, tagID int) diag.Diagnostics {
+	diags := resourceMyrasecTagSettingsRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("settings of tag %d could not be found during read-back", tagID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecTagSettingsImport takes the tag from the import ID. The read only knows the
@@ -591,6 +603,11 @@ func resourceMyrasecTagSettingsRead(ctx context.Context, d *schema.ResourceData,
 	tagId := d.Get("tag_id")
 	settings, err := client.ListTagSettingsMap(tagId.(int))
 	if err != nil {
+		// The settings are gone with their tag.
+		if isNotFoundError(err) {
+			d.SetId("")
+			return lookupDiagnostics("tag", tagId.(int), err)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error fetching tag settings",
@@ -661,7 +678,7 @@ func resourceMyrasecTagSettingsUpdate(ctx context.Context, d *schema.ResourceDat
 
 	d.SetId(strconv.FormatInt(time.Now().Unix(), 10))
 
-	return resourceMyrasecTagSettingsRead(ctx, d, meta)
+	return readTagSettingsBack(ctx, d, meta, tag.ID)
 }
 
 // resourceMyrasecTagSettingsDelete
@@ -684,9 +701,14 @@ func resourceMyrasecTagSettingsDelete(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
+	// Settings whose tag no longer exists have nothing left to reset. The tag can be gone
+	// before it is read and before the reset reaches it.
 	tagID := d.Get("tag_id").(int)
 	tag, err := client.GetTag(tagID)
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error fetching tag for given ID",
@@ -697,6 +719,9 @@ func resourceMyrasecTagSettingsDelete(ctx context.Context, d *schema.ResourceDat
 
 	_, err = client.UpdateTagSettingsPartial(settings, tag.ID)
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting tag settings",

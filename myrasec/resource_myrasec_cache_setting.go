@@ -158,7 +158,12 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 	}
 
 	d.SetId(fmt.Sprintf("%d", setting.ID))
-	return resourceMyrasecCacheSettingRead(ctx, d, meta)
+	diags = resourceMyrasecCacheSettingRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("existing cache setting %d could not be found during read-back", setting.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecCacheSettingRead ...
@@ -189,7 +194,7 @@ func resourceMyrasecCacheSettingRead(ctx context.Context, d *schema.ResourceData
 
 	if setting == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setCacheSettingData(d, setting, subDomainName, domainID)
@@ -365,6 +370,12 @@ func findCacheSetting(settingID int, meta any, subDomainName string, domainID in
 		return client.ListCacheSettings(domainID, subDomainName, params)
 	}, func(row myrasec.CacheSetting) bool { return row.ID == settingID })
 	if err != nil {
+		// A subdomain or a domain that no longer exists answers its list with "does not
+		// exist". The cache setting is gone with it and is reported like one the list does
+		// not hold.
+		if isNotFoundError(err) {
+			return nil, lookupDiagnostics("cache setting", settingID, err)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading cache settings",

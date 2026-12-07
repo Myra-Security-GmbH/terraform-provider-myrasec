@@ -297,7 +297,7 @@ func resourceMyrasecTagWAFRuleRead(ctx context.Context, d *schema.ResourceData, 
 	}
 	if rule == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setTagWAFRuleData(d, rule)
@@ -506,6 +506,11 @@ func findTagWAFRule(wafRuleID int, tagID int, meta any) (*myrasec.TagWAFRule, di
 		return client.ListTagWAFRules(tag.ID, params)
 	}, func(row myrasec.TagWAFRule) bool { return row.ID == wafRuleID })
 	if err != nil {
+		// The tag was deleted after it was read: its list answers with "does not exist". The
+		// rule is gone with it and is reported like one the list does not hold.
+		if isNotFoundError(err) {
+			return nil, lookupDiagnostics("tag WAF rule", wafRuleID, err)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading tag WAF rules",

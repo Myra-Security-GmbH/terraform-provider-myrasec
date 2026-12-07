@@ -629,7 +629,19 @@ func resourceMyrasecSettingsCreate(ctx context.Context, d *schema.ResourceData, 
 
 	d.SetId(strconv.FormatInt(time.Now().Unix(), 10))
 
-	return resourceMyrasecSettingsRead(ctx, d, meta)
+	return readSettingsBack(ctx, d, meta, subDomainName)
+}
+
+// readSettingsBack reads the settings after they were written. A read that drops the
+// resource is an error here: the apply would otherwise end without the settings in the state
+// and without a word about it.
+func readSettingsBack(ctx context.Context, d *schema.ResourceData, meta any, subDomainName string) diag.Diagnostics {
+	diags := resourceMyrasecSettingsRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		return diag.Errorf("settings of subdomain [%s] could not be found during read-back", subDomainName)
+	}
+
+	return diags
 }
 
 // resourceMyrasecSettingsRead ...
@@ -663,6 +675,15 @@ func resourceMyrasecSettingsRead(ctx context.Context, d *schema.ResourceData, me
 
 	settings, err := client.ListSettingsFull(domainID, subDomainName, nil)
 	if err != nil {
+		// The settings are gone with their subdomain or its domain.
+		if isNotFoundError(err) {
+			d.SetId("")
+			return diag.Diagnostics{{
+				Severity: diag.Warning,
+				Summary:  "Unable to find settings",
+				Detail:   fmt.Sprintf("Unable to find the settings of subdomain [%s]", subDomainName),
+			}}
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error fetching settings",
@@ -726,7 +747,7 @@ func resourceMyrasecSettingsUpdate(ctx context.Context, d *schema.ResourceData, 
 
 	d.SetId(strconv.FormatInt(time.Now().Unix(), 10))
 
-	return resourceMyrasecSettingsRead(ctx, d, meta)
+	return readSettingsBack(ctx, d, meta, subDomainName)
 }
 
 // resourceMyrasecSettingsDelete restores the default setting values
@@ -756,6 +777,10 @@ func resourceMyrasecSettingsDelete(ctx context.Context, d *schema.ResourceData, 
 
 	_, err = client.UpdateSettingsPartial(settings, domainID, subDomainName)
 	if err != nil {
+		// Settings whose subdomain or domain no longer exists have nothing left to reset.
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting settings",

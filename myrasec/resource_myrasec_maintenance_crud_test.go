@@ -5,8 +5,11 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -213,6 +216,74 @@ func TestMaintenanceReadDates(t *testing.T) {
 			}
 			if want := maintenanceDeleteState(tc.want); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
 				t.Errorf("state = %v, want %v", state, want.Attributes)
+			}
+		})
+	}
+}
+
+// TestMaintenanceRead pins the refresh of a maintenance the API does not find. A maintenance
+// that is not listed is dropped from the state with a warning, like one whose list the API
+// answers "does not exist" for. Every other API error keeps the state and fails the run.
+func TestMaintenanceRead(t *testing.T) {
+	t.Parallel()
+
+	state := func() *terraform.InstanceState { return maintenanceDeleteState(nil) }
+
+	t.Run("drops a maintenance that is not listed", func(t *testing.T) {
+		t.Parallel()
+		other := maintenanceDeleteJSON()
+		other["id"] = 6
+		_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{maintenanceDeleteList: lifecycleData(other)})
+
+		refreshed, diags := resourceMyrasecMaintenance().RefreshWithoutUpgrade(context.Background(), state(), client)
+		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find maintenance" || refreshed != nil {
+			t.Fatalf("missing maintenance was not dropped with a warning: state=%v diags=%v", refreshed, diags)
+		}
+	})
+
+	// The list answers "does not exist" for a subdomain or a domain that is gone.
+	lifecycleGoneRead(t, resourceMyrasecMaintenance, lifecycleLookupClient, state, func() map[string]lifecycleAnswer {
+		return map[string]lifecycleAnswer{maintenanceDeleteList: lifecycleData(maintenanceDeleteJSON())}
+	}, lifecycleReadRequest{name: "list", route: maintenanceDeleteList, summary: "Error loading maintenance"})
+}
+
+// TestMaintenanceMissingAfterCreateAndAtImport pins the two places where a maintenance the
+// read does not find is an error. A create that ended without a state and without an error
+// would let the next apply create the maintenance a second time. An import has nothing to
+// take over.
+func TestMaintenanceMissingAfterCreateAndAtImport(t *testing.T) {
+	t.Parallel()
+
+	other := maintenanceDeleteJSON()
+	other["id"] = 6
+
+	for name, listed := range map[string]lifecycleAnswer{"is not listed": lifecycleData(other), "does not exist": lifecycleGone} {
+		t.Run("the new maintenance "+name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+				"POST /domain/1/www.example.com/maintenances": lifecycleData(maintenanceDeleteJSON()),
+				maintenanceDeleteList:                         listed,
+			})
+
+			config := maintenanceConfig("<html><body>Back soon</body></html>", time.Now().Add(2*time.Hour))
+			created, diags := lifecycleApply(t, resourceMyrasecMaintenance(), client, nil, config)
+			lifecycleWantError(t, diags, "created maintenance 7 could not be found during read-back", "")
+			if created != nil {
+				t.Errorf("state = %v, want none", created)
+			}
+		})
+
+		t.Run("the imported maintenance "+name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{maintenanceDeleteList: listed})
+
+			const want = "unable to find maintenance for subdomain [www.example.com] with ID = [7]"
+			states, err := lifecycleImport(t, resourceMyrasecMaintenance(), client, "www.example.com:7")
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %v, want one that holds %q", err, want)
+			}
+			if len(states) != 0 {
+				t.Errorf("imported = %v with the error, want nothing", states)
 			}
 		})
 	}
