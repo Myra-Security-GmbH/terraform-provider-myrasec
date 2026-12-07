@@ -52,10 +52,16 @@ The following arguments are supported:
 * `sync` (Optional) Whether the rule is synchronized to the edge nodes. Default `false`.
 * `process_next` (Optional) After a rule has been applied, the rule chain will be executed as determined. Default `false`.
 * `enabled` Define wether this rule is enabled or not. (Optional) Default `true`.
-* `conditions` (Optional) All conditions of a rule have to be true for a rule to be executed. See below for argument reference.
+* `conditions` (Optional) All conditions of a rule have to be true for a rule to be executed. A configuration with `conditions` blocks sets the conditions of the rule. A configuration without a `conditions` block keeps the conditions the API holds for the rule as long as the rule is updated in place, see the notes below. See below for argument reference.
 * `actions` (**Required**) Refers to actions that are executed when all conditions of a rule are true. See below for argument reference.
 
 ### WAF rule conditions arguments
+**NOTE** From version 1.75.0 until the version that brings this note the provider did not read the conditions of a rule into the state. The first refresh after the upgrade writes the conditions the API holds into the state of every `myrasec_waf_rule`. For a configuration with `conditions` blocks, conditions that were changed outside Terraform are then planned back to the configuration: check the plan before the first apply. A configuration without a `conditions` block keeps the conditions of the API and plans no change for them.
+
+**NOTE** A configuration without a `conditions` block only keeps the conditions as long as the rule is updated in place. Every replacement of such a rule (`terraform apply -replace`, a tainted rule, `create_before_destroy`) creates the new rule from the configuration alone, that is without conditions. The plan does not show that. Write the conditions into the configuration before a rule is replaced. The provider refuses the one replacement it can see, a changed `subdomain_name` of a rule with conditions whose configuration has no `conditions` block.
+
+**NOTE** Removing every `conditions` block from a configuration does not remove the conditions of the rule, the rule keeps the ones the API holds. To get a rule without conditions, replace it with the blocks removed (`terraform apply -replace=myrasec_waf_rule.waf`), which creates the new rule without conditions as described above. The other way is to remove the conditions outside Terraform and let the next refresh take that over.
+
 * `conditions.condition_id` (*Computed*) ID of the WAF rule condition.
 * `conditions.name` (**Required**)
 * `conditions.matching_type` (**Required**)  

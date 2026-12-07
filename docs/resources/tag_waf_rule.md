@@ -41,7 +41,7 @@ The following arguments are supported:
 * `uuid` (*Computed*) UUID of the rule, assigned by the API.
 * `created` (*Computed*) Date of creation.
 * `modified` (*Computed*) Date of last modification.
-* `rule_type` (*Computed*) The type of the rule.
+* `rule_type` (*Computed*) The type of the rule, `tag` for the rule of a tag.
 * `tag_id` (**Required**) The tag ID for the rule.
 * `name` (**Required**) The rule name identifies each rule.
 * `direction` (**Required**) Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response). Valid values are `in` for request or `out` for response.
