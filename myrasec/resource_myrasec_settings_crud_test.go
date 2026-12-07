@@ -71,7 +71,8 @@ func TestSettingsRead(t *testing.T) {
 
 // TestSettingsDelete pins the destroy of settings whose subdomain or domain is gone: there
 // is nothing left to reset, so the API answering "does not exist" to the reset counts as
-// done. Every other refusal is reported and keeps the state.
+// done. Every other refusal is reported and keeps the state. The reset is repeated after a
+// server error, that case takes the real waits between the attempts.
 func TestSettingsDelete(t *testing.T) {
 	t.Parallel()
 
@@ -81,7 +82,7 @@ func TestSettingsDelete(t *testing.T) {
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{settingsCrudWrite: lifecycleRefusal(tc.status, tc.message)})
 
 			state, diags := lifecycleApply(t, resourceMyrasecSettings(), client, settingsCrudState(), nil)
-			if got, want := api.routes(), []string{settingsCrudWrite}; !slices.Equal(got, want) {
+			if got, want := api.routes(), settingsWriteRequests(settingsCrudWrite, tc.status); !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
 			}
 			if tc.removed {

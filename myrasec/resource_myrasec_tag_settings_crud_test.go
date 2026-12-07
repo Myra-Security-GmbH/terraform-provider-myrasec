@@ -80,7 +80,8 @@ func TestTagSettingsRead(t *testing.T) {
 // TestTagSettingsDelete pins the destroy of settings whose tag is gone. The destroy reads
 // the tag and then resets its settings. The API answering "does not exist" to either request
 // counts as done: there is nothing left to reset. Every other refusal is reported and keeps
-// the state.
+// the state. The reset is repeated after a server error, that case takes the real waits
+// between the attempts.
 func TestTagSettingsDelete(t *testing.T) {
 	t.Parallel()
 
@@ -88,11 +89,15 @@ func TestTagSettingsDelete(t *testing.T) {
 		name    string
 		route   string
 		summary string
-		// requests are the requests of a destroy that fails at the request
-		requests []string
+		// requests are the requests of a destroy whose request is answered with the status
+		requests func(status int) []string
 	}{
-		{name: "tag", route: tagSettingsCrudTag, summary: "Error fetching tag for given ID", requests: []string{tagSettingsCrudTag}},
-		{name: "reset", route: tagSettingsCrudWrite, summary: "Error deleting tag settings", requests: []string{tagSettingsCrudTag, tagSettingsCrudWrite}},
+		{name: "tag", route: tagSettingsCrudTag, summary: "Error fetching tag for given ID", requests: func(int) []string {
+			return []string{tagSettingsCrudTag}
+		}},
+		{name: "reset", route: tagSettingsCrudWrite, summary: "Error deleting tag settings", requests: func(status int) []string {
+			return append([]string{tagSettingsCrudTag}, settingsWriteRequests(tagSettingsCrudWrite, status)...)
+		}},
 	} {
 		for _, tc := range readErrorCases {
 			t.Run(request.name+"/"+tc.name, func(t *testing.T) {
@@ -103,8 +108,8 @@ func TestTagSettingsDelete(t *testing.T) {
 				}))
 
 				state, diags := lifecycleApply(t, resourceMyrasecTagSettings(), client, tagSettingsCrudState(), nil)
-				if got := api.routes(); !slices.Equal(got, request.requests) {
-					t.Errorf("requests = %v, want %v", got, request.requests)
+				if got, want := api.routes(), request.requests(tc.status); !slices.Equal(got, want) {
+					t.Errorf("requests = %v, want %v", got, want)
 				}
 				if tc.removed {
 					if len(diags) != 0 || state != nil {

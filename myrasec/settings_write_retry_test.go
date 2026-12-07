@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,16 @@ func withSettingsRetryWait(t *testing.T, wait time.Duration) {
 	before := settingsWriteRetryWait
 	settingsWriteRetryWait = wait
 	t.Cleanup(func() { settingsWriteRetryWait = before })
+}
+
+// settingsWriteRequests returns the requests of a settings write that the API answers with
+// the status every time: a server error is answered with further attempts.
+func settingsWriteRequests(write string, status int) []string {
+	if status != http.StatusInternalServerError {
+		return []string{write}
+	}
+
+	return slices.Repeat([]string{write}, settingsWriteAttempts)
 }
 
 // TestRetrySettingsWrite pins which answers a settings write is repeated for: HTTP 500 only,
