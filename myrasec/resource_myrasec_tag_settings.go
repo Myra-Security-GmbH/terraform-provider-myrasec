@@ -554,7 +554,10 @@ func resourceMyrasecTagSettingsCreate(ctx context.Context, d *schema.ResourceDat
 	}
 	resetStoredFeatureSettings(settings, settingsLevel(current, "settings"))
 
-	_, err = client.UpdateTagSettingsPartial(settings, tag.ID)
+	err = retrySettingsWrite(ctx, fmt.Sprintf("tag %d", tag.ID), func() error {
+		_, err := client.UpdateTagSettingsPartialContext(ctx, settings, tag.ID)
+		return err
+	})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -665,7 +668,10 @@ func resourceMyrasecTagSettingsUpdate(ctx context.Context, d *schema.ResourceDat
 	// set the tag does not store.
 	d.Partial(true)
 
-	_, err = client.UpdateTagSettingsPartial(settings, tag.ID)
+	err = retrySettingsWrite(ctx, fmt.Sprintf("tag %d", tag.ID), func() error {
+		_, err := client.UpdateTagSettingsPartialContext(ctx, settings, tag.ID)
+		return err
+	})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -717,7 +723,10 @@ func resourceMyrasecTagSettingsDelete(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
-	_, err = client.UpdateTagSettingsPartial(settings, tag.ID)
+	err = retrySettingsWrite(ctx, fmt.Sprintf("tag %d", tag.ID), func() error {
+		_, err := client.UpdateTagSettingsPartialContext(ctx, settings, tag.ID)
+		return err
+	})
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags
