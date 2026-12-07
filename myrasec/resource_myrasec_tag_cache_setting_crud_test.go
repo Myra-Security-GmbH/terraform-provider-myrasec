@@ -130,6 +130,39 @@ func TestTagCacheSettingCreate(t *testing.T) {
 			}
 		})
 	}
+
+	// A read that fails after the take-over is reported without a state as well. With an ID
+	// Terraform would keep the cache setting as tainted and the next apply would delete an
+	// object this run did not create. The text of a lost connection depends on the moment it
+	// is lost and is not compared.
+	for name, failure := range map[string]struct {
+		answer lifecycleAnswer
+		detail string
+	}{
+		"is answered with a server error": {answer: lifecycleRefusal(http.StatusInternalServerError, "server error"), detail: "server error"},
+		"loses the connection":            {answer: lifecycleLostConnection},
+	} {
+		t.Run("the read of the cache setting taken over after a refused create "+name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				create: lifecycleRefusal(http.StatusBadRequest, "create refused"),
+				// The lookup of the equal cache setting searches for its path, the read does not.
+				tagCacheSettingList: func(w http.ResponseWriter, r lifecycleRequest) {
+					if r.query.Get("search") != "" {
+						lifecycleData(tagCacheSettingJSON(nil))(w, r)
+						return
+					}
+					failure.answer(w, r)
+				},
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, nil, config)
+			lifecycleWantError(t, diags, "Error loading tag cache settings", failure.detail)
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+		})
+	}
 }
 
 // TestTagCacheSettingRead pins the refresh. The cache setting is looked up in the list of

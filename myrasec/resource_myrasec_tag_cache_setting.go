@@ -154,9 +154,14 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 
 	d.SetId(fmt.Sprintf("%d", setting.ID))
 	diags = resourceMyrasecTagCacheSettingRead(ctx, d, meta)
-	if !diags.HasError() && d.Id() == "" {
-		// The ID stays empty here: this run did not create the setting. Kept as tainted, the
-		// next apply would delete an object that is not its own.
+
+	// This run did not create the setting. A create that ends with an error keeps no ID of
+	// it: kept as tainted, the next apply would delete an object that is not its own.
+	if diags.HasError() {
+		d.SetId("")
+		return diags
+	}
+	if d.Id() == "" {
 		return diag.Errorf("existing tag cache setting %d could not be found during read-back", setting.ID)
 	}
 

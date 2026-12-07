@@ -201,18 +201,32 @@ func TestRedirectCreate(t *testing.T) {
 		}
 	})
 
-	// The state is not asserted.
-	t.Run("the read of the redirect taken over after a refused create fails", func(t *testing.T) {
-		t.Parallel()
-		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
-			create:                          lifecycleRefusal(http.StatusBadRequest, "create refused"),
-			"GET /domain/1/redirects/ALL-1": lifecycleData(redirectJSON(map[string]any{"subDomainName": "ALL-1"})),
-			single:                          lifecycleRefusal(http.StatusInternalServerError, "server error"),
-		})
+	// A read that fails after the take-over is reported without a state as well. With an ID
+	// Terraform would keep the redirect as tainted and the next apply would delete an
+	// object this run did not create. The text of a lost connection depends on the moment it
+	// is lost and is not compared.
+	for name, failure := range map[string]struct {
+		answer lifecycleAnswer
+		detail string
+	}{
+		"is answered with a server error": {answer: lifecycleRefusal(http.StatusInternalServerError, "server error"), detail: "server error"},
+		"loses the connection":            {answer: lifecycleLostConnection},
+	} {
+		t.Run("the read of the redirect taken over after a refused create "+name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				create:                          lifecycleRefusal(http.StatusBadRequest, "create refused"),
+				"GET /domain/1/redirects/ALL-1": lifecycleData(redirectJSON(map[string]any{"subDomainName": "ALL-1"})),
+				single:                          failure.answer,
+			})
 
-		_, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
-		lifecycleWantError(t, diags, "Error loading redirect", "server error")
-	})
+			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+			lifecycleWantError(t, diags, "Error loading redirect", failure.detail)
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+		})
+	}
 }
 
 // TestRedirectRead pins what a refresh takes from the API: every attribute of the redirect
