@@ -84,6 +84,16 @@ func tagState(overrides map[string]string, assignments ...map[string]any) *terra
 	return &terraform.InstanceState{ID: attributes["id"], Attributes: attributes}
 }
 
+// tagDates sets every date of a state, the ones of the tag and the ones of its assignments.
+func tagDates(state *terraform.InstanceState, date string) *terraform.InstanceState {
+	for name := range state.Attributes {
+		if name == "created" || name == "modified" || strings.HasSuffix(name, ".created") || strings.HasSuffix(name, ".modified") {
+			state.Attributes[name] = date
+		}
+	}
+	return state
+}
+
 // tagBody renders what the API reads from the body of a write: the name, the sort, the
 // comment, the flag for a tag of all organizations, the named values and for each assignment
 // the ID, the type and the name, which is the title for a domain and the subdomain in either
@@ -200,6 +210,21 @@ func TestTagCreate(t *testing.T) {
 			answer: tagAnswer(nil),
 		},
 		{
+			// The API only knows the types of an assignment in upper case and answers them
+			// that way. The plan after the create takes both for the same assignment.
+			name:   "sends the type of an assignment in upper case",
+			config: map[string]any{"name": "edge", "type": "WAF", "sort": 30, "comment": "rules of the edge"},
+			assignments: []map[string]any{
+				{"type": "subdomain", "subdomain_name": "www.example.com"},
+				{"type": "Domain", "subdomain_name": "example.com"},
+			},
+			body: map[string]any{"name": "edge", "type": "WAF", "sort": 30, "comment": "rules of the edge", "assignments": []any{
+				map[string]any{"type": "SUBDOMAIN", "subDomainName": "www.example.com"},
+				map[string]any{"type": "DOMAIN", "title": "example.com"},
+			}},
+			answer: tagAnswer(nil),
+		},
+		{
 			// Without a sort in the body the API puts the tag behind the last one.
 			name:   "leaves the sort to the API and sends no assignment",
 			config: map[string]any{"name": "edge", "type": "CACHE"},
@@ -271,6 +296,36 @@ func TestTagCreate(t *testing.T) {
 			t.Errorf("state = %v, want the tag 7", state)
 		}
 	})
+
+	// Without the ID of the new tag nothing can be read or kept, so the create fails.
+	for name, id := range map[string]int{"no ID": 0, "a negative ID": -1} {
+		t.Run("the answer to the create holds "+name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{tagCreate: lifecycleData(tagAnswer(map[string]any{"id": id}))})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTag(), client, nil, config)
+			lifecycleWantError(t, diags, "API returned a tag without a positive ID", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+			if got, want := api.routes(), []string{tagCreate}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	// A create that ends without a state and without an error would let the next apply
+	// create the tag a second time.
+	t.Run("the new tag is not found", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			tagCreate: lifecycleData(tagAnswer(nil)),
+			tagSingle: lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
+		})
+
+		_, diags := lifecycleApply(t, resourceMyrasecTag(), client, nil, config)
+		lifecycleWantError(t, diags, "created tag 7 could not be found during read-back", "")
+	})
 }
 
 // TestTagUpdate pins what an update sends besides the values of the tag: the ID and the
@@ -286,6 +341,8 @@ func TestTagUpdate(t *testing.T) {
 		name string
 		// global tells whether the tag is one of all organizations
 		global bool
+		// without is an attribute the state does not hold
+		without string
 		// assignments are the ones of the configuration
 		assignments []any
 		// sent are the assignments the API reads from the body and stored the ones it
@@ -319,6 +376,32 @@ func TestTagUpdate(t *testing.T) {
 			},
 			stored: []map[string]any{kept, removed},
 		},
+		{
+			// The API only knows the types of an assignment in upper case.
+			name: "sends the type of a new assignment in upper case",
+			assignments: []any{
+				map[string]any{"type": "subdomain", "subdomain_name": "www.example.com"},
+				map[string]any{"type": "subdomain", "subdomain_name": "shop.example.com"},
+			},
+			sent: []any{
+				map[string]any{"id": 31, "type": "SUBDOMAIN", "subDomainName": "www.example.com"},
+				map[string]any{"type": "SUBDOMAIN", "subDomainName": "shop.example.com"},
+			},
+			stored: []map[string]any{kept, added},
+		},
+		{
+			name:    "takes the ID of the resource for a state without tag_id",
+			without: "tag_id",
+			assignments: []any{
+				map[string]any{"type": "SUBDOMAIN", "subdomain_name": "www.example.com"},
+				map[string]any{"type": "DOMAIN", "subdomain_name": "example.com"},
+			},
+			sent: []any{
+				map[string]any{"id": 31, "type": "SUBDOMAIN", "subDomainName": "www.example.com"},
+				map[string]any{"id": 32, "type": "DOMAIN", "title": "example.com"},
+			},
+			stored: []map[string]any{kept, removed},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -330,7 +413,9 @@ func TestTagUpdate(t *testing.T) {
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{tagWrite: lifecycleData(changed), tagSingle: lifecycleData(changed)})
 
 			config := map[string]any{"name": "renamed", "type": "WAF", "sort": 30, "comment": "rules of the edge", "assignments": tc.assignments}
-			state, diags := lifecycleApply(t, resourceMyrasecTag(), client, tagState(map[string]string{"global": strconv.FormatBool(tc.global)}), config)
+			prior := tagState(map[string]string{"global": strconv.FormatBool(tc.global)})
+			delete(prior.Attributes, tc.without)
+			state, diags := lifecycleApply(t, resourceMyrasecTag(), client, prior, config)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -415,26 +500,57 @@ func TestTagReplace(t *testing.T) {
 	}
 }
 
-// TestTagDelete pins the destroy: the delete goes to the route of the tag. A refused delete
-// keeps the tag in the state.
+// TestTagDelete pins the destroy: the delete goes to the route of the tag, which names
+// nothing but its ID, so the destroy needs no other value of the state. A tag that is gone
+// already is deleted, every other refusal keeps the tag in the state.
 func TestTagDelete(t *testing.T) {
 	t.Parallel()
 
-	t.Run("deletes the tag by its route", func(t *testing.T) {
-		t.Parallel()
-		api, client := lifecycleClient(t, map[string]lifecycleAnswer{tagDelete: lifecycleData()})
+	for _, tc := range []struct {
+		name  string
+		state *terraform.InstanceState
+		// without is an attribute the state does not hold
+		without string
+	}{
+		{name: "deletes the tag by its route", state: tagState(nil)},
+		{name: "takes the ID of the resource for a state without tag_id", state: tagState(nil), without: "tag_id"},
+		{name: "does not need the dates of the state", state: tagDates(tagState(nil), "yesterday")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{tagDelete: lifecycleData()})
 
-		state, diags := lifecycleApply(t, resourceMyrasecTag(), client, tagState(nil), nil)
-		if len(diags) != 0 {
-			t.Fatalf("diagnostics = %v, want none", diags)
+			delete(tc.state.Attributes, tc.without)
+			state, diags := lifecycleApply(t, resourceMyrasecTag(), client, tc.state, nil)
+			if len(diags) != 0 {
+				t.Fatalf("diagnostics = %v, want none", diags)
+			}
+			if state != nil {
+				t.Errorf("state = %v after the destroy, want none", state)
+			}
+			if got, want := api.routes(), []string{tagDelete}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range readErrorCases {
+		if !tc.removed {
+			continue
 		}
-		if state != nil {
-			t.Errorf("state = %v after the destroy, want none", state)
-		}
-		if got, want := api.routes(), []string{tagDelete}; !slices.Equal(got, want) {
-			t.Errorf("requests = %v, want %v", got, want)
-		}
-	})
+		t.Run("the tag is gone already/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				tagDelete: lifecycleRefusal(tc.status, tc.message),
+				tagSingle: lifecycleRefusal(tc.status, tc.message),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTag(), client, tagState(nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing tag failed: state=%v diags=%v", state, diags)
+			}
+		})
+	}
 
 	for _, tc := range []apiErrorCase{
 		{name: "forbidden", status: http.StatusForbidden, message: "delete denied"},
@@ -459,6 +575,17 @@ func TestTagDelete(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("ID is not a number", func(t *testing.T) {
+		t.Parallel()
+		api, client := lifecycleClient(t, nil)
+
+		_, diags := lifecycleApply(t, resourceMyrasecTag(), client, tagState(map[string]string{"id": "seven"}), nil)
+		lifecycleWantError(t, diags, "Error parsing tag ID", "seven")
+		if got := api.routes(); len(got) != 0 {
+			t.Errorf("requests = %v, want none", got)
+		}
+	})
 }
 
 // TestTagImport pins the import of a tag by its ID. The ID of the import holds a name in
@@ -546,6 +673,25 @@ func TestTagRead(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("reads a tag without dates", func(t *testing.T) {
+		t.Parallel()
+		subdomain, domain := tagAssigned(31, "SUBDOMAIN", "www.example.com"), tagAssigned(32, "DOMAIN", "example.com")
+		tag := tagAnswer(map[string]any{"assignments": []any{subdomain, domain}})
+		for _, object := range []map[string]any{tag, subdomain, domain} {
+			delete(object, "created")
+			delete(object, "modified")
+		}
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagSingle: lifecycleData(tag)})
+
+		state, diags := resourceMyrasecTag().RefreshWithoutUpgrade(context.Background(), tagState(nil), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := tagDates(tagState(nil), ""); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
 
 	t.Run("ID is not a number", func(t *testing.T) {
 		t.Parallel()

@@ -34,7 +34,7 @@ The following arguments are supported:
 * `sort` order in which WAF tags are processed
 * `global` (*Computed*) Identifies global tags.
 * `comment` (Optional) A comment to describe this tag. Without the attribute the tag keeps the comment it has, an empty string removes it. Terraform shows the removal as `(known after apply)` in the plan.
-* `assignments` (**Required**) The domain/subDomain the tag is assigned to.
-* `assignments.type` (**Required**) the type of the assignment. Valid types are: `domain`, `subdomain`.
-* `assignments.title` (*Computed*) The domain name or subdomain name depending on the type.
+* `assignments` (Optional) The domain/subDomain the tag is assigned to. A tag without the block is assigned to nothing.
+* `assignments.type` (**Required**) the type of the assignment. Valid types are: `DOMAIN`, `SUBDOMAIN`. Lower case is accepted, the type is sent and stored in upper case.
+* `assignments.title` (*Computed*) The name of the domain or subdomain the API returns for the assignment. A configured value is ignored, the title is taken from `assignments.subdomain_name`.
 * `assignments.subdomain_name` (**Required**) The domain name or subdomain name depending on the type.
