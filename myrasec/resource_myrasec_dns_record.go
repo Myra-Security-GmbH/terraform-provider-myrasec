@@ -133,15 +133,9 @@ func resourceMyrasecDNSRecord() *schema.Resource {
 				Type:     schema.TypeString,
 				Required: true,
 				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
-					recordType := d.Get("record_type")
-
-					if recordType == "PTR" {
-						return myrasec.RemoveTrailingDot(old) == myrasec.RemoveTrailingDot(new)
-					} else {
-						return old == new
-					}
+					return dnsRecordValuesEqual(d.Get("record_type").(string), old, new)
 				},
-				Description: "Depends on the record type. Typically an IPv4/6 address or a domain entry.",
+				Description: "Depends on the record type. Typically an IPv4/6 address or a domain entry. The trailing dot of a host name is optional for `CNAME`, `MX`, `NS`, `SRV` and `PTR` records.",
 			},
 			"priority": {
 				Type:         schema.TypeInt,
@@ -331,6 +325,25 @@ func suppressUnlessProxiedRecordType(k string, old string, new string, d *schema
 	}
 
 	return !StringInSlice(rt.(string), proxiedRecordTypes)
+}
+
+// trailingDotRecordTypes are the record types whose value is a host name. The API decides on
+// the trailing dot of such a value itself, whether it was sent with the dot or without.
+var trailingDotRecordTypes = []string{"CNAME", "MX", "NS", "SRV", "PTR"}
+
+// dnsRecordValuesEqual reports whether two values of a record of the passed type are the
+// same value for the API. For the types listed in trailingDotRecordTypes the trailing dot
+// makes no difference. An empty value is equal to itself only: "." is a value of its own.
+func dnsRecordValuesEqual(recordType, oldValue, newValue string) bool {
+	if oldValue == newValue {
+		return true
+	}
+
+	if oldValue == "" || newValue == "" || !StringInSlice(recordType, trailingDotRecordTypes) {
+		return false
+	}
+
+	return myrasec.RemoveTrailingDot(oldValue) == myrasec.RemoveTrailingDot(newValue)
 }
 
 // dnsRecordNamesEqual reports whether two record names address the same record, ignoring case,

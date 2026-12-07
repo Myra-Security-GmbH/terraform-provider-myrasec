@@ -43,7 +43,7 @@ The following arguments are supported:
 * `domain_name` (**Required**) The Domain for the DNS record.
 * `record_type` (**Required**) A record type to identify the type of a record. Valid types are: `A`, `AAAA`, `MX`, `CNAME`, `TXT`, `NS`, `SRV`, `CAA`, `PTR` and `DS`.
 * `name` (**Required**) Subdomain name of a DNS record.
-* `value` (**Required**) Depends on the record type. Typically an IPv4/6 address or a domain entry.
+* `value` (**Required**) Depends on the record type. Typically an IPv4/6 address or a domain entry. The trailing dot of a host name is optional for `CNAME`, `MX`, `NS`, `SRV` and `PTR` records. For `CNAME`, `MX`, `NS` and `SRV` records the attribute holds the value as the API answers it, with the trailing dot. For `PTR` records it holds the value without the dot.
 * `ttl` (**Required**) Time to live.
 * `alternative_cname` (*Computed*) The alternative CNAME that points to the record.
 * `alternative_cname_dnssec` (*Computed*) The alternative CNAME in the DNSSEC-signed zone (`ax4z-s.com`) that points to the record. Empty when no signed alias exists, for example on reverse mapping domains.
