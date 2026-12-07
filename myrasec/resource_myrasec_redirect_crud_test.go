@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -105,28 +107,189 @@ func redirectBody(t *testing.T, body map[string]any) string {
 	return lifecycleText(t, read)
 }
 
+// redirectReplace replaces a redirect the way Terraform does it: the plan names the attribute
+// that forces the replacement, the old redirect is destroyed and the new one is planned and
+// created without a prior state. It returns the state of the new redirect.
+func redirectReplace(t *testing.T, p *protocolResource, state, config tftypes.Value, attribute string) tftypes.Value {
+	t.Helper()
+	none := tftypes.NewValue(p.schema.ValueType(), nil)
+
+	plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+		TypeName: p.name, PriorState: p.encode(state), ProposedNewState: p.encode(p.proposed(state, config)), Config: p.encode(config),
+	})
+	if err != nil || len(plan.Diagnostics) != 0 {
+		t.Fatalf("plan: %v, diagnostics = %v", err, plan.Diagnostics)
+	}
+	forcing := tftypes.NewAttributePath().WithAttributeName(attribute)
+	if !slices.ContainsFunc(plan.RequiresReplace, func(path *tftypes.AttributePath) bool { return path.Equal(forcing) }) {
+		t.Fatalf("plan replaces because of %v, want %s in it", plan.RequiresReplace, attribute)
+	}
+
+	destroy, err := p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+		TypeName: p.name, PriorState: p.encode(state), PlannedState: p.encode(none), Config: p.encode(none),
+	})
+	if err != nil || len(destroy.Diagnostics) != 0 {
+		t.Fatalf("destroy: %v, diagnostics = %v", err, destroy.Diagnostics)
+	}
+
+	return p.apply(none, p.plan(none, config), config)
+}
+
+// TestRedirectCreate pins what a create does with an answer it cannot keep a redirect for.
+// A general domain name stands for all subdomains of the domain whose ID it holds, so no
+// domain has to be looked up.
+func TestRedirectCreate(t *testing.T) {
+	t.Parallel()
+
+	const create, single = "POST /domain/1/redirects/ALL-1", "GET /domain/1/redirects/ALL-1/7"
+	config := redirectConfig(map[string]any{"subdomain_name": "ALL-1"})
+
+	// Without the ID of the new redirect nothing can be read or kept, so the create fails.
+	for name, id := range map[string]int{"no ID": 0, "a negative ID": -1} {
+		t.Run("the answer to the create holds "+name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{create: lifecycleData(redirectJSON(map[string]any{"id": id, "subDomainName": "ALL-1"}))})
+
+			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+			lifecycleWantError(t, diags, "API returned a redirect without a positive ID", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+			if got, want := api.routes(), []string{create}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	// A create that ends without a state and without an error would let the next apply
+	// create the redirect a second time.
+	t.Run("the new redirect is not found", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			create: lifecycleData(redirectJSON(map[string]any{"subDomainName": "ALL-1"})),
+			single: lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
+		})
+
+		_, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+		lifecycleWantError(t, diags, "created redirect 7 could not be found during read-back", "")
+	})
+}
+
 // TestRedirectRead pins what a refresh takes from the API: every attribute of the redirect
 // and its ID in redirect_id. The API does not return the expert mode, so the one of the state
 // stays.
 func TestRedirectRead(t *testing.T) {
 	t.Parallel()
 
-	// stale differs from the redirect of the API in every attribute it returns and holds no
-	// redirect_id.
-	stale := redirectState(map[string]string{
-		"source": "/stale", "destination": "/stale", "type": "redirect", "matching_type": "exact",
-		"comment": "stale", "sort": "1", "enabled": "false", "expert_mode": "true",
-		"created": "2020-01-01T00:00:00Z", "modified": "2020-01-01T00:00:00Z",
-	})
-	delete(stale.Attributes, "redirect_id")
-	_, client := lifecycleClient(t, map[string]lifecycleAnswer{redirectSingle: lifecycleData(redirectJSON(nil))})
+	t.Run("refreshes every attribute", func(t *testing.T) {
+		t.Parallel()
+		// stale differs from the redirect of the API in every attribute it returns and holds
+		// no redirect_id.
+		stale := redirectState(map[string]string{
+			"source": "/stale", "destination": "/stale", "type": "redirect", "matching_type": "exact",
+			"comment": "stale", "sort": "1", "enabled": "false", "expert_mode": "true",
+			"created": "2020-01-01T00:00:00Z", "modified": "2020-01-01T00:00:00Z",
+		})
+		delete(stale.Attributes, "redirect_id")
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{redirectSingle: lifecycleData(redirectJSON(nil))})
 
-	state, diags := resourceMyrasecRedirect().RefreshWithoutUpgrade(context.Background(), stale, client)
-	if len(diags) != 0 {
-		t.Fatalf("diagnostics = %v, want none", diags)
+		state, diags := resourceMyrasecRedirect().RefreshWithoutUpgrade(context.Background(), stale, client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := redirectState(map[string]string{"expert_mode": "true"}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
+
+	t.Run("reads a redirect without dates", func(t *testing.T) {
+		t.Parallel()
+		redirect := redirectJSON(nil)
+		delete(redirect, "created")
+		delete(redirect, "modified")
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{redirectSingle: lifecycleData(redirect)})
+
+		state, diags := resourceMyrasecRedirect().RefreshWithoutUpgrade(context.Background(), redirectState(nil), client)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if want := redirectState(map[string]string{"created": "", "modified": ""}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+			t.Errorf("state = %v, want %v", state, want.Attributes)
+		}
+	})
+}
+
+// TestRedirectSubdomainForm pins which difference between the subdomain of the state and the
+// configured one is no change. The API answers a general domain name with the plain ID of
+// the domain and another name in the case it was created with, so neither a padded ID nor
+// another case nor a trailing dot replaces the redirect. Another subdomain does.
+func TestRedirectSubdomainForm(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// stored is the subdomain of the state and configured the one of the configuration
+		stored, configured string
+		// replaced tells whether the plan replaces the redirect
+		replaced bool
+	}{
+		{name: "general domain name with a padded ID", stored: "ALL-42", configured: "ALL-0042"},
+		{name: "general domain name with a trailing dot in the state", stored: "ALL-42.", configured: "ALL-42"},
+		{name: "another case", stored: "Www.Example.com", configured: "www.example.com"},
+		{name: "trailing dot in the state", stored: "www.example.com.", configured: "www.example.com"},
+		{name: "another subdomain", stored: "www.example.com", configured: "shop.example.com", replaced: true},
+		{name: "general domain name of another domain", stored: "ALL-42", configured: "ALL-43", replaced: true},
+		{name: "general domain name of a domain whose ID starts alike", stored: "ALL-42", configured: "ALL-420", replaced: true},
+		{name: "general domain name in place of a subdomain", stored: "www.example.com", configured: "ALL-42", replaced: true},
+		{name: "general domain name with the ID 0 in place of a subdomain", stored: "www.example.com", configured: "ALL-0", replaced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			changed, replacing := lifecyclePlan(t, resourceMyrasecRedirect(), redirectState(map[string]string{"subdomain_name": tc.stored}), redirectConfig(map[string]any{"subdomain_name": tc.configured}))
+			if tc.replaced {
+				if !slices.Equal(replacing, []string{"subdomain_name"}) {
+					t.Errorf("plan changes %v and replaces because of %v, want a new redirect because of the subdomain", changed, replacing)
+				}
+				return
+			}
+			if len(changed) != 0 || len(replacing) != 0 {
+				t.Errorf("plan changes %v and replaces because of %v, want nothing", changed, replacing)
+			}
+		})
 	}
-	if want := redirectState(map[string]string{"expert_mode": "true"}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
-		t.Errorf("state = %v, want %v", state, want.Attributes)
+}
+
+// TestRedirectReplace pins that a redirect does not move to another subdomain: the API keeps
+// the subdomain of a redirect on an update, so Terraform replaces the redirect. The
+// replacement runs the way Terraform runs it by default: the old redirect is destroyed and
+// the new one is created.
+func TestRedirectReplace(t *testing.T) {
+	t.Parallel()
+
+	const create, single = "POST /domain/1/redirects/ALL-1", "GET /domain/1/redirects/ALL-1/8"
+	created := redirectJSON(map[string]any{"id": 8, "subDomainName": "ALL-1", "created": "2026-10-03T09:00:00+0200", "modified": "2026-10-03T09:00:00+0200"})
+	api, client := lifecycleClient(t, map[string]lifecycleAnswer{
+		redirectSingle: lifecycleData(redirectJSON(nil)),
+		redirectDelete: lifecycleData(),
+		create:         lifecycleData(created),
+		single:         lifecycleData(created),
+	})
+	p := newProtocolResource(t, "myrasec_redirect", client)
+
+	state := p.read(p.object(map[string]any{"id": "7", "subdomain_name": redirectSubdomain, "domain_id": 1}))
+	config := p.object(map[string]any{
+		"subdomain_name": "ALL-1", "source": "/old", "destination": "/new",
+		"type": "permanent", "matching_type": "prefix", "comment": "moved", "sort": 5,
+	})
+	replaced := redirectReplace(t, p, state, config, "subdomain_name")
+
+	routes := api.routes()
+	if deleted, sent := slices.Index(routes, redirectDelete), slices.Index(routes, create); deleted < 0 || sent < deleted {
+		t.Fatalf("requests = %v, want the delete of the redirect 7 and then the create", routes)
+	}
+	attributes := p.attributes(replaced)
+	if id, name := valueText(t, attributes["id"]), valueText(t, attributes["subdomain_name"]); id != "8" || name != "ALL-1" {
+		t.Errorf("state: id = %s, subdomain_name = %s, want the redirect 8 of ALL-1", id, name)
 	}
 }
 
@@ -255,24 +418,27 @@ func TestRedirectUpdate(t *testing.T) {
 }
 
 // TestRedirectDelete pins the destroy: the delete goes to the route of the redirect, which
-// names the domain, the subdomain and the ID. A refused delete keeps the redirect in the
-// state.
+// names the domain, the subdomain and the ID, so the destroy needs no other value of the
+// state. A redirect that is gone already is deleted, every other refusal keeps the redirect
+// in the state.
 func TestRedirectDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		// without is an attribute the state does not hold
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
 		without string
 	}{
 		{name: "deletes the redirect by its route"},
 		{name: "takes the ID of the resource for a state without redirect_id", without: "redirect_id"},
+		{name: "does not need the dates of the state", state: map[string]string{"created": "yesterday", "modified": "yesterday"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{redirectDelete: lifecycleData()})
 
-			prior := redirectState(nil)
+			prior := redirectState(tc.state)
 			delete(prior.Attributes, tc.without)
 			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, prior, nil)
 			if len(diags) != 0 {
@@ -283,6 +449,24 @@ func TestRedirectDelete(t *testing.T) {
 			}
 			if got, want := api.routes(), []string{redirectDelete}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range readErrorCases {
+		if !tc.removed {
+			continue
+		}
+		t.Run("the redirect is gone already/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				redirectDelete: lifecycleRefusal(tc.status, tc.message),
+				redirectSingle: lifecycleRefusal(tc.status, tc.message),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, redirectState(nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing redirect failed: state=%v diags=%v", state, diags)
 			}
 		})
 	}

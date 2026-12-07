@@ -1,6 +1,7 @@
 package myrasec
 
 import (
+	"context"
 	"maps"
 	"net/http"
 	"slices"
@@ -72,6 +73,49 @@ func tagInformationBody(t *testing.T, body map[string]any) string {
 	maps.Copy(read, body)
 	delete(read, "created")
 	return lifecycleText(t, read)
+}
+
+// TestTagInformationCreateWithoutID pins that a create fails on an answer without the ID of
+// the new information: nothing could be read or kept for it.
+func TestTagInformationCreateWithoutID(t *testing.T) {
+	t.Parallel()
+
+	const create = "POST /tags/3/information"
+
+	for name, id := range map[string]int{"no ID": 0, "a negative ID": -1} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{create: lifecycleData(tagInformationJSON(map[string]any{"id": id}))})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTagInformation(), client, nil, map[string]any{"tag_id": 3, "key": "environment", "value": "production"})
+			lifecycleWantError(t, diags, "API returned a tag information without a positive ID", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+			if got, want := api.routes(), []string{create}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestTagInformationRead pins that a refresh takes the dates of the information from the
+// list of the tag, also when the API lists the information without them.
+func TestTagInformationRead(t *testing.T) {
+	t.Parallel()
+
+	information := tagInformationJSON(nil)
+	delete(information, "created")
+	delete(information, "modified")
+	_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagInformationList: lifecycleData(information)})
+
+	state, diags := resourceMyrasecTagInformation().RefreshWithoutUpgrade(context.Background(), tagInformationState(nil), client)
+	if len(diags) != 0 {
+		t.Fatalf("diagnostics = %v, want none", diags)
+	}
+	if want := tagInformationState(map[string]string{"created": "", "modified": ""}); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
+		t.Errorf("state = %v, want %v", state, want.Attributes)
+	}
 }
 
 // TestTagInformationUpdate pins the update: it goes to the route of the information with the
@@ -169,24 +213,27 @@ func TestTagInformationUpdate(t *testing.T) {
 }
 
 // TestTagInformationDelete pins the destroy: the delete goes to the route of the
-// information, which names the tag and the ID. A refused delete keeps the information in
-// the state.
+// information, which names the tag and the ID, so the destroy needs no other value of the
+// state. An information that is gone already is deleted, every other refusal keeps the
+// information in the state.
 func TestTagInformationDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		// without is an attribute the state does not hold
+		// state overwrites attributes of the state and without is one it does not hold
+		state   map[string]string
 		without string
 	}{
 		{name: "deletes the information by its route"},
 		{name: "takes the ID of the resource for a state without information_id", without: "information_id"},
+		{name: "does not need the dates of the state", state: map[string]string{"created": "yesterday", "modified": "yesterday"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{tagInformationDelete: lifecycleData()})
 
-			prior := tagInformationState(nil)
+			prior := tagInformationState(tc.state)
 			delete(prior.Attributes, tc.without)
 			state, diags := lifecycleApply(t, resourceMyrasecTagInformation(), client, prior, nil)
 			if len(diags) != 0 {
@@ -197,6 +244,24 @@ func TestTagInformationDelete(t *testing.T) {
 			}
 			if got, want := api.routes(), []string{tagInformationDelete}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range readErrorCases {
+		if !tc.removed {
+			continue
+		}
+		t.Run("the information is gone already/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				tagInformationDelete: lifecycleRefusal(tc.status, tc.message),
+				tagInformationList:   lifecycleData(),
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTagInformation(), client, tagInformationState(nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing information failed: state=%v diags=%v", state, diags)
 			}
 		})
 	}
@@ -237,6 +302,17 @@ func TestTagInformationDelete(t *testing.T) {
 		if state == nil || state.ID != "7" {
 			t.Errorf("state = %v, want the information 7", state)
 		}
+		if got := api.routes(); len(got) != 0 {
+			t.Errorf("requests = %v, want none", got)
+		}
+	})
+
+	t.Run("ID is not a number", func(t *testing.T) {
+		t.Parallel()
+		api, client := lifecycleClient(t, nil)
+
+		_, diags := lifecycleApply(t, resourceMyrasecTagInformation(), client, tagInformationState(map[string]string{"id": "seven"}), nil)
+		lifecycleWantError(t, diags, "Error parsing tag information ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
 		}

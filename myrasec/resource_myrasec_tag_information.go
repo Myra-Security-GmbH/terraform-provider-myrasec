@@ -119,6 +119,10 @@ func resourceMyrasecTagInformationCreate(ctx context.Context, d *schema.Resource
 		return diags
 	}
 
+	if created.ID <= 0 {
+		return diag.Errorf("API returned a tag information without a positive ID")
+	}
+
 	setTagInformationData(d, created, tagID.(int))
 
 	return diags
@@ -219,11 +223,11 @@ func resourceMyrasecTagInformationDelete(ctx context.Context, d *schema.Resource
 	client := meta.(*myrasec.API)
 	var diags diag.Diagnostics
 
-	information, err := buildTagInformation(d)
+	informationID, err := strconv.Atoi(d.Id())
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
-			Summary:  "Error building tag information",
+			Summary:  "Error parsing tag information ID",
 			Detail:   formatError(err),
 		})
 		return diags
@@ -239,8 +243,13 @@ func resourceMyrasecTagInformationDelete(ctx context.Context, d *schema.Resource
 		return diags
 	}
 
-	_, err = client.DeleteTagInformation(information, tagID.(int))
+	// The API takes the information from the route. The other stored values are not needed,
+	// so one of them that cannot be read does not stand in the way of the destroy.
+	_, err = client.DeleteTagInformation(&myrasec.TagInformation{ID: informationID}, tagID.(int))
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting tag information",
@@ -337,13 +346,8 @@ func setTagInformationData(d *schema.ResourceData, information *myrasec.TagInfor
 	d.Set("information_id", information.ID)
 	d.Set("tag_id", tagID)
 
-	if information.Created != nil {
-		d.Set("created", information.Created.Format(time.RFC3339))
-	}
-
-	if information.Modified != nil {
-		d.Set("modified", information.Modified.Format(time.RFC3339))
-	}
+	d.Set("created", formatDateTime(information.Created))
+	d.Set("modified", formatDateTime(information.Modified))
 
 	d.Set("key", information.Key)
 	d.Set("value", information.Value)

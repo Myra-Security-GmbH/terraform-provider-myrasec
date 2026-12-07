@@ -20,7 +20,7 @@ resource "myrasec_tag_cache_setting" "index" {
 ## Import example
 Importing an existing tag cache setting requires the tagID and the ID of the cache setting you want to import.
 ```hcl
-terraform import myrasec_cache_setting.index 0000000:0000000
+terraform import myrasec_tag_cache_setting.index 0000000:0000000
 ```
 
 ## Argument Reference

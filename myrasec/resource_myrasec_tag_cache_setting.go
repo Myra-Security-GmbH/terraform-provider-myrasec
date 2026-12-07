@@ -124,8 +124,17 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 
 	resp, err := client.CreateTagCacheSetting(setting, tagID.(int))
 	if err == nil {
+		if resp.ID <= 0 {
+			return diag.Errorf("API returned a tag cache setting without a positive ID")
+		}
+
 		d.SetId(fmt.Sprintf("%d", resp.ID))
-		return resourceMyrasecTagCacheSettingRead(ctx, d, meta)
+		diags = resourceMyrasecTagCacheSettingRead(ctx, d, meta)
+		if !diags.HasError() && d.Id() == "" {
+			return diag.Errorf("created tag cache setting %d could not be found during read-back", resp.ID)
+		}
+
+		return diags
 	}
 
 	setting, errImport := importExistingTagCacheSetting(setting, tagID.(int), meta)
@@ -238,11 +247,11 @@ func resourceMyrasecTagCacheSettingDelete(ctx context.Context, d *schema.Resourc
 	client := meta.(*myrasec.API)
 	var diags diag.Diagnostics
 
-	setting, err := buildCacheSetting(d)
+	settingID, err := strconv.Atoi(d.Id())
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
-			Summary:  "Error building cache setting",
+			Summary:  "Error parsing tag cache setting ID",
 			Detail:   formatError(err),
 		})
 		return diags
@@ -258,8 +267,13 @@ func resourceMyrasecTagCacheSettingDelete(ctx context.Context, d *schema.Resourc
 		return diags
 	}
 
-	_, err = client.DeleteTagCacheSetting(setting, tagID.(int))
+	// The API takes the cache setting from the route. The other stored values are not needed,
+	// so one of them that cannot be read does not stand in the way of the destroy.
+	_, err = client.DeleteTagCacheSetting(&myrasec.CacheSetting{ID: settingID}, tagID.(int))
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting tag cache setting",
@@ -328,8 +342,8 @@ func setTagCacheSettingData(d *schema.ResourceData, setting *myrasec.CacheSettin
 	d.SetId(strconv.Itoa(setting.ID))
 	d.Set("setting_id", setting.ID)
 	d.Set("tag_id", tagID)
-	d.Set("created", setting.Created.Format(time.RFC3339))
-	d.Set("modified", setting.Modified.Format(time.RFC3339))
+	d.Set("created", formatDateTime(setting.Created))
+	d.Set("modified", formatDateTime(setting.Modified))
 	d.Set("enabled", setting.Enabled != nil && *setting.Enabled)
 	d.Set("enforce", setting.Enforce)
 	d.Set("comment", setting.Comment)
