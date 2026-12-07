@@ -177,6 +177,42 @@ func TestRedirectCreate(t *testing.T) {
 			t.Errorf("state = %v, want the redirect 7 kept for the next run", state)
 		}
 	})
+
+	// After a refused create the provider takes over an equal redirect it finds in the list
+	// and reads it by its ID. A redirect that read does not find is an error as well, but it
+	// is not the redirect of this run: the create keeps no ID, a tainted resource would
+	// delete it at the next apply.
+	t.Run("the redirect taken over after a refused create is not found at the read", func(t *testing.T) {
+		t.Parallel()
+		const list = "GET /domain/1/redirects/ALL-1"
+		api, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			create: lifecycleRefusal(http.StatusBadRequest, "create refused"),
+			list:   lifecycleData(redirectJSON(map[string]any{"subDomainName": "ALL-1"})),
+			single: lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
+		})
+
+		state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+		lifecycleWantError(t, diags, "existing redirect 7 could not be found during read-back", "")
+		if state != nil {
+			t.Errorf("state = %v, want none", state)
+		}
+		if got, want := api.routes(), []string{create, list, single}; !slices.Equal(got, want) {
+			t.Errorf("requests = %v, want %v", got, want)
+		}
+	})
+
+	// The state is not asserted.
+	t.Run("the read of the redirect taken over after a refused create fails", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			create:                          lifecycleRefusal(http.StatusBadRequest, "create refused"),
+			"GET /domain/1/redirects/ALL-1": lifecycleData(redirectJSON(map[string]any{"subDomainName": "ALL-1"})),
+			single:                          lifecycleRefusal(http.StatusInternalServerError, "server error"),
+		})
+
+		_, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+		lifecycleWantError(t, diags, "Error loading redirect", "server error")
+	})
 }
 
 // TestRedirectRead pins what a refresh takes from the API: every attribute of the redirect

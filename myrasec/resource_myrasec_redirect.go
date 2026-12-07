@@ -184,7 +184,14 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 	}
 
 	d.SetId(fmt.Sprintf("%d", redirect.ID))
-	return resourceMyrasecRedirectRead(ctx, d, meta)
+	diags = resourceMyrasecRedirectRead(ctx, d, meta)
+	if !diags.HasError() && d.Id() == "" {
+		// The ID stays empty here: this run did not create the redirect. Kept as tainted, the
+		// next apply would delete an object that is not its own.
+		return diag.Errorf("existing redirect %d could not be found during read-back", redirect.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecRedirectRead ...
