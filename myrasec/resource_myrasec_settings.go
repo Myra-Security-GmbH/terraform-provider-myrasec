@@ -617,7 +617,10 @@ func resourceMyrasecSettingsCreate(ctx context.Context, d *schema.ResourceData, 
 	}
 	resetStoredFeatureSettings(settings, settingsLevel(current, "domain"))
 
-	_, err = client.UpdateSettingsPartial(settings, domainID, subDomainName)
+	err = retrySettingsWrite(ctx, "subdomain "+subDomainName, func() error {
+		_, err := client.UpdateSettingsPartialContext(ctx, settings, domainID, subDomainName)
+		return err
+	})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -713,7 +716,10 @@ func resourceMyrasecSettingsUpdate(ctx context.Context, d *schema.ResourceData, 
 	// update failed. The next refresh reads them back.
 	d.Partial(true)
 
-	_, err = client.UpdateSettingsPartial(settings, domainID, subDomainName)
+	err = retrySettingsWrite(ctx, "subdomain "+subDomainName, func() error {
+		_, err := client.UpdateSettingsPartialContext(ctx, settings, domainID, subDomainName)
+		return err
+	})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -754,7 +760,10 @@ func resourceMyrasecSettingsDelete(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
-	_, err = client.UpdateSettingsPartial(settings, domainID, subDomainName)
+	err = retrySettingsWrite(ctx, "subdomain "+subDomainName, func() error {
+		_, err := client.UpdateSettingsPartialContext(ctx, settings, domainID, subDomainName)
+		return err
+	})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
