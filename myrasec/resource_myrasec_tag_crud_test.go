@@ -314,8 +314,9 @@ func TestTagCreate(t *testing.T) {
 		})
 	}
 
-	// A create that ends without a state and without an error would let the next apply
-	// create the tag a second time.
+	// The request created the tag, so the create keeps its ID next to the error: Terraform
+	// then holds the resource as tainted and the next apply replaces it instead of creating a
+	// second one.
 	t.Run("the new tag is not found", func(t *testing.T) {
 		t.Parallel()
 		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
@@ -323,8 +324,11 @@ func TestTagCreate(t *testing.T) {
 			tagSingle: lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
 		})
 
-		_, diags := lifecycleApply(t, resourceMyrasecTag(), client, nil, config)
+		state, diags := lifecycleApply(t, resourceMyrasecTag(), client, nil, config)
 		lifecycleWantError(t, diags, "created tag 7 could not be found during read-back", "")
+		if state == nil || state.ID != "7" {
+			t.Errorf("state = %v, want the tag 7 kept for the next run", state)
+		}
 	})
 }
 

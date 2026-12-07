@@ -403,6 +403,9 @@ func TestDNSRecordCreate(t *testing.T) {
 		}
 	})
 
+	// The request created the record, so the create keeps its ID next to the error: Terraform
+	// then holds the resource as tainted and the next apply replaces it instead of creating a
+	// second one.
 	t.Run("the created record is not found by the read", func(t *testing.T) {
 		t.Parallel()
 		api, client := dnsRecordClient(t, map[string]lifecycleAnswer{
@@ -410,8 +413,11 @@ func TestDNSRecordCreate(t *testing.T) {
 			dnsRecordForward.single(): lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
 		})
 
-		_, diags := lifecycleApply(t, resourceMyrasecDNSRecord(), client, nil, config)
+		state, diags := lifecycleApply(t, resourceMyrasecDNSRecord(), client, nil, config)
 		lifecycleWantError(t, diags, "created DNS record 5 could not be found during read-back", "")
+		if state == nil || state.ID != "5" {
+			t.Errorf("state = %v, want the record 5 kept for the next run", state)
+		}
 		if got, want := lifecycleRoutesWithoutLookups(api), []string{dnsRecordForward.create(), dnsRecordForward.single()}; !slices.Equal(got, want) {
 			t.Errorf("requests = %v, want %v after the lookups of the domain", got, want)
 		}

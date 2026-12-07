@@ -185,6 +185,10 @@ func resourceMyrasecTagCreate(ctx context.Context, d *schema.ResourceData, meta 
 	d.SetId(fmt.Sprintf("%d", resp.ID))
 	diags = resourceMyrasecTagRead(ctx, d, meta)
 	if !diags.HasError() && d.Id() == "" {
+		// The request created the tag although the read does not find it. With its ID
+		// Terraform keeps the resource as tainted and the next apply replaces it. Without
+		// the ID it would be in no state and the next apply would create a second one.
+		d.SetId(fmt.Sprintf("%d", resp.ID))
 		return diag.Errorf("created tag %d could not be found during read-back", resp.ID)
 	}
 
