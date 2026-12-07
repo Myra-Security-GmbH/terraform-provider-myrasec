@@ -113,7 +113,7 @@ func resourceMyrasecWAFRule() *schema.Resource {
 				Optional:         true,
 				ValidateFunc:     validateDateTime,
 				DiffSuppressFunc: suppressEquivalentDateTime,
-				Description:      "Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. Removing it forces a new rule.",
+				Description:      "Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation.",
 			},
 			"name": {
 				Type:        schema.TypeString,
@@ -135,12 +135,11 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			"direction": {
 				Type:     schema.TypeString,
 				Required: true,
-				ForceNew: true,
 				StateFunc: func(i any) string {
 					return strings.ToLower(i.(string))
 				},
 				ValidateFunc: validation.StringInSlice([]string{"in", "out"}, false),
-				Description:  "Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response). Changing it forces a new rule.",
+				Description:  "Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response).",
 			},
 			"sort": {
 				Type:        schema.TypeInt,
@@ -169,6 +168,9 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			"conditions": {
 				Type:     schema.TypeList,
 				Optional: true,
+				// A configuration without the block keeps the conditions the API holds. Without
+				// this the first plan after a refresh would remove them all.
+				Computed: true,
 				Elem: &schema.Resource{
 					Schema: map[string]*schema.Schema{
 						"condition_id": {
@@ -249,7 +251,7 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			if err != nil {
 				return err
 			}
-			return forceNewOnRemovedExpireDate(rd)
+			return refuseMoveWithoutConditions(rd)
 		},
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(30 * time.Second),
@@ -351,14 +353,37 @@ func validateConditions(rd *schema.ResourceDiff) error {
 	return nil
 }
 
-// forceNewOnRemovedExpireDate replaces a rule whose expire_date is removed: the API keeps the
-// stored date when an update carries none. A date that is not known before the apply reads
-// as empty here and is no removal.
-func forceNewOnRemovedExpireDate(rd *schema.ResourceDiff) error {
-	if before, after := rd.GetChange("expire_date"); rd.NewValueKnown("expire_date") && before.(string) != "" && after.(string) == "" {
-		return rd.ForceNew("expire_date")
+// refuseMoveWithoutConditions refuses a plan that moves a rule with conditions to another
+// subdomain while the configuration has no conditions block. The move replaces the rule and
+// the new rule is created from the configuration alone, so it would lose the conditions the
+// API holds for the old rule without a trace in the plan.
+func refuseMoveWithoutConditions(rd *schema.ResourceDiff) error {
+	if rd.Id() == "" {
+		return nil
 	}
-	return nil
+
+	// Only the configuration as it is written tells an absent block from one the plan
+	// fills with the stored conditions. Without it the plan is not judged.
+	config := rd.GetRawConfig()
+	if config.IsNull() || !config.IsKnown() {
+		return nil
+	}
+	if configured := config.GetAttr("conditions"); !configured.IsKnown() || (!configured.IsNull() && configured.LengthInt() > 0) {
+		return nil
+	}
+
+	stored, _ := rd.GetChange("conditions")
+	if len(stored.([]any)) == 0 {
+		return nil
+	}
+
+	// The plan holds subdomain_name only when the schema takes the configured subdomain for
+	// another one than the stored, also when it is only known after the plan.
+	if len(rd.GetChangedKeysPrefix("subdomain_name")) == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("the new subdomain_name replaces WAF rule %s. The configuration has no conditions block, so the new rule would be created without the %d conditions the rule has now. Write the conditions into the configuration before the rule is moved", rd.Id(), len(stored.([]any)))
 }
 
 const (

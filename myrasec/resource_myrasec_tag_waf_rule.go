@@ -62,7 +62,7 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 				Optional:         true,
 				ValidateFunc:     validateDateTime,
 				DiffSuppressFunc: suppressEquivalentDateTime,
-				Description:      "Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. Removing it forces a new rule.",
+				Description:      "Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation.",
 			},
 			"name": {
 				Type:        schema.TypeString,
@@ -84,12 +84,11 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 			"direction": {
 				Type:     schema.TypeString,
 				Required: true,
-				ForceNew: true,
 				StateFunc: func(i any) string {
 					return strings.ToLower(i.(string))
 				},
 				ValidateFunc: validation.StringInSlice([]string{"in", "out"}, false),
-				Description:  "Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response). Changing it forces a new rule.",
+				Description:  "Phase specifies the condition under which a rule applies. Pre-origin means before your server (request), post-origin is past your server (response).",
 			},
 			"sort": {
 				Type:        schema.TypeInt,
@@ -205,7 +204,7 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 			if err != nil {
 				return err
 			}
-			return forceNewOnRemovedExpireDate(rd)
+			return nil
 		},
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(30 * time.Second),

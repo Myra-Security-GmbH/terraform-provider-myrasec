@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -580,149 +579,60 @@ func TestTagWAFRuleUpdate(t *testing.T) {
 	})
 }
 
-// TestTagWAFRuleReplace pins what forces a new rule: another tag and another direction, which
-// the API sets with the create only. A removed expire date does it too, the API keeps the
-// stored date when an update carries none. The replacement runs the way Terraform runs it
-// by default: the old rule is destroyed and the new one is created.
+// TestTagWAFRuleReplace pins that a rule does not move to another tag: Terraform replaces it.
+// The replacement runs the way Terraform runs it by default: the old rule is destroyed and
+// the new one is created under the other tag.
 func TestTagWAFRuleReplace(t *testing.T) {
 	t.Parallel()
 
-	response := []any{map[string]any{"type": "add_header", "custom_key": "X-Checked", "value": "yes"}}
-	unlimited := tagWAFRuleConfig(nil)
-	delete(unlimited, "expire_date")
-	// rule is the rule 8 the API creates and answers, without the expire date for unset.
-	rule := func(overrides map[string]any, unset ...string) map[string]any {
-		created := tagWAFRuleJSON(map[string]any{"id": 8, "created": "2026-10-03T09:00:00+0200", "modified": "2026-10-03T09:00:00+0200"})
-		maps.Copy(created, overrides)
-		for _, name := range unset {
-			delete(created, name)
-		}
-		return created
-	}
+	const create, list = "POST /tag/4/waf-rules", "GET /tag/4/waf-rules"
+	created := tagWAFRuleJSON(map[string]any{"id": 8, "tagId": 4, "created": "2026-10-03T09:00:00+0200", "modified": "2026-10-03T09:00:00+0200"})
 	tag := func(id int) lifecycleAnswer {
 		return lifecycleData(map[string]any{
 			"id": id, "name": "edge", "type": "WAF", "sort": 10, "global": false, "assignments": []any{},
 			"created": "2026-09-01T00:00:00+0200", "modified": "2026-09-01T00:00:00+0200",
 		})
 	}
-
-	for _, tc := range []struct {
-		name string
-		// attribute is the one that forces the replacement
-		attribute string
-		config    map[string]any
-		// create and list are the routes of the create and of the rules of the tag of the new
-		// rule, created is the rule the API answers to the create
-		create, list string
-		created      map[string]any
-		// check looks at what the API reads from the body of the create
-		check func(t *testing.T, body map[string]any)
-	}{
-		{
-			name:      "another direction",
-			attribute: "direction",
-			config:    tagWAFRuleConfig(map[string]any{"direction": "out", "actions": response}),
-			create:    tagWAFRuleCreate,
-			list:      tagWAFRuleList,
-			created: rule(map[string]any{"direction": "out", "actions": []any{
-				map[string]any{"name": "Add header", "type": "add_header", "availablePhases": 3, "customKey": "X-Checked", "value": "yes"},
-			}}),
-			check: func(t *testing.T, body map[string]any) {
-				if body["direction"] != "out" {
-					t.Errorf("create body: direction = %v, want out", body["direction"])
-				}
-			},
+	// The API holds the rule 7 until it is deleted and the rule 8 once it is created. A rule
+	// is listed with the rules of its tag.
+	listed := map[string][]map[string]any{tagWAFRuleList: {tagWAFRuleJSON(nil)}}
+	rules := func(route string) lifecycleAnswer {
+		return func(w http.ResponseWriter, r lifecycleRequest) { lifecycleData(listed[route]...)(w, r) }
+	}
+	api, client := lifecycleClient(t, map[string]lifecycleAnswer{
+		tagWAFRuleTag: tag(3), "GET /tags/4": tag(4),
+		tagWAFRuleList: rules(tagWAFRuleList), list: rules(list),
+		tagWAFRuleDelete: func(w http.ResponseWriter, r lifecycleRequest) {
+			listed[tagWAFRuleList] = nil
+			lifecycleData()(w, r)
 		},
-		{
-			name:      "a removed expire date",
-			attribute: "expire_date",
-			config:    unlimited,
-			create:    tagWAFRuleCreate,
-			list:      tagWAFRuleList,
-			created:   rule(nil, "expireDate"),
-			check: func(t *testing.T, body map[string]any) {
-				if date, sent := body["expireDate"]; sent {
-					t.Errorf("create body: expireDate = %v, want none", date)
-				}
-			},
+		create: func(w http.ResponseWriter, r lifecycleRequest) {
+			listed[list] = []map[string]any{created}
+			lifecycleData(created)(w, r)
 		},
-		{
-			name:      "another tag",
-			attribute: "tag_id",
-			config:    tagWAFRuleConfig(map[string]any{"tag_id": 4}),
-			create:    "POST /tag/4/waf-rules",
-			list:      "GET /tag/4/waf-rules",
-			created:   rule(map[string]any{"tagId": 4}),
-			check: func(t *testing.T, body map[string]any) {
-				if body["tagId"] != float64(4) {
-					t.Errorf("create body: tagId = %v, want 4", body["tagId"])
-				}
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			// The API holds the rule 7 until it is deleted and the rule 8 once it is created.
-			// A rule is listed with the rules of its tag.
-			listed := map[string][]map[string]any{tagWAFRuleList: {tagWAFRuleJSON(nil)}}
-			list := func(route string) lifecycleAnswer {
-				return func(w http.ResponseWriter, r lifecycleRequest) { lifecycleData(listed[route]...)(w, r) }
-			}
-			api, client := lifecycleClient(t, map[string]lifecycleAnswer{
-				tagWAFRuleTag: tag(3), "GET /tags/4": tag(4),
-				tagWAFRuleList: list(tagWAFRuleList), tc.list: list(tc.list),
-				tagWAFRuleDelete: func(w http.ResponseWriter, r lifecycleRequest) {
-					listed[tagWAFRuleList] = nil
-					lifecycleData()(w, r)
-				},
-				tc.create: func(w http.ResponseWriter, r lifecycleRequest) {
-					listed[tc.list] = []map[string]any{tc.created}
-					lifecycleData(tc.created)(w, r)
-				},
-			})
-			p := newProtocolResource(t, "myrasec_tag_waf_rule", client)
+	})
+	p := newProtocolResource(t, "myrasec_tag_waf_rule", client)
 
-			state := p.read(wafRuleProtocolValue(p.schema.ValueType(), map[string]any{"id": "7", "tag_id": 3}))
-			config := wafRuleProtocolValue(p.schema.ValueType(), tc.config)
-			created := wafRuleReplace(t, p, state, config, tc.attribute)
+	state := p.read(wafRuleProtocolValue(p.schema.ValueType(), map[string]any{"id": "7", "tag_id": 3}))
+	config := wafRuleProtocolValue(p.schema.ValueType(), tagWAFRuleConfig(map[string]any{"tag_id": 4}))
+	replaced := wafRuleReplace(t, p, state, config, "tag_id")
 
-			routes := api.routes()
-			if deleted, sent := slices.Index(routes, tagWAFRuleDelete), slices.Index(routes, tc.create); deleted < 0 || sent < deleted {
-				t.Fatalf("requests = %v, want the delete of the rule 7 and then the create", routes)
-			}
-			tc.check(t, api.last(tc.create).body)
-			if id := valueText(t, p.attributes(created)["id"]); id != "8" {
-				t.Errorf("state: id = %s, want the rule 8", id)
-			}
-
-			// A refresh of the new rule leaves nothing to plan.
-			refreshed := p.read(created)
-			if names := p.changed(refreshed, p.plan(refreshed, config)); len(names) != 0 {
-				t.Errorf("plan after a refresh of the new rule changes %v, want nothing", names)
-			}
-		})
+	routes := api.routes()
+	if deleted, sent := slices.Index(routes, tagWAFRuleDelete), slices.Index(routes, create); deleted < 0 || sent < deleted {
+		t.Fatalf("requests = %v, want the delete of the rule 7 and then the create", routes)
+	}
+	if body := api.last(create).body; body["tagId"] != float64(4) {
+		t.Errorf("create body: tagId = %v, want 4", body["tagId"])
+	}
+	if id := valueText(t, p.attributes(replaced)["id"]); id != "8" {
+		t.Errorf("state: id = %s, want the rule 8", id)
 	}
 
-	// Another expire date is no reason for a new rule, the API takes it with an update.
-	t.Run("another expire date is an update", func(t *testing.T) {
-		t.Parallel()
-		changed, replacing := lifecyclePlan(t, resourceMyrasecTagWAFRule(), tagWAFRuleState(nil, nil), tagWAFRuleConfig(map[string]any{"expire_date": "2027-06-01T00:00:00+02:00"}))
-		if !slices.Equal(changed, []string{"expire_date"}) || len(replacing) != 0 {
-			t.Errorf("plan changes %v and replaces because of %v, want an update of the expire date", changed, replacing)
-		}
-	})
-
-	// A date that is only known after the plan, the result of a function or an attribute of
-	// another resource, is no removed date.
-	t.Run("an expire date that is unknown at the plan is an update", func(t *testing.T) {
-		t.Parallel()
-		_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagWAFRuleTag: tag(3), tagWAFRuleList: lifecycleData(tagWAFRuleJSON(nil))})
-		p := newProtocolResource(t, "myrasec_tag_waf_rule", client)
-
-		state := p.read(wafRuleProtocolValue(p.schema.ValueType(), map[string]any{"id": "7", "tag_id": 3}))
-		config := wafRuleProtocolValue(p.schema.ValueType(), tagWAFRuleConfig(map[string]any{"expire_date": tftypes.UnknownValue}))
-		wafRuleUpdatePlanned(t, p, state, config, "expire_date")
-	})
+	// A refresh of the new rule leaves nothing to plan.
+	refreshed := p.read(replaced)
+	if names := p.changed(refreshed, p.plan(refreshed, config)); len(names) != 0 {
+		t.Errorf("plan after a refresh of the new rule changes %v, want nothing", names)
+	}
 }
 
 // TestTagWAFRuleDelete pins the destroy: the delete goes to the route of the rule, which

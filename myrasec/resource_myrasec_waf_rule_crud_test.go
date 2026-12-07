@@ -153,8 +153,11 @@ func wafRuleConfig(overrides map[string]any) map[string]any {
 
 // wafRuleProtocolValue builds a value of the protocol from a configuration the way the tests
 // write it. An attribute the configuration leaves out is null, a block it leaves out is
-// empty.
+// empty. tftypes.UnknownValue stands for a value that is only known after the plan.
 func wafRuleProtocolValue(typ tftypes.Type, value any) tftypes.Value {
+	if value == tftypes.UnknownValue {
+		return tftypes.NewValue(typ, tftypes.UnknownValue)
+	}
 	switch typ := typ.(type) {
 	case tftypes.Object:
 		given, ok := value.(map[string]any)
@@ -175,6 +178,58 @@ func wafRuleProtocolValue(typ tftypes.Type, value any) tftypes.Value {
 		return tftypes.NewValue(typ, values)
 	}
 	return tftypes.NewValue(typ, value)
+}
+
+// wafRuleProtocolConditions renders the conditions of a value of the protocol, each with its
+// name, matching type, key and value. known is false for conditions that are only known
+// after the apply.
+func wafRuleProtocolConditions(t *testing.T, p *protocolResource, value tftypes.Value) (conditions []string, known bool) {
+	t.Helper()
+	list := p.attributes(value)["conditions"]
+	if !list.IsKnown() {
+		return nil, false
+	}
+	var entries []tftypes.Value
+	if err := list.As(&entries); err != nil {
+		t.Fatal(err)
+	}
+
+	conditions = []string{}
+	for _, entry := range entries {
+		var fields map[string]tftypes.Value
+		if err := entry.As(&fields); err != nil {
+			t.Fatal(err)
+		}
+		parts := make([]string, 4)
+		for i, name := range []string{"name", "matching_type", "key", "value"} {
+			// A key that is not set is the same as an empty one.
+			if fields[name].IsNull() {
+				continue
+			}
+			if err := fields[name].As(&parts[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		conditions = append(conditions, strings.Join(parts, "|"))
+	}
+	return conditions, true
+}
+
+// wafRuleSentConditions renders the conditions of the body of a write the way
+// wafRuleProtocolConditions renders the ones of a state.
+func wafRuleSentConditions(body map[string]any) []string {
+	conditions := []string{}
+	entries, _ := body["conditions"].([]any)
+	for _, entry := range entries {
+		parts := make([]string, 4)
+		for i, name := range []string{"name", "matchingType", "key", "value"} {
+			if value := entry.(map[string]any)[name]; value != nil {
+				parts[i] = fmt.Sprint(value)
+			}
+		}
+		conditions = append(conditions, strings.Join(parts, "|"))
+	}
+	return conditions
 }
 
 // wafRuleReplace replaces a rule the way Terraform does it: the plan names the attribute that
@@ -203,24 +258,6 @@ func wafRuleReplace(t *testing.T, p *protocolResource, state, config tftypes.Val
 	}
 
 	return p.apply(none, p.plan(none, config), config)
-}
-
-// wafRuleUpdatePlanned plans the configuration against the state over the protocol and
-// checks that the plan is an update in place that changes the attribute.
-func wafRuleUpdatePlanned(t *testing.T, p *protocolResource, state, config tftypes.Value, attribute string) {
-	t.Helper()
-	plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
-		TypeName: p.name, PriorState: p.encode(state), ProposedNewState: p.encode(p.proposed(state, config)), Config: p.encode(config),
-	})
-	if err != nil || len(plan.Diagnostics) != 0 {
-		t.Fatalf("plan: %v, diagnostics = %v", err, plan.Diagnostics)
-	}
-	if len(plan.RequiresReplace) != 0 {
-		t.Errorf("plan replaces the rule because of %v, want an update", plan.RequiresReplace)
-	}
-	if changed := p.changed(state, p.decode("plan", plan.PlannedState, plan.Diagnostics)); !slices.Contains(changed, attribute) {
-		t.Errorf("plan changes %v, want %s in it", changed, attribute)
-	}
 }
 
 // wafRuleDomainLookup adds the answers to the lookup of the domain 1 of the subdomain.
@@ -581,6 +618,188 @@ func TestWAFRuleRead(t *testing.T) {
 	})
 }
 
+// wafRuleRebuilt answers the writes and the list of an API that holds the rule 7. Like the
+// API it builds the conditions of the rule anew from the body of an update, in the order of
+// the body and with new IDs.
+func wafRuleRebuilt() map[string]lifecycleAnswer {
+	rule := wafRuleJSON(nil)
+	return map[string]lifecycleAnswer{
+		wafRuleList: func(w http.ResponseWriter, r lifecycleRequest) { lifecycleData(rule)(w, r) },
+		wafRuleWrite: func(w http.ResponseWriter, r lifecycleRequest) {
+			conditions := []any{}
+			sent, _ := r.body["conditions"].([]any)
+			for i, entry := range sent {
+				condition := maps.Clone(entry.(map[string]any))
+				condition["id"] = 80 + i
+				if condition["key"] == "" {
+					delete(condition, "key")
+				}
+				conditions = append(conditions, condition)
+			}
+			rule = wafRuleJSON(map[string]any{"name": r.body["name"], "modified": "2026-10-03T09:00:00+0200", "conditions": conditions})
+			lifecycleData(rule)(w, r)
+		},
+	}
+}
+
+// TestWAFRuleConditionsWithoutBlock pins what a configuration without a conditions block
+// means: the rule keeps the conditions the API holds. That is the case for a rule whose
+// conditions were set outside Terraform, for an import into such a configuration and for a
+// configuration whose blocks were all removed: the provider cannot tell them apart. The
+// cases run over the protocol, where the plan is the one Terraform shows.
+func TestWAFRuleConditionsWithoutBlock(t *testing.T) {
+	t.Parallel()
+
+	stored := []string{"url|PREFIX||/admin", "custom_header|EXACT|X-Token|placeholder"}
+	blockless := func(overrides map[string]any) map[string]any {
+		config := wafRuleConfig(overrides)
+		delete(config, "conditions")
+		return config
+	}
+	seed := map[string]any{"id": "7", "subdomain_name": wafRuleSubdomain + ".", "domain_id": 1}
+
+	t.Run("a refresh leaves nothing to plan", func(t *testing.T) {
+		t.Parallel()
+		_, client := wafRuleClient(t, wafRuleRebuilt())
+		p := newProtocolResource(t, "myrasec_waf_rule", client)
+
+		state := p.read(wafRuleProtocolValue(p.schema.ValueType(), seed))
+		planned := p.plan(state, wafRuleProtocolValue(p.schema.ValueType(), blockless(nil)))
+		if names := p.changed(state, planned); len(names) != 0 {
+			t.Errorf("plan changes %v, want nothing", names)
+		}
+		if conditions, known := wafRuleProtocolConditions(t, p, planned); !known || !slices.Equal(conditions, stored) {
+			t.Errorf("planned conditions = %v (known = %t), want the stored %v", conditions, known, stored)
+		}
+	})
+
+	t.Run("an update of another attribute sends the conditions of the state", func(t *testing.T) {
+		t.Parallel()
+		api, client := wafRuleClient(t, wafRuleRebuilt())
+		p := newProtocolResource(t, "myrasec_waf_rule", client)
+
+		state := p.read(wafRuleProtocolValue(p.schema.ValueType(), seed))
+		config := wafRuleProtocolValue(p.schema.ValueType(), blockless(map[string]any{"name": "renamed"}))
+		planned := p.plan(state, config)
+		if names := p.changed(state, planned); !slices.Equal(names, []string{"name"}) {
+			t.Fatalf("plan changes %v, want the name only", names)
+		}
+		applied := p.apply(state, planned, config)
+
+		if sent := wafRuleSentConditions(wafRuleSent(t, api, wafRuleWrite).body); !slices.Equal(sent, stored) {
+			t.Errorf("update body: conditions = %v, want the stored %v", sent, stored)
+		}
+		if conditions, known := wafRuleProtocolConditions(t, p, applied); !known || !slices.Equal(conditions, stored) {
+			t.Errorf("state: conditions = %v (known = %t), want the stored %v", conditions, known, stored)
+		}
+		if names := p.changed(applied, p.plan(applied, config)); len(names) != 0 {
+			t.Errorf("plan after the update changes %v, want nothing", names)
+		}
+	})
+
+	// A new rule has no conditions the API could hold: the plan leaves them open, the create
+	// sends none and the state takes the empty list of the answer.
+	t.Run("a create sends no condition", func(t *testing.T) {
+		t.Parallel()
+		const create = "POST /domain/1/ALL-1/waf-rules"
+		answer := wafRuleJSON(map[string]any{"subDomainName": "ALL-1.", "conditions": []any{}})
+		api, client := wafRuleClient(t, map[string]lifecycleAnswer{create: lifecycleData(answer), wafRuleList: lifecycleData(answer)})
+		p := newProtocolResource(t, "myrasec_waf_rule", client)
+
+		none := tftypes.NewValue(p.schema.ValueType(), nil)
+		config := wafRuleProtocolValue(p.schema.ValueType(), blockless(map[string]any{"subdomain_name": "ALL-1"}))
+		planned := p.plan(none, config)
+		if conditions, known := wafRuleProtocolConditions(t, p, planned); known {
+			t.Errorf("planned conditions = %v, want them known after the apply", conditions)
+		}
+		created := p.apply(none, planned, config)
+
+		if sent, ok := wafRuleSent(t, api, create).body["conditions"].([]any); !ok || len(sent) != 0 {
+			t.Errorf("create body: conditions = %v, want an empty list", wafRuleSent(t, api, create).body["conditions"])
+		}
+		if conditions, known := wafRuleProtocolConditions(t, p, created); !known || len(conditions) != 0 {
+			t.Errorf("state: conditions = %v (known = %t), want none", conditions, known)
+		}
+		if names := p.changed(created, p.plan(created, config)); len(names) != 0 {
+			t.Errorf("plan after the create changes %v, want nothing", names)
+		}
+	})
+}
+
+// TestWAFRuleConditionsOfTheConfiguration pins that a configuration with conditions blocks
+// decides which conditions the rule has: a condition that is changed, added or removed is
+// planned and sent, the state takes the conditions the API builds from the update.
+func TestWAFRuleConditionsOfTheConfiguration(t *testing.T) {
+	t.Parallel()
+
+	url := map[string]any{"name": "url", "matching_type": "PREFIX", "value": "/admin"}
+	header := map[string]any{"name": "custom_header", "matching_type": "EXACT", "key": "X-Token", "value": "placeholder"}
+	seed := map[string]any{"id": "7", "subdomain_name": wafRuleSubdomain + ".", "domain_id": 1}
+
+	for _, tc := range []struct {
+		name       string
+		conditions []any
+		want       []string
+	}{
+		{
+			name:       "a changed condition",
+			conditions: []any{map[string]any{"name": "url", "matching_type": "PREFIX", "value": "/login"}, header},
+			want:       []string{"url|PREFIX||/login", "custom_header|EXACT|X-Token|placeholder"},
+		},
+		{
+			name:       "an added condition",
+			conditions: []any{url, header, map[string]any{"name": "host", "matching_type": "EXACT", "value": "www.example.com"}},
+			want:       []string{"url|PREFIX||/admin", "custom_header|EXACT|X-Token|placeholder", "host|EXACT||www.example.com"},
+		},
+		{
+			name:       "a removed condition",
+			conditions: []any{header},
+			want:       []string{"custom_header|EXACT|X-Token|placeholder"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api, client := wafRuleClient(t, wafRuleRebuilt())
+			p := newProtocolResource(t, "myrasec_waf_rule", client)
+
+			state := p.read(wafRuleProtocolValue(p.schema.ValueType(), seed))
+			config := wafRuleProtocolValue(p.schema.ValueType(), wafRuleConfig(map[string]any{"conditions": tc.conditions}))
+			planned := p.plan(state, config)
+			if names := p.changed(state, planned); !slices.Equal(names, []string{"conditions"}) {
+				t.Fatalf("plan changes %v, want the conditions only", names)
+			}
+			if conditions, known := wafRuleProtocolConditions(t, p, planned); !known || !slices.Equal(conditions, tc.want) {
+				t.Errorf("planned conditions = %v (known = %t), want %v", conditions, known, tc.want)
+			}
+			applied := p.apply(state, planned, config)
+
+			if sent := wafRuleSentConditions(wafRuleSent(t, api, wafRuleWrite).body); !slices.Equal(sent, tc.want) {
+				t.Errorf("update body: conditions = %v, want %v", sent, tc.want)
+			}
+			if conditions, known := wafRuleProtocolConditions(t, p, applied); !known || !slices.Equal(conditions, tc.want) {
+				t.Errorf("state: conditions = %v (known = %t), want %v", conditions, known, tc.want)
+			}
+			if names := p.changed(applied, p.plan(applied, config)); len(names) != 0 {
+				t.Errorf("plan after the update changes %v, want nothing", names)
+			}
+		})
+	}
+
+	// Conditions that are only known after the plan, the blocks of a dynamic block over an
+	// unknown value for example, pass the checks of the plan.
+	t.Run("conditions that are unknown at the plan", func(t *testing.T) {
+		t.Parallel()
+		_, client := wafRuleClient(t, wafRuleRebuilt())
+		p := newProtocolResource(t, "myrasec_waf_rule", client)
+
+		state := p.read(wafRuleProtocolValue(p.schema.ValueType(), seed))
+		planned := p.plan(state, wafRuleProtocolValue(p.schema.ValueType(), wafRuleConfig(map[string]any{"conditions": tftypes.UnknownValue})))
+		if conditions, known := wafRuleProtocolConditions(t, p, planned); known {
+			t.Errorf("planned conditions = %v, want them known after the apply", conditions)
+		}
+	})
+}
+
 // TestWAFRuleConditionForm pins that the plan takes the form in which the API stores a
 // condition for the configured one. The API looks the name up without regard to case and to
 // trailing blanks and answers the stored name. It removes space, tab, line feed, carriage
@@ -723,6 +942,9 @@ func TestWAFRuleUpdate(t *testing.T) {
 			}),
 		},
 		{
+			// A configuration without a conditions block keeps the conditions of the rule: the
+			// update sends the ones of the state. The API builds them anew and gives them new
+			// IDs.
 			name:   "sends the defaults for the attributes the configuration leaves out",
 			prior:  map[string]string{"expire_date": "", "process_next": "true", "enabled": "false"},
 			config: map[string]any{"subdomain_name": wafRuleSubdomain, "name": "block admin", "direction": "in", "actions": []any{map[string]any{"type": "block"}}},
@@ -730,7 +952,11 @@ func TestWAFRuleUpdate(t *testing.T) {
 				"id": 7, "modified": "2026-10-02T11:30:00+0200",
 				"name": "block admin", "description": "", "logIdentifier": "",
 				"sort": 1, "sync": false, "processNext": false, "enabled": true,
-				"conditions": []any{}, "actions": []any{map[string]any{"type": "block"}},
+				"conditions": []any{
+					map[string]any{"name": "url", "matchingType": "PREFIX", "value": "/admin"},
+					map[string]any{"name": "custom_header", "matchingType": "EXACT", "key": "X-Token", "value": "placeholder"},
+				},
+				"actions": []any{map[string]any{"type": "block"}},
 			},
 			answer: map[string]any{
 				"id": 7, "uuid": "0b5a3c1e-6d2f-4a8b-9c7d-1e2f3a4b5c6d", "ruleType": "domain", "template": false,
@@ -738,12 +964,22 @@ func TestWAFRuleUpdate(t *testing.T) {
 				"name": "block admin", "description": "", "logIdentifier": "", "direction": "in",
 				"sort": 1, "sync": false, "processNext": false, "enabled": true,
 				"created": "2026-10-01T10:00:00+0200", "modified": "2026-10-03T09:00:00+0200",
-				"conditions": []any{}, "actions": []any{map[string]any{"name": "Block", "type": "block", "availablePhases": 1}},
+				"conditions": []any{
+					map[string]any{"id": 73, "name": "url", "matchingType": "PREFIX", "value": "/admin", "alias": "Url", "category": "URL", "availablePhases": 1},
+					map[string]any{"id": 74, "name": "custom_header", "matchingType": "EXACT", "key": "X-Token", "value": "placeholder", "alias": "Custom header", "category": "HEADER", "availablePhases": 3},
+				},
+				"actions": []any{map[string]any{"name": "Block", "type": "block", "availablePhases": 1}},
 			},
 			state: wafRuleState(map[string]string{
 				"description": "", "log_identifier": "", "sort": "1", "sync": "false", "expire_date": "",
 				"modified": "2026-10-03T09:00:00+02:00",
-			}, map[string][]map[string]string{"actions": {{"available_phases": "1", "name": "Block", "type": "block", "custom_key": "", "value": ""}}}),
+			}, map[string][]map[string]string{
+				"conditions": {
+					{"condition_id": "73", "name": "url", "matching_type": "PREFIX", "key": "", "value": "/admin", "alias": "Url", "category": "URL", "available_phases": "1"},
+					{"condition_id": "74", "name": "custom_header", "matching_type": "EXACT", "key": "X-Token", "value": "placeholder", "alias": "Custom header", "category": "HEADER", "available_phases": "3"},
+				},
+				"actions": {{"available_phases": "1", "name": "Block", "type": "block", "custom_key": "", "value": ""}},
+			}),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -842,100 +1078,96 @@ func TestWAFRuleUpdate(t *testing.T) {
 	})
 }
 
-// TestWAFRuleReplace pins what forces a new rule: another subdomain and another direction, which
-// the API sets with the create only. A removed expire date does it too, the API keeps the
-// stored date when an update carries none. The replacement runs the way Terraform runs it
-// by default: the old rule is destroyed and the new one is created.
+// TestWAFRuleReplace pins that a rule does not move to another subdomain: Terraform replaces
+// it. The replacement runs the way Terraform runs it by default: the old rule is destroyed
+// and the new one is created from the configuration alone. So a rule with conditions is only
+// moved when the configuration names its conditions. A configuration without a conditions
+// block would create the new rule without the conditions the API holds for the old one,
+// and the plan refuses that.
 func TestWAFRuleReplace(t *testing.T) {
 	t.Parallel()
 
-	response := []any{map[string]any{"type": "add_header", "custom_key": "X-Checked", "value": "yes"}}
-	unlimited := wafRuleConfig(nil)
-	delete(unlimited, "expire_date")
-	// rule is the rule 8 the API creates and answers, without the expire date for unset.
-	rule := func(overrides map[string]any, unset ...string) map[string]any {
-		created := wafRuleJSON(map[string]any{"id": 8, "created": "2026-10-03T09:00:00+0200", "modified": "2026-10-03T09:00:00+0200"})
-		maps.Copy(created, overrides)
-		for _, name := range unset {
-			delete(created, name)
+	const create = "POST /domain/1/ALL-1/waf-rules"
+	seed := map[string]any{"id": "7", "subdomain_name": wafRuleSubdomain + ".", "domain_id": 1}
+	blockless := func(overrides map[string]any) map[string]any {
+		config := wafRuleConfig(overrides)
+		delete(config, "conditions")
+		return config
+	}
+	// moved are the answers of an API that holds the passed rule 7 until it is deleted and
+	// the rule 8 on the general domain name once it is created, with the conditions the
+	// create sent.
+	moved := func(rule map[string]any) map[string]lifecycleAnswer {
+		listed := []map[string]any{rule}
+		return map[string]lifecycleAnswer{
+			wafRuleList: func(w http.ResponseWriter, r lifecycleRequest) { lifecycleData(listed...)(w, r) },
+			wafRuleDelete: func(w http.ResponseWriter, r lifecycleRequest) {
+				listed = nil
+				lifecycleData()(w, r)
+			},
+			create: func(w http.ResponseWriter, r lifecycleRequest) {
+				conditions := []any{}
+				sent, _ := r.body["conditions"].([]any)
+				for i, entry := range sent {
+					condition := maps.Clone(entry.(map[string]any))
+					condition["id"] = 80 + i
+					if condition["key"] == "" {
+						delete(condition, "key")
+					}
+					conditions = append(conditions, condition)
+				}
+				created := wafRuleJSON(map[string]any{
+					"id": 8, "subDomainName": "ALL-1.", "conditions": conditions,
+					"created": "2026-10-03T09:00:00+0200", "modified": "2026-10-03T09:00:00+0200",
+				})
+				listed = []map[string]any{created}
+				lifecycleData(created)(w, r)
+			},
 		}
-		return created
 	}
 
 	for _, tc := range []struct {
 		name string
-		// attribute is the one that forces the replacement
-		attribute string
-		config    map[string]any
-		// create is the route of the create and created the rule the API answers to it
-		create  string
-		created map[string]any
-		// check looks at what the API reads from the body of the create
-		check func(t *testing.T, body map[string]any)
+		// rule is the rule 7 the API holds and config the configuration that moves it
+		rule   map[string]any
+		config map[string]any
+		// want are the conditions the create sends and the state of the new rule holds
+		want []string
 	}{
 		{
-			name:      "another direction",
-			attribute: "direction",
-			config:    wafRuleConfig(map[string]any{"direction": "out", "actions": response}),
-			create:    wafRuleCreate,
-			created: rule(map[string]any{"direction": "out", "actions": []any{
-				map[string]any{"name": "Add header", "type": "add_header", "availablePhases": 3, "customKey": "X-Checked", "value": "yes"},
-			}}),
-			check: func(t *testing.T, body map[string]any) {
-				if body["direction"] != "out" {
-					t.Errorf("create body: direction = %v, want out", body["direction"])
-				}
-			},
+			name:   "moves a rule whose configuration names its conditions",
+			rule:   wafRuleJSON(nil),
+			config: wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}),
+			want:   []string{"url|PREFIX||/admin", "custom_header|EXACT|X-Token|placeholder"},
 		},
 		{
-			name:      "a removed expire date",
-			attribute: "expire_date",
-			config:    unlimited,
-			create:    wafRuleCreate,
-			created:   rule(nil, "expireDate"),
-			check: func(t *testing.T, body map[string]any) {
-				if date, sent := body["expireDate"]; sent {
-					t.Errorf("create body: expireDate = %v, want none", date)
-				}
-			},
-		},
-		{
-			name:      "another subdomain",
-			attribute: "subdomain_name",
-			config:    wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}),
-			create:    "POST /domain/1/ALL-1/waf-rules",
-			created:   rule(map[string]any{"subDomainName": "ALL-1."}),
-			check:     func(*testing.T, map[string]any) {},
+			name:   "moves a rule without conditions",
+			rule:   wafRuleJSON(map[string]any{"conditions": []any{}}),
+			config: blockless(map[string]any{"subdomain_name": "ALL-1"}),
+			want:   []string{},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			// The API holds the rule 7 until it is deleted and the rule 8 once it is created.
-			listed := []map[string]any{wafRuleJSON(nil)}
-			api, client := wafRuleClient(t, wafRuleDomainLookup(map[string]lifecycleAnswer{
-				wafRuleList: func(w http.ResponseWriter, r lifecycleRequest) { lifecycleData(listed...)(w, r) },
-				wafRuleDelete: func(w http.ResponseWriter, r lifecycleRequest) {
-					listed = nil
-					lifecycleData()(w, r)
-				},
-				tc.create: func(w http.ResponseWriter, r lifecycleRequest) {
-					listed = []map[string]any{tc.created}
-					lifecycleData(tc.created)(w, r)
-				},
-			}))
+			api, client := wafRuleClient(t, moved(tc.rule))
 			p := newProtocolResource(t, "myrasec_waf_rule", client)
 
-			state := p.read(wafRuleProtocolValue(p.schema.ValueType(), map[string]any{"id": "7", "subdomain_name": wafRuleSubdomain + ".", "domain_id": 1}))
+			state := p.read(wafRuleProtocolValue(p.schema.ValueType(), seed))
 			config := wafRuleProtocolValue(p.schema.ValueType(), tc.config)
-			created := wafRuleReplace(t, p, state, config, tc.attribute)
+			created := wafRuleReplace(t, p, state, config, "subdomain_name")
 
 			routes := wafRuleRoutes(api)
-			if deleted, sent := slices.Index(routes, wafRuleDelete), slices.Index(routes, tc.create); deleted < 0 || sent < deleted {
+			if deleted, sent := slices.Index(routes, wafRuleDelete), slices.Index(routes, create); deleted < 0 || sent < deleted {
 				t.Fatalf("requests = %v, want the delete of the rule 7 and then the create", routes)
 			}
-			tc.check(t, wafRuleSent(t, api, tc.create).body)
+			if sent := wafRuleSentConditions(wafRuleSent(t, api, create).body); !slices.Equal(sent, tc.want) {
+				t.Errorf("create body: conditions = %v, want %v", sent, tc.want)
+			}
 			if id := valueText(t, p.attributes(created)["id"]); id != "8" {
 				t.Errorf("state: id = %s, want the rule 8", id)
+			}
+			if conditions, known := wafRuleProtocolConditions(t, p, created); !known || !slices.Equal(conditions, tc.want) {
+				t.Errorf("state: conditions = %v (known = %t), want %v", conditions, known, tc.want)
 			}
 
 			// A refresh of the new rule leaves nothing to plan.
@@ -946,25 +1178,44 @@ func TestWAFRuleReplace(t *testing.T) {
 		})
 	}
 
-	// Another expire date is no reason for a new rule, the API takes it with an update.
-	t.Run("another expire date is an update", func(t *testing.T) {
+	// A subdomain that is only known after the plan counts as another one.
+	for name, subdomain := range map[string]any{"another subdomain": "ALL-1", "a subdomain that is unknown at the plan": tftypes.UnknownValue} {
+		t.Run("refuses to move a rule with conditions without a conditions block/"+name, func(t *testing.T) {
+			t.Parallel()
+			api, client := wafRuleClient(t, moved(wafRuleJSON(nil)))
+			p := newProtocolResource(t, "myrasec_waf_rule", client)
+
+			state := p.read(wafRuleProtocolValue(p.schema.ValueType(), seed))
+			config := wafRuleProtocolValue(p.schema.ValueType(), blockless(map[string]any{"subdomain_name": subdomain}))
+			plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+				TypeName: p.name, PriorState: p.encode(state), ProposedNewState: p.encode(p.proposed(state, config)), Config: p.encode(config),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			const want = "Write the conditions into the configuration before the rule is moved"
+			refused := slices.ContainsFunc(plan.Diagnostics, func(diagnostic *tfprotov5.Diagnostic) bool {
+				return diagnostic.Severity == tfprotov5.DiagnosticSeverityError && strings.Contains(diagnostic.Summary+diagnostic.Detail, want)
+			})
+			if !refused {
+				t.Errorf("plan diagnostics = %v, want an error that holds %q", plan.Diagnostics, want)
+			}
+			if routes := wafRuleRoutes(api); slices.Contains(routes, wafRuleDelete) || slices.Contains(routes, create) {
+				t.Errorf("requests = %v, want neither a delete nor a create", routes)
+			}
+		})
+	}
+
+	// The plan of lifecyclePlan carries no configuration the way Terraform passes it, so
+	// the provider cannot tell whether the conditions block is missing. Such a plan is not
+	// refused.
+	t.Run("does not refuse a plan it cannot judge", func(t *testing.T) {
 		t.Parallel()
-		changed, replacing := lifecyclePlan(t, resourceMyrasecWAFRule(), wafRuleState(nil, nil), wafRuleConfig(map[string]any{"expire_date": "2027-06-01T00:00:00+02:00"}))
-		if !slices.Equal(changed, []string{"expire_date"}) || len(replacing) != 0 {
-			t.Errorf("plan changes %v and replaces because of %v, want an update of the expire date", changed, replacing)
+		changed, replacing := lifecyclePlan(t, resourceMyrasecWAFRule(), wafRuleState(nil, nil), blockless(map[string]any{"subdomain_name": "ALL-1"}))
+		if !slices.Contains(changed, "subdomain_name") || !slices.Equal(replacing, []string{"subdomain_name"}) {
+			t.Errorf("plan changes %v and replaces because of %v, want a new rule because of the subdomain", changed, replacing)
 		}
-	})
-
-	// A date that is only known after the plan, the result of a function or an attribute of
-	// another resource, is no removed date.
-	t.Run("an expire date that is unknown at the plan is an update", func(t *testing.T) {
-		t.Parallel()
-		_, client := wafRuleClient(t, map[string]lifecycleAnswer{wafRuleList: lifecycleData(wafRuleJSON(nil))})
-		p := newProtocolResource(t, "myrasec_waf_rule", client)
-
-		state := p.read(wafRuleProtocolValue(p.schema.ValueType(), map[string]any{"id": "7", "subdomain_name": wafRuleSubdomain + ".", "domain_id": 1}))
-		config := wafRuleProtocolValue(p.schema.ValueType(), wafRuleConfig(map[string]any{"expire_date": tftypes.UnknownValue}))
-		wafRuleUpdatePlanned(t, p, state, config, "expire_date")
 	})
 }
 
@@ -1082,6 +1333,12 @@ func TestWAFRuleImport(t *testing.T) {
 		}
 		if planned, _ := lifecyclePlan(t, resourceMyrasecWAFRule(), states[0], wafRuleConfig(nil)); len(planned) != 0 {
 			t.Errorf("plan after the import changes %v, want nothing", planned)
+		}
+		// A configuration without a conditions block keeps the conditions of the import.
+		blockless := wafRuleConfig(nil)
+		delete(blockless, "conditions")
+		if planned, _ := lifecyclePlan(t, resourceMyrasecWAFRule(), states[0], blockless); len(planned) != 0 {
+			t.Errorf("plan after the import into a configuration without conditions changes %v, want nothing", planned)
 		}
 		// The API takes the subdomain of the filter with or without the trailing dot.
 		if filter := api.last(wafRuleList).query.Get("subDomain"); strings.TrimSuffix(filter, ".") != wafRuleSubdomain {
