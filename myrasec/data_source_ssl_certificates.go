@@ -256,7 +256,9 @@ func listSSLCertificates(meta any, domainName string, params map[string]string) 
 		return nil, diags
 	}
 
-	certificates, err := listPages(params, func(row myrasec.SSLCertificate) int { return embeddedCertificate(row.Certificate).ID }, func(params map[string]string) ([]myrasec.SSLCertificate, error) {
+	// The endpoint has a fixed order of its own for the certificates. The result keeps that
+	// order.
+	certificates, err := listPagesInEndpointOrder(params, func(row myrasec.SSLCertificate) int { return embeddedCertificate(row.Certificate).ID }, func(params map[string]string) ([]myrasec.SSLCertificate, error) {
 		return client.ListSSLCertificates(domain.ID, params)
 	})
 	if err != nil {

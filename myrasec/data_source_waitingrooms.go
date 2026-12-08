@@ -187,7 +187,9 @@ func listWaitingRoomsForSubDomain(meta any, subDomainName string, params map[str
 
 	client := meta.(*myrasec.API)
 
-	waitingRooms, err := listPages(params, func(row myrasec.WaitingRoom) int { return row.ID }, func(params map[string]string) ([]myrasec.WaitingRoom, error) {
+	// The endpoint has a fixed order of its own for the waiting rooms. The result keeps that
+	// order.
+	waitingRooms, err := listPagesInEndpointOrder(params, func(row myrasec.WaitingRoom) int { return row.ID }, func(params map[string]string) ([]myrasec.WaitingRoom, error) {
 		return client.ListWaitingRoomsForSubDomain(subDomainName, params)
 	})
 	if err != nil {
@@ -208,7 +210,9 @@ func listWaitingRoomsForDomain(meta any, domainId int, params map[string]string)
 
 	client := meta.(*myrasec.API)
 
-	waitingRooms, err := listPages(params, func(row myrasec.WaitingRoom) int { return row.ID }, func(params map[string]string) ([]myrasec.WaitingRoom, error) {
+	// The endpoint has a fixed order of its own for the waiting rooms. The result keeps that
+	// order.
+	waitingRooms, err := listPagesInEndpointOrder(params, func(row myrasec.WaitingRoom) int { return row.ID }, func(params map[string]string) ([]myrasec.WaitingRoom, error) {
 		return client.ListWaitingRoomsForDomain(domainId, params)
 	})
 	if err != nil {
