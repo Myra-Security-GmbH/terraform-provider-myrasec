@@ -62,12 +62,18 @@ func (c Config) validate() error {
 	return err.ErrorOrNil()
 }
 
-// validateAPIBaseURL checks the configured API base URL: it must carry the %s placeholder for
-// the API method, name a host and use https. Plain http is accepted for the local machine and,
-// with allow_insecure_http, for any host.
+// validateAPIBaseURL checks the configured API base URL: it must end with the one %s
+// placeholder for the API method, name a host and use https. Plain http is accepted for the
+// local machine and, with allow_insecure_http, for any host. Text behind the placeholder is
+// refused because the API may answer some methods for such a path and not others: with a
+// trailing slash it answers a read and takes a delete for one of an object that is gone.
 func validateAPIBaseURL(baseURL string, allowInsecureHTTP bool) error {
 	if !strings.Contains(baseURL, "%s") {
 		return fmt.Errorf("API base URL must contain the %%s placeholder for the API method, for example %s", myrasec.APIBaseURL)
+	}
+
+	if strings.Count(baseURL, "%s") != 1 || !strings.HasSuffix(baseURL, "%s") {
+		return fmt.Errorf("API base URL must end with the %%s placeholder for the API method and hold it once, for example %s", myrasec.APIBaseURL)
 	}
 
 	// url.Parse rejects the placeholder as a broken escape sequence

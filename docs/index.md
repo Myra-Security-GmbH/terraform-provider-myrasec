@@ -41,7 +41,7 @@ The following arguments are supported in the `provider` block. Most of them can 
 * `secret` (Optional) The secret part of the API key. Environment variable `MYRASEC_API_SECRET`.
 * `api_token` (Optional) An API token, used instead of `api_key` and `secret`. Environment variable `MYRASEC_API_TOKEN`.
 * `language` (Optional) The API language. Default `en`.
-* `api_base_url` (Optional) API base URL with the `%s` placeholder for the API method. It must use `https`. A plain `http` URL is refused unless it points to the local machine or `allow_insecure_http` is set. Default `https://apiv2.myracloud.com/%s`. Environment variable `MYRASEC_API_BASE_URL`.
+* `api_base_url` (Optional) API base URL with the `%s` placeholder for the API method. It must use `https`. A plain `http` URL is refused unless it points to the local machine or `allow_insecure_http` is set. Default `https://apiv2.myracloud.com/%s`. Environment variable `MYRASEC_API_BASE_URL`. The URL must end with the placeholder. See [Wrong API base URL](#wrong-api-base-url).
 * `api_cache_ttl` (Optional) Lifetime of cached API responses in seconds. Default `30`. Environment variable `MYRASEC_API_CACHE_TTL`.
 * `allow_insecure_http` (Optional) Allow a plain `http` API base URL on a host other than the local machine. The API credentials are sent in clear text then, use it for a test endpoint only. Default `false`. Environment variable `MYRASEC_ALLOW_INSECURE_HTTP`.
 * `proxy` (Optional) URL of a proxy for the API requests, for example `http://proxy.example.com:3128`. The scheme is required: `http`, `https`, `socks5` and `socks5h` are supported. The URL can carry the credentials for the proxy (`http://user:password@proxy.example.com:3128`), with reserved characters such as `#`, `/`, `?` or `@` percent-encoded. Only a proxy reached over `https` receives them encrypted. Environment variable `MYRASEC_PROXY`. See [Transport](#transport) for the details and for the behaviour without it.
@@ -57,3 +57,7 @@ Lists are read in pages of 250 entries. An import whose final read fails reports
 ## Variables
 Some attributes in the resources require specific values, therefore we created a list of variables that you can import to your terraform project:
 [Variable list](variables.md)
+
+## Wrong API base URL
+
+The API answers a path it does not know like an object that does not exist. With a wrong path in `api_base_url` every object would look deleted. Before the provider drops a resource from the state or destroys one, it therefore asks the API for the user of the credentials (`user/me`). When that request is answered with "does not exist" or HTTP 404 as well, the provider keeps the resource and reports that the API does not know `api_base_url`. A gateway in front of the API has to let this request through.

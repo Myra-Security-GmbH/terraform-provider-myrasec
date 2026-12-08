@@ -9,7 +9,17 @@ import (
 
 // Provider retruns a terraform.ResourceProvider.
 func Provider() *schema.Provider {
-	return &schema.Provider{
+	provider, _ := newProvider()
+
+	return provider
+}
+
+// newProvider builds the provider and returns it with the guard that stands around the read,
+// the delete and the import of its resources. They take "does not exist" as the answer for
+// an object that is gone. The API gives the same answer for a route it does not know, see
+// guardAPIBaseURL.
+func newProvider() (*schema.Provider, *apiBaseURLGuard) {
+	provider := &schema.Provider{
 		Schema: map[string]*schema.Schema{
 			"api_key": {
 				Type:        schema.TypeString,
@@ -134,6 +144,8 @@ func Provider() *schema.Provider {
 		},
 		ConfigureContextFunc: providerConfigure,
 	}
+
+	return provider, guardAPIBaseURL(provider.ResourcesMap)
 }
 
 // providerConfigure ...
