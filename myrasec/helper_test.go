@@ -196,6 +196,152 @@ func TestListPagesCollectsAllPages(t *testing.T) {
 	}
 }
 
+// TestPageWalkOrder pins the order a page walk asks for. The list endpoints return their rows
+// in no fixed order unless one is requested, so every page of a walk carries the same sort
+// parameter. A caller keeps the order it set. A list that is read in the order of the
+// endpoint itself is walked without the parameter, also with a map that was used before.
+func TestPageWalkOrder(t *testing.T) {
+	ordered := func(params map[string]string, fetch func(map[string]string) ([]int, error)) ([]int, error) {
+		return listPages(params, func(row int) int { return row }, fetch)
+	}
+	inEndpointOrder := func(params map[string]string, fetch func(map[string]string) ([]int, error)) ([]int, error) {
+		return listPagesInEndpointOrder(params, func(row int) int { return row }, fetch)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		list   func(map[string]string, func(map[string]string) ([]int, error)) ([]int, error)
+		params map[string]string
+		// want is the sort parameter of every request, absent stands for a request without it
+		want   string
+		absent bool
+	}{
+		{name: "no parameters", list: ordered, params: nil, want: "id:asc"},
+		{name: "other parameters", list: ordered, params: map[string]string{"search": "x"}, want: "id:asc"},
+		{name: "an order of the caller", list: ordered, params: map[string]string{"sort": "name:desc"}, want: "name:desc"},
+		{name: "the order of the endpoint", list: inEndpointOrder, params: nil, absent: true},
+		{name: "the order of the endpoint with other parameters", list: inEndpointOrder, params: map[string]string{"search": "x"}, absent: true},
+		{name: "the order of the endpoint with an order of the caller", list: inEndpointOrder, params: map[string]string{"sort": "name:desc"}, want: "name:desc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Two walks with the same map: the second one must ask like the first.
+			for walk := 1; walk <= 2; walk++ {
+				pages := [][]int{pageOfInts(1, listPageSize), pageOfInts(listPageSize+1, listPageSize), pageOfInts(2*listPageSize+1, 3)}
+				calls := 0
+				rows, err := tc.list(tc.params, func(params map[string]string) ([]int, error) {
+					calls++
+					order, set := params["sort"]
+					if set == tc.absent || order != tc.want {
+						t.Errorf("walk %d, page %d: sort = %q (set %v), want %q (absent %v)", walk, calls, order, set, tc.want, tc.absent)
+					}
+					return pages[calls-1], nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if calls != len(pages) || len(rows) != 2*listPageSize+3 {
+					t.Errorf("walk %d: calls = %d, rows = %d, want %d and %d", walk, calls, len(rows), len(pages), 2*listPageSize+3)
+				}
+			}
+		})
+	}
+}
+
+// TestFindInPagesWalksAgainBeforeARowIsMissing pins the second walk. The pages of a list are
+// cut by position: a row of an earlier page that is deleted while the walk runs moves every
+// later row up by one. The row at the start of the next page is then skipped. A row that a
+// walk over more than one page did not find is looked for once more.
+func TestFindInPagesWalksAgainBeforeARowIsMissing(t *testing.T) {
+	id := func(row int) int { return row }
+	// lists returns a fetch that counts the requests and serves the passed lists one after
+	// the other, a new one with every first page.
+	lists := func(requests *int, walks ...[]int) func(map[string]string) ([]int, error) {
+		walk := -1
+		return func(params map[string]string) ([]int, error) {
+			*requests++
+			page, err := strconv.Atoi(params["page"])
+			if err != nil {
+				return nil, err
+			}
+			if page == 1 {
+				walk++
+			}
+			rows := walks[min(walk, len(walks)-1)]
+			from := min((page-1)*listPageSize, len(rows))
+
+			return rows[from:min(from+listPageSize, len(rows))], nil
+		}
+	}
+
+	// The list of the first walk as its two page requests see it: row 3 is deleted between
+	// them, so the second page starts one row late and row 251 is on neither page.
+	full := pageOfInts(1, listPageSize+50)
+	shifted := append(pageOfInts(1, listPageSize), pageOfInts(listPageSize+2, 49)...)
+	after := slices.DeleteFunc(slices.Clone(full), func(row int) bool { return row == 3 })
+
+	t.Run("a row skipped by a deletion is found by the second walk", func(t *testing.T) {
+		requests := 0
+		found, err := findInPages(nil, id, lists(&requests, shifted, after), func(row int) bool { return row == listPageSize+1 })
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Two pages of the first walk, then the first page of the second one, which holds
+		// the row now.
+		if found == nil || *found != listPageSize+1 || requests != 3 {
+			t.Errorf("found = %v, requests = %d, want row %d with the third request", found, requests, listPageSize+1)
+		}
+	})
+
+	t.Run("a row that is gone is missing after two walks", func(t *testing.T) {
+		requests := 0
+		found, err := findInPages(nil, id, lists(&requests, full), func(row int) bool { return row == 9999 })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found != nil || requests != 4 {
+			t.Errorf("found = %v, requests = %d, want no row after two walks of two pages", found, requests)
+		}
+	})
+
+	t.Run("a list of one page is read once", func(t *testing.T) {
+		requests := 0
+		found, err := findInPages(nil, id, lists(&requests, pageOfInts(1, 7)), func(row int) bool { return row == 9999 })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found != nil || requests != 1 {
+			t.Errorf("found = %v, requests = %d, want no row after one request", found, requests)
+		}
+	})
+
+	t.Run("a row that is found ends the search", func(t *testing.T) {
+		requests := 0
+		found, err := findInPages(nil, id, lists(&requests, full), func(row int) bool { return row == listPageSize+1 })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found == nil || requests != 2 {
+			t.Errorf("found = %v, requests = %d, want the row after one walk", found, requests)
+		}
+	})
+
+	t.Run("an error of the second walk is reported", func(t *testing.T) {
+		failure := errors.New("listing failed")
+		requests := 0
+		list := lists(new(int), full)
+		_, err := findInPages(nil, id, func(params map[string]string) ([]int, error) {
+			requests++
+			if requests > 2 {
+				return nil, failure
+			}
+			return list(params)
+		}, func(row int) bool { return row == 9999 })
+		if !errors.Is(err, failure) {
+			t.Errorf("error = %v, want %v", err, failure)
+		}
+	})
+}
+
 func TestListPagesPropagatesError(t *testing.T) {
 	want := errors.New("listing failed")
 	calls := 0
@@ -250,8 +396,10 @@ func TestFindInPages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if calls != 2 {
-			t.Errorf("fetch was called %d times, want 2", calls)
+		// Two pages of the first walk. The second walk, which a list of more than one page
+		// gets before a row counts as missing, ends with its empty first page.
+		if calls != 3 {
+			t.Errorf("fetch was called %d times, want 3", calls)
 		}
 	})
 }
