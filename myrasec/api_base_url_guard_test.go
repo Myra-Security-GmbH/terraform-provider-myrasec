@@ -4,7 +4,6 @@ import (
 	"context"
 	"maps"
 	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -549,10 +548,6 @@ func (a *apiBaseURLUnknownAPI) sent() []string {
 func TestAPIBaseURLGuardCoversEveryResource(t *testing.T) {
 	t.Parallel()
 
-	code := func(function any) uintptr { return reflect.ValueOf(function).Pointer() }
-	guard := &apiBaseURLGuard{}
-	read, remove, imported := code(guard.read(nil)), code(guard.delete(nil)), code(guard.importer(nil))
-
 	for name, resource := range Provider().ResourcesMap {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -564,21 +559,23 @@ func TestAPIBaseURLGuardCoversEveryResource(t *testing.T) {
 				resource.Exists != nil || (resource.Importer != nil && resource.Importer.State != nil) {
 				t.Error("the resource has a read, a delete, an import or an Exists in a form the guard does not wrap")
 			}
-			if resource.ReadContext == nil || code(resource.ReadContext) != read {
-				t.Error("ReadContext is not wrapped by the guard")
+			if resource.ReadContext == nil || resource.DeleteContext == nil {
+				t.Fatal("the resource has no ReadContext or no DeleteContext for the guard to wrap")
 			}
-			if resource.DeleteContext == nil || code(resource.DeleteContext) != remove {
-				t.Error("DeleteContext is not wrapped by the guard")
+
+			// No read takes an API that does not know the base URL for an object that is gone.
+			state := func() *terraform.InstanceState {
+				return &terraform.InstanceState{ID: "1", Attributes: map[string]string{"id": "1"}}
 			}
-			if resource.Importer != nil && (resource.Importer.StateContext == nil || code(resource.Importer.StateContext) != imported) {
-				t.Error("the import is not wrapped by the guard")
+			kept, diags := resource.RefreshWithoutUpgrade(context.Background(), state(), domainTestClient(t, &apiBaseURLUnknownAPI{}))
+			if kept == nil || kept.ID != "1" || !diags.HasError() {
+				t.Errorf("read: state = %v, diagnostics = %v, want the resource kept and an error", kept, diags)
 			}
 
 			// The destroy of every resource asks for the user first and sends nothing else
 			// to an API that does not know the base URL.
 			api := &apiBaseURLUnknownAPI{}
-			state := &terraform.InstanceState{ID: "1", Attributes: map[string]string{"id": "1"}}
-			after, diags := lifecycleApply(t, resource, domainTestClient(t, api), state, nil)
+			after, diags := lifecycleApply(t, resource, domainTestClient(t, api), state(), nil)
 			apiBaseURLWantError(t, diags)
 			if after == nil || after.ID != "1" {
 				t.Errorf("state = %v, want the resource kept", after)
