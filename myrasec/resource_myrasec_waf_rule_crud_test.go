@@ -1579,10 +1579,11 @@ func wafRuleSortFixture(domain int, subdomain string, client func(*testing.T, ma
 	return lifecycleSortFixture{
 		resource: "myrasec_waf_rule", what: "WAF rule", first: 1, absent: -1,
 		list: fmt.Sprintf("GET /domain/%d/waf-rules", domain), create: "POST " + path, item: path + "/%d", removal: "/domain/waf-rules/%d", current: "/domain/waf-rules/%d",
-		filter:  map[string]string{"subDomain": subdomain + "."},
-		context: subdomainSortContext("waf_rule", domain, subdomain),
-		client:  client,
-		route:   func(route string) string { return wafRuleRoute.ReplaceAllString(route, "$1$2") },
+		filter:    map[string]string{"subDomain": subdomain + "."},
+		context:   subdomainSortContext("waf_rule", domain, subdomain),
+		client:    client,
+		readsBack: true,
+		route:     func(route string) string { return wafRuleRoute.ReplaceAllString(route, "$1$2") },
 		config: func(n int) map[string]any {
 			config := wafRuleConfig(map[string]any{"subdomain_name": subdomain, "name": fmt.Sprintf("rule %d", n)})
 			delete(config, "sort")

@@ -7,12 +7,14 @@ import (
 	"maps"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -341,6 +343,9 @@ type lifecycleSortFixture struct {
 	// equal returns the body of an object the API holds that the resource takes over when
 	// the create of the object n is refused. It is nil for a resource that takes none over.
 	equal func(n int) map[string]any
+	// readsBack tells that the create reads the new object after it was created. A resource
+	// that does not takes its state from the answer to the create.
+	readsBack bool
 }
 
 // lifecycleSortRun is a stand-in with one sort context and a client that talks to it.
@@ -606,6 +611,55 @@ func lifecycleHeldTogether(next http.Handler, route string, wait time.Duration) 
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// lifecycleWithoutNetwork hands the requests of a client to the stand-in without a network.
+// The clock of a test (testing/synctest) only moves while nothing waits for the network.
+type lifecycleWithoutNetwork struct {
+	handler http.Handler
+}
+
+func (n lifecycleWithoutNetwork) RoundTrip(r *http.Request) (*http.Response, error) {
+	recorder := httptest.NewRecorder()
+	n.handler.ServeHTTP(recorder, r)
+	resp := recorder.Result()
+	resp.Request = r
+	return resp, nil
+}
+
+// afterCreate lets the client of the run talk to the stand-in through a filter: once the
+// create was answered, every read the function picks is answered with the status and the
+// message and does not reach the stand-in.
+func (run *lifecycleSortRun) afterCreate(picked func(r *http.Request) bool, status int, message string) {
+	var created atomic.Bool
+	run.client = domainTestClient(run.t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if created.Load() && r.Method == http.MethodGet && picked(r) {
+			accessError(w, status, message)
+			return
+		}
+		run.api.ServeHTTP(w, r)
+
+		route := r.Method + " " + r.URL.Path
+		if run.f.route != nil {
+			route = run.f.route(route)
+		}
+		if route == run.f.create {
+			created.Store(true)
+		}
+	}))
+}
+
+// unlocked reports whether the lock of the sort context of the run is free.
+func (run *lifecycleSortRun) unlocked() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	unlock, waited := lockSortContext(ctx, run.f.context, run.f.what)
+	if waited != nil {
+		return false
+	}
+	unlock()
+	return true
 }
 
 // lifecycleHeldOpen holds every request the function picks until release is closed and
@@ -937,16 +991,25 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 		}
 	})
 
-	// With the value of the state the update could move a sibling, so it is not sent.
+	// With the value of the state the update could move a sibling, so it is not sent. An
+	// object the API no longer holds is not written at all: the next refresh drops it. The
+	// API answers "does not exist" for an object that is gone and for one whose subdomain,
+	// domain or tag is gone.
 	for _, tc := range []struct {
 		name string
-		// gone tells that the object was deleted outside of Terraform
+		// gone tells that the object was deleted outside of Terraform. failing is the answer
+		// to the read of the value otherwise.
 		gone    bool
+		failing lifecycleAnswer
 		summary string
 		parts   []string
 	}{
-		{name: "the value cannot be read", summary: "Error reading the sort value of the " + common.what, parts: []string{"the configuration sets no sort", "server error"}},
+		{
+			name: "the value cannot be read", failing: lifecycleRefusal(http.StatusInternalServerError, "server error"),
+			summary: "Error reading the sort value of the " + common.what, parts: []string{"the configuration sets no sort", "server error"},
+		},
 		{name: "the object is gone", gone: true, summary: common.what + " 1 no longer exists, run terraform plan again"},
+		{name: "the API answers that it does not exist", failing: lifecycleGone, summary: common.what + " 1 no longer exists, run terraform plan again"},
 	} {
 		t.Run("an update without a sort is not sent when "+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -957,7 +1020,7 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 				answer := answers[f.currentRoute(1)]
 				answers[f.currentRoute(1)] = func(w http.ResponseWriter, r lifecycleRequest) {
 					if failing.Load() {
-						lifecycleRefusal(http.StatusInternalServerError, "server error")(w, r)
+						tc.failing(w, r)
 						return
 					}
 					answer(w, r)
@@ -1020,6 +1083,139 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 			run.settled([]*lifecycleSortObject{o}, []any{nil}, []int{4})
 		})
 	}
+
+	// A create whose request went through keeps the ID of the new object also when the read
+	// after it does not find the object: Terraform then holds the resource as tainted. The
+	// lock was given back with the answer to the create, the read runs outside of it.
+	if common.readsBack {
+		t.Run("a new object without a sort that its read does not find keeps its ID", func(t *testing.T) {
+			t.Parallel()
+			f := fixture(lifecycleSortScope())
+			run := f.start(t, []int{3}, nil)
+			run.afterCreate(func(*http.Request) bool { return true }, http.StatusForbidden, "The entity does not exist.")
+
+			o := run.object(1)
+			resp := o.answer(context.Background(), o.config(nil, false))
+			o.refused(resp, "created "+f.what+" 1 could not be found during read-back")
+			if sent := run.sent(f.create); !run.listedBeforeCreate() || sent != 4 {
+				t.Errorf("requests = %v with the sort %d, want the siblings read and the sort 4", run.routes(), sent)
+			}
+			state, err := resp.NewState.Unmarshal(o.p.schema.ValueType())
+			if err != nil || state.IsNull() {
+				t.Fatalf("state = %v (%v), want the new object kept", state, err)
+			}
+			if o.state = state; o.id() != 1 {
+				t.Errorf("ID in the state = %d, want 1", o.id())
+			}
+			if !run.unlocked() {
+				t.Error("the lock of the context is still held after the create")
+			}
+		})
+	}
+
+	// An object taken over after a refused create is not one this run created. When its
+	// read fails or does not find it the create keeps no ID and nothing of the sort it asked
+	// for: the object stays where it is. The search for the equal object passes here, the
+	// read after it is the one that is answered with the failure.
+	if common.equal != nil {
+		for name, tc := range map[string]struct {
+			status  int
+			message string
+			summary string
+		}{
+			"does not find": {status: http.StatusForbidden, message: "The entity does not exist.", summary: "existing " + common.what + " 1000 could not be found during read-back"},
+			"cannot read":   {status: http.StatusInternalServerError, message: "server error"},
+		} {
+			t.Run("an object taken over without a sort that its read "+name+" keeps no ID", func(t *testing.T) {
+				t.Parallel()
+				f := fixture(lifecycleSortScope())
+				run := f.start(t, nil, func(answers map[string]lifecycleAnswer) {
+					answers[f.create] = lifecycleRefusal(http.StatusBadRequest, "create refused")
+				})
+				run.sorted.add(4, f.equal(1))
+				run.afterCreate(func(r *http.Request) bool { return r.URL.Query().Get("search") == "" }, tc.status, tc.message)
+
+				o := run.object(1)
+				resp := o.answer(context.Background(), o.config(nil, false))
+				if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Severity != tfprotov5.DiagnosticSeverityError || (tc.summary != "" && resp.Diagnostics[0].Summary != tc.summary) {
+					t.Fatalf("diagnostics = %v, want one error %q", resp.Diagnostics, tc.summary)
+				}
+				if tc.summary == "" && !strings.Contains(resp.Diagnostics[0].Detail, tc.message) {
+					t.Errorf("error = %s, want %q in it", resp.Diagnostics[0].Detail, tc.message)
+				}
+				if state, err := resp.NewState.Unmarshal(o.p.schema.ValueType()); err != nil || !state.IsNull() {
+					t.Errorf("state = %v (%v), want none", state, err)
+				}
+				if !run.unlocked() {
+					t.Error("the lock of the context is still held after the create")
+				}
+				if held := run.sorted.sorts(); held[lifecycleSortedSeed] != 4 || len(run.sorted.moved()) != 0 {
+					t.Errorf("sort values at the API = %v, want the object left at 4 and nobody moved", held)
+				}
+			})
+		}
+	}
+
+	// The timeout of a create and of an update covers the wait for the other writes to the
+	// context. Its default has to leave room for a queue of them: a write that waits for
+	// more than half a minute, which was the default, still gets its turn. The clock of the
+	// test stands in for the wait. It only moves while nothing waits for the network, so the
+	// client talks to the stand-in without one.
+	t.Run("a write that waits longer than half a minute for its turn succeeds", func(t *testing.T) {
+		t.Parallel()
+		f := fixture(lifecycleSortScope())
+		run := f.start(t, []int{3}, nil)
+		resource := Provider().ResourcesMap[f.resource]
+
+		synctest.Test(t, func(t *testing.T) {
+			if err := run.client.SetHTTPClient(&http.Client{Transport: lifecycleWithoutNetwork{run.api}}); err != nil {
+				t.Fatal(err)
+			}
+
+			// write applies the configuration while another write holds the lock for 31 seconds.
+			write := func(state *terraform.InstanceState, config map[string]any) *terraform.InstanceState {
+				prior := &terraform.InstanceState{RawConfig: lifecycleRawConfig(t, resource, config)}
+				if state != nil {
+					prior.ID, prior.Attributes = state.ID, maps.Clone(state.Attributes)
+				}
+				diff, err := resource.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(config), run.client)
+				if err != nil || diff == nil {
+					t.Fatalf("plan = %v (%v), want a change", diff, err)
+				}
+
+				unlock, waited := lockSortContext(context.Background(), f.context, f.what)
+				if waited != nil {
+					t.Fatal(waited)
+				}
+				type result struct {
+					state *terraform.InstanceState
+					diags diag.Diagnostics
+				}
+				done := make(chan result, 1)
+				go func() {
+					state, diags := resource.Apply(context.Background(), prior, diff, run.client)
+					done <- result{state, diags}
+				}()
+				time.Sleep(31 * time.Second)
+				unlock()
+
+				applied := <-done
+				if len(applied.diags) != 0 || applied.state == nil || applied.state.ID == "" {
+					t.Fatalf("state = %v, diagnostics = %v, want the write done after the wait", applied.state, applied.diags)
+				}
+				return applied.state
+			}
+
+			created := write(nil, f.config(1))
+			changed := f.config(1)
+			changed[f.change] = f.value
+			write(created, changed)
+		})
+
+		if held := run.sorted.sorts(); held[1] != 4 {
+			t.Errorf("sort values at the API = %v, want the new object at 4", held)
+		}
+	})
 
 	// Terraform creates siblings at the same time. Two creates that both read the highest
 	// value before either is sent would ask for the same one and the second would move the

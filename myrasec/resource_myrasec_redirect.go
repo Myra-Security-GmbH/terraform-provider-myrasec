@@ -109,9 +109,11 @@ func resourceMyrasecRedirect() *schema.Resource {
 				Description: "Stores domain Id for subdomain.",
 			},
 		},
+		// A create and an update wait for the other writes to their sort context, see
+		// lockSortContext. The timeout covers that wait and every request after it.
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(5 * time.Minute),
+			Update: schema.DefaultTimeout(5 * time.Minute),
 		},
 	}
 }

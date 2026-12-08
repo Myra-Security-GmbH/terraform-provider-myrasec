@@ -932,7 +932,8 @@ func TestTagWAFRuleSort(t *testing.T) {
 		return lifecycleSortFixture{
 			resource: "myrasec_tag_waf_rule", what: "tag WAF rule", first: 1, absent: -1,
 			list: "GET " + path, create: "POST " + path, item: path + "/%d", removal: path + "/%d", current: path + "/%d",
-			context: tagSortContext("tag_waf_rule", tag),
+			context:   tagSortContext("tag_waf_rule", tag),
+			readsBack: true,
 			client: func(t *testing.T, answers map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API) {
 				answers[fmt.Sprintf("GET /tags/%d", tag)] = lifecycleData(map[string]any{
 					"id": tag, "name": "edge", "type": "WAF", "sort": 10, "global": false, "assignments": []any{},

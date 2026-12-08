@@ -697,8 +697,9 @@ func redirectSortFixture(domain int, subdomain string, client func(*testing.T, m
 	return lifecycleSortFixture{
 		resource: "myrasec_redirect", what: "redirect", first: 0, absent: 0,
 		list: "GET " + path, create: "POST " + path, item: path + "/%d", removal: path + "/%d", current: path + "/%d",
-		context: subdomainSortContext("redirect", domain, subdomain),
-		client:  client,
+		context:   subdomainSortContext("redirect", domain, subdomain),
+		client:    client,
+		readsBack: true,
 		config: func(n int) map[string]any {
 			return map[string]any{"subdomain_name": subdomain, "source": fmt.Sprintf("/old-%d", n), "destination": "/new", "type": "permanent", "matching_type": "prefix"}
 		},

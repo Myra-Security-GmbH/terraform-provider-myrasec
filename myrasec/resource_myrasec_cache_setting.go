@@ -108,9 +108,11 @@ func resourceMyrasecCacheSetting() *schema.Resource {
 				Description: "Stores domain ID of the subdomain.",
 			},
 		},
+		// A create and an update wait for the other writes to their sort context, see
+		// lockSortContext. The timeout covers that wait and every request after it.
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(5 * time.Minute),
+			Update: schema.DefaultTimeout(5 * time.Minute),
 		},
 	}
 }
@@ -276,11 +278,13 @@ func resourceMyrasecCacheSettingUpdate(ctx context.Context, d *schema.ResourceDa
 		current, err := findInPages(map[string]string{"sort": sortedByID}, idOfCacheSetting, func(params map[string]string) ([]myrasec.CacheSetting, error) {
 			return client.ListCacheSettingsContext(ctx, domainID, subDomainName, params)
 		}, func(row myrasec.CacheSetting) bool { return row.ID == settingID })
+		// A list the API answers with "does not exist" holds no cache setting: the subdomain
+		// or its domain is gone and the cache setting with it.
+		if isNotFoundError(err) || (err == nil && current == nil) {
+			return diag.Errorf("cache setting %d no longer exists, run terraform plan again", settingID)
+		}
 		if err != nil {
 			return sortReadError("cache setting", settingID, err)
-		}
-		if current == nil {
-			return diag.Errorf("cache setting %d no longer exists, run terraform plan again", settingID)
 		}
 		setting.Sort = current.Sort
 	}
