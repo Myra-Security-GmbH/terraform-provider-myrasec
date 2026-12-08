@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
-	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
@@ -139,20 +138,12 @@ func lifecycleText(t *testing.T, object map[string]any) string {
 }
 
 // lifecycleApply plans the configuration against the state and applies the plan, like a
-// terraform apply without the refresh. A nil configuration destroys the resource. Like
-// Terraform it hands the configuration as it is written to the plan and to the apply.
+// terraform apply without the refresh. A nil configuration destroys the resource.
 func lifecycleApply(t *testing.T, r *schema.Resource, client *myrasec.API, state *terraform.InstanceState, config map[string]any) (*terraform.InstanceState, diag.Diagnostics) {
 	t.Helper()
 	if config == nil {
 		return r.Apply(context.Background(), state, &terraform.InstanceDiff{Destroy: true}, client)
 	}
-
-	// The SDK takes the written configuration from the prior state. A new resource has an
-	// empty one.
-	if state == nil {
-		state = &terraform.InstanceState{}
-	}
-	state.RawConfig = lifecycleRawConfig(t, r, config)
 
 	diff, err := r.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), client)
 	if err != nil {
@@ -162,57 +153,6 @@ func lifecycleApply(t *testing.T, r *schema.Resource, client *myrasec.API, state
 		t.Fatal("the plan holds no change to apply")
 	}
 	return r.Apply(context.Background(), state, diff, client)
-}
-
-// lifecycleRawConfig builds the configuration as it is written from the one of a test: an
-// attribute the test leaves out is null and unknownVariableValue stands for a value that is
-// not known yet.
-func lifecycleRawConfig(t *testing.T, r *schema.Resource, config map[string]any) cty.Value {
-	t.Helper()
-
-	// The detour over JSON turns the typed lists and maps of a test into plain ones.
-	text, err := json.Marshal(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plain any
-	if err := json.Unmarshal(text, &plain); err != nil {
-		t.Fatal(err)
-	}
-
-	var written func(value any) cty.Value
-	written = func(value any) cty.Value {
-		switch value := value.(type) {
-		case string:
-			if value == unknownVariableValue {
-				return cty.DynamicVal
-			}
-			return cty.StringVal(value)
-		case bool:
-			return cty.BoolVal(value)
-		case float64:
-			return cty.NumberFloatVal(value)
-		case []any:
-			entries := make([]cty.Value, len(value))
-			for i, entry := range value {
-				entries[i] = written(entry)
-			}
-			return cty.TupleVal(entries)
-		case map[string]any:
-			attributes := make(map[string]cty.Value, len(value))
-			for name, attribute := range value {
-				attributes[name] = written(attribute)
-			}
-			return cty.ObjectVal(attributes)
-		}
-		return cty.NullVal(cty.DynamicPseudoType)
-	}
-
-	raw, err := r.CoreConfigSchema().CoerceValue(written(plain))
-	if err != nil {
-		t.Fatalf("the configuration of the test does not fit the schema: %v", err)
-	}
-	return raw
 }
 
 // lifecyclePlan plans the configuration against the state. It returns the attributes the

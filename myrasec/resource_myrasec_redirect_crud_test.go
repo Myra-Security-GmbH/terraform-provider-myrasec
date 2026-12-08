@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
@@ -151,7 +152,7 @@ func TestRedirectCreate(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{create: lifecycleData(redirectJSON(map[string]any{"id": id, "subDomainName": "ALL-1"}))})
 
-			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, nil, config)
 			lifecycleWantError(t, diags, "API returned a redirect without a positive ID", "")
 			if state != nil {
 				t.Errorf("state = %v, want none", state)
@@ -171,7 +172,7 @@ func TestRedirectCreate(t *testing.T) {
 			single: lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
 		})
 
-		_, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, nil, config)
 		lifecycleWantError(t, diags, "created redirect 7 could not be found during read-back", "")
 	})
 }
@@ -326,10 +327,11 @@ func TestRedirectUpdate(t *testing.T) {
 			},
 		},
 		{
-			// The sort has no default: without a configured one the update sends the stored one.
+			// The sort has no default. Without a configured one the update reads the value the
+			// API holds first, see lifecycleSortCases.
 			name:   "sends the defaults for the attributes the configuration leaves out",
 			prior:  map[string]string{"enabled": "false", "expert_mode": "true"},
-			config: map[string]any{"subdomain_name": redirectSubdomain, "source": "/old", "destination": "/new", "type": "permanent", "matching_type": "prefix"},
+			config: map[string]any{"subdomain_name": redirectSubdomain, "source": "/old", "destination": "/new", "type": "permanent", "matching_type": "prefix", "sort": 5},
 			body:   map[string]any{"comment": "", "enabled": true, "expertMode": false},
 			state:  map[string]string{"comment": "", "enabled": "true", "expert_mode": "false"},
 		},
@@ -338,7 +340,7 @@ func TestRedirectUpdate(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, redirectStored(map[string]any{"enabled": tc.prior["enabled"] != "false"}))
 
-			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, redirectState(tc.prior), tc.config)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, redirectState(tc.prior), tc.config)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -368,7 +370,7 @@ func TestRedirectUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, redirectStored(map[string]any{"modified": "2026-10-02T12:00:00+0200"}))
 
-		state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, redirectState(nil), renamed)
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, redirectState(nil), renamed)
 		lifecycleWantError(t, diags, "Error updating redirect", staleMessage)
 		if modified := api.last(redirectWrite).body["modified"]; modified != "2026-10-02T11:30:00+0200" {
 			t.Errorf("update body: modified = %v, want the one of the state", modified)
@@ -388,7 +390,7 @@ func TestRedirectUpdate(t *testing.T) {
 			t.Parallel()
 			_, client := lifecycleClient(t, map[string]lifecycleAnswer{redirectWrite: lifecycleRefusal(tc.status, tc.message)})
 
-			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, redirectState(nil), renamed)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, redirectState(nil), renamed)
 			lifecycleWantError(t, diags, "Error updating redirect", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused update, want the redirect 7", state)
@@ -400,7 +402,7 @@ func TestRedirectUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, redirectState(map[string]string{"modified": "yesterday"}), renamed)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, redirectState(map[string]string{"modified": "yesterday"}), renamed)
 		lifecycleWantError(t, diags, "Error building redirect", "yesterday")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -411,7 +413,7 @@ func TestRedirectUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, redirectState(map[string]string{"id": "seven"}), renamed)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, redirectState(map[string]string{"id": "seven"}), renamed)
 		lifecycleWantError(t, diags, "Error parsing redirect ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -442,7 +444,7 @@ func TestRedirectDelete(t *testing.T) {
 
 			prior := redirectState(tc.state)
 			delete(prior.Attributes, tc.without)
-			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, prior, nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, prior, nil)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -466,7 +468,7 @@ func TestRedirectDelete(t *testing.T) {
 				redirectSingle: lifecycleRefusal(tc.status, tc.message),
 			})
 
-			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, redirectState(nil), nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, redirectState(nil), nil)
 			if len(diags) != 0 || state != nil {
 				t.Fatalf("the destroy of a missing redirect failed: state=%v diags=%v", state, diags)
 			}
@@ -486,7 +488,7 @@ func TestRedirectDelete(t *testing.T) {
 				redirectSingle: lifecycleData(redirectJSON(nil)),
 			})
 
-			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, redirectState(nil), nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, redirectState(nil), nil)
 			lifecycleWantError(t, diags, "Error deleting redirect", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused delete, want the redirect 7", state)
@@ -501,7 +503,7 @@ func TestRedirectDelete(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, redirectState(map[string]string{"id": "seven"}), nil)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, redirectState(map[string]string{"id": "seven"}), nil)
 		lifecycleWantError(t, diags, "Error parsing redirect ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -527,7 +529,7 @@ func TestRedirectDomainLookupFails(t *testing.T) {
 
 			prior := redirectState(nil)
 			delete(prior.Attributes, "domain_id")
-			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, prior, tc.config)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecRedirect(), client, prior, tc.config)
 			lifecycleWantError(t, diags, "Error fetching domain for given subdomain name", "list denied")
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v, want the redirect 7", state)
@@ -633,27 +635,24 @@ func TestRedirectImport(t *testing.T) {
 	}
 }
 
-// TestRedirectSort pins the sort of a redirect among the redirects of its subdomain, see
-// lifecycleSortCases. The API takes 0 for a write without a sort and the client leaves a 0
-// out. A general domain name stands for all subdomains of its domain, so no domain is
-// looked up. The API answers it with the plain ID of the domain and stores no expert mode.
-func TestRedirectSort(t *testing.T) {
-	t.Parallel()
-
-	lifecycleSortCases(t, lifecycleSortFixture{
+// redirectSortFixture describes the redirects of a subdomain of a domain for the sort
+// cases. The API takes 0 for a write without a sort and the client leaves a 0 out. The API
+// answers the name of the subdomain without a trailing dot and stores no expert mode.
+func redirectSortFixture(domain int, subdomain string, client func(*testing.T, map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API)) lifecycleSortFixture {
+	path := fmt.Sprintf("/domain/%d/redirects/%s", domain, subdomain)
+	return lifecycleSortFixture{
 		resource: "myrasec_redirect", what: "redirect", first: 0, absent: 0,
-		list: "GET /domain/1/redirects/ALL-1", create: "POST /domain/1/redirects/ALL-1",
-		item: "/domain/1/redirects/ALL-1/%d", removal: "/domain/1/redirects/ALL-1/%d",
-		client: lifecycleClient,
-		routes: (*lifecycleAPI).routes,
+		list: "GET " + path, create: "POST " + path, item: path + "/%d", removal: path + "/%d", current: path + "/%d",
+		context: subdomainSortContext("redirect", domain, subdomain),
+		client:  client,
 		config: func(n int) map[string]any {
-			return map[string]any{"subdomain_name": "ALL-1", "source": fmt.Sprintf("/old-%d", n), "destination": "/new", "type": "permanent", "matching_type": "prefix"}
+			return map[string]any{"subdomain_name": subdomain, "source": fmt.Sprintf("/old-%d", n), "destination": "/new", "type": "permanent", "matching_type": "prefix"}
 		},
 		stored: func(id int, body map[string]any) map[string]any {
 			redirect := redirectJSON(map[string]any{"source": fmt.Sprintf("/other-%d", id)})
 			delete(redirect, "comment")
 			maps.Copy(redirect, body)
-			redirect["subDomainName"] = "ALL-1"
+			redirect["subDomainName"] = subdomain
 			delete(redirect, "expertMode")
 			delete(redirect, "sort")
 			return redirect
@@ -662,5 +661,17 @@ func TestRedirectSort(t *testing.T) {
 		equal: func(n int) map[string]any {
 			return map[string]any{"source": fmt.Sprintf("/old-%d", n), "destination": "/new", "type": "permanent", "matchingType": "prefix"}
 		},
+	}
+}
+
+// TestRedirectSort pins the sort of a redirect among the redirects of its subdomain, see
+// lifecycleSortCases. A general domain name stands for all subdomains of its domain and
+// holds the ID of the domain, so no domain is looked up for it.
+func TestRedirectSort(t *testing.T) {
+	t.Parallel()
+
+	lifecycleSortCases(t, func(domain int) lifecycleSortFixture {
+		return redirectSortFixture(domain, fmt.Sprintf("ALL-%d", domain), lifecycleClient)
 	})
+	lifecycleSortSubdomainCases(t, redirectSortFixture(1, redirectSubdomain, lifecycleLookupClient))
 }

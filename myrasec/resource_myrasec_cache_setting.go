@@ -6,7 +6,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -116,11 +115,8 @@ func resourceMyrasecCacheSetting() *schema.Resource {
 	}
 }
 
-// cacheSettingCreates lets the creates of cache settings reach the API one after the other
-// in this provider process. A create without a configured sort reads the highest sort value
-// of its siblings first. A sibling created between that read and the create could get the
-// same value and the API would move it, with every sibling behind it.
-var cacheSettingCreates sync.Mutex
+func idOfCacheSetting(setting myrasec.CacheSetting) int   { return setting.ID }
+func sortOfCacheSetting(setting myrasec.CacheSetting) int { return setting.Sort }
 
 // resourceMyrasecCacheSettingCreate ...
 func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -143,19 +139,25 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 		return diags
 	}
 
-	cacheSettingCreates.Lock()
+	// The lock is held from the read of the siblings to the answer to the create, see
+	// lockSortContext.
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("cache_setting", domainID, subDomainName), "cache setting")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
 	if !sortConfigured(d) {
-		siblings, err := listPages(map[string]string{}, func(row myrasec.CacheSetting) int { return row.ID }, func(params map[string]string) ([]myrasec.CacheSetting, error) {
-			return client.ListCacheSettings(domainID, subDomainName, params)
+		sort, err := sortBehindSiblings(map[string]string{}, idOfCacheSetting, sortOfCacheSetting, 0, func(params map[string]string) ([]myrasec.CacheSetting, error) {
+			return client.ListCacheSettingsContext(ctx, domainID, subDomainName, params)
 		})
 		if err != nil {
-			cacheSettingCreates.Unlock()
 			return sortPlacementError("cache setting", err)
 		}
-		setting.Sort = sortBehind(siblings, func(row myrasec.CacheSetting) int { return row.Sort }, 0)
+		setting.Sort = sort
 	}
-	resp, err := client.CreateCacheSetting(setting, domainID, subDomainName)
-	cacheSettingCreates.Unlock()
+	resp, err := client.CreateCacheSettingContext(ctx, setting, domainID, subDomainName)
+	unlock()
 
 	if err == nil {
 		if resp.ID <= 0 {
@@ -250,7 +252,28 @@ func resourceMyrasecCacheSettingUpdate(ctx context.Context, d *schema.ResourceDa
 		return diags
 	}
 
-	setting, err = client.UpdateCacheSetting(setting, domainID, subDomainName)
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("cache_setting", domainID, subDomainName), "cache setting")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	// Without a configured sort the update sends the value the API holds now. The one of the
+	// state can be older: the API moves a cache setting when another one asks for its value.
+	if !sortConfigured(d) {
+		current, err := findInPages(map[string]string{"sort": sortedByID}, idOfCacheSetting, func(params map[string]string) ([]myrasec.CacheSetting, error) {
+			return client.ListCacheSettingsContext(ctx, domainID, subDomainName, params)
+		}, func(row myrasec.CacheSetting) bool { return row.ID == settingID })
+		if err != nil {
+			return sortReadError("cache setting", settingID, err)
+		}
+		if current == nil {
+			return diag.Errorf("cache setting %d no longer exists, run terraform plan again", settingID)
+		}
+		setting.Sort = current.Sort
+	}
+
+	setting, err = client.UpdateCacheSettingContext(ctx, setting, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

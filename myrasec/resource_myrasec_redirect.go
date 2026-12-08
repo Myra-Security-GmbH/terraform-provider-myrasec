@@ -6,7 +6,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -133,9 +132,8 @@ func sameRedirectSubdomain(a, b string) bool {
 	return strings.EqualFold(a, b)
 }
 
-// redirectCreates lets the creates of redirects reach the API one after the other in this
-// provider process, see cacheSettingCreates.
-var redirectCreates sync.Mutex
+func idOfRedirect(redirect myrasec.Redirect) int   { return redirect.ID }
+func sortOfRedirect(redirect myrasec.Redirect) int { return redirect.Sort }
 
 // resourceMyrasecRedirectCreate ...
 func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -158,19 +156,25 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
-	redirectCreates.Lock()
+	// The lock is held from the read of the siblings to the answer to the create, see
+	// lockSortContext.
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("redirect", domainID, subDomainName), "redirect")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
 	if !sortConfigured(d) {
-		siblings, err := listPages(map[string]string{}, func(row myrasec.Redirect) int { return row.ID }, func(params map[string]string) ([]myrasec.Redirect, error) {
-			return client.ListRedirects(domainID, subDomainName, params)
+		sort, err := sortBehindSiblings(map[string]string{}, idOfRedirect, sortOfRedirect, 0, func(params map[string]string) ([]myrasec.Redirect, error) {
+			return client.ListRedirectsContext(ctx, domainID, subDomainName, params)
 		})
 		if err != nil {
-			redirectCreates.Unlock()
 			return sortPlacementError("redirect", err)
 		}
-		redirect.Sort = sortBehind(siblings, func(row myrasec.Redirect) int { return row.Sort }, 0)
+		redirect.Sort = sort
 	}
-	resp, err := client.CreateRedirect(redirect, domainID, subDomainName)
-	redirectCreates.Unlock()
+	resp, err := client.CreateRedirectContext(ctx, redirect, domainID, subDomainName)
+	unlock()
 
 	if err == nil {
 		if resp.ID <= 0 {
@@ -268,7 +272,26 @@ func resourceMyrasecRedirectUpdate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
-	redirect, err = client.UpdateRedirect(redirect, domainID, subDomainName)
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("redirect", domainID, subDomainName), "redirect")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	// Without a configured sort the update sends the value the API holds now. The one of the
+	// state can be older: the API moves a redirect when another one asks for its value.
+	if !sortConfigured(d) {
+		current, err := client.GetRedirectContext(ctx, domainID, subDomainName, redirectID)
+		if isNotFoundError(err) {
+			return diag.Errorf("redirect %d no longer exists, run terraform plan again", redirectID)
+		}
+		if err != nil {
+			return sortReadError("redirect", redirectID, err)
+		}
+		redirect.Sort = current.Sort
+	}
+
+	redirect, err = client.UpdateRedirectContext(ctx, redirect, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

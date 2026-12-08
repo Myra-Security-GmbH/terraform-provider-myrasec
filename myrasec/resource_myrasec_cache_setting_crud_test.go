@@ -119,7 +119,7 @@ func TestCacheSettingCreate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, map[string]lifecycleAnswer{create: lifecycleData(cacheSettingJSON(nil))})
 
-		state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, nil, cacheSettingConfig(map[string]any{"subdomain_name": "ALL-1"}))
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, nil, cacheSettingConfig(map[string]any{"subdomain_name": "ALL-1"}))
 		if len(diags) != 0 {
 			t.Fatalf("diagnostics = %v, want none", diags)
 		}
@@ -136,7 +136,7 @@ func TestCacheSettingCreate(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, map[string]lifecycleAnswer{create: lifecycleData(cacheSettingJSON(map[string]any{"id": id}))})
 
-			state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, nil, cacheSettingConfig(map[string]any{"subdomain_name": "ALL-1"}))
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, nil, cacheSettingConfig(map[string]any{"subdomain_name": "ALL-1"}))
 			lifecycleWantError(t, diags, "API returned a cache setting without a positive ID", "")
 			if state != nil {
 				t.Errorf("state = %v, want none", state)
@@ -261,10 +261,11 @@ func TestCacheSettingUpdate(t *testing.T) {
 			},
 		},
 		{
-			// The sort has no default: without a configured one the update sends the stored one.
+			// The sort has no default. Without a configured one the update reads the value the
+			// API holds first, see lifecycleSortCases.
 			name:   "sends the defaults for the attributes the configuration leaves out",
 			prior:  map[string]string{"enabled": "false", "enforce": "true"},
-			config: map[string]any{"subdomain_name": cacheSettingSubdomain, "path": "/assets", "type": "prefix", "ttl": 3600, "not_found_ttl": 60},
+			config: map[string]any{"subdomain_name": cacheSettingSubdomain, "path": "/assets", "type": "prefix", "ttl": 3600, "not_found_ttl": 60, "sort": 5},
 			body:   map[string]any{"comment": "", "enabled": true, "enforce": false},
 			state:  map[string]string{"comment": "", "enabled": "true", "enforce": "false"},
 		},
@@ -275,7 +276,7 @@ func TestCacheSettingUpdate(t *testing.T) {
 				"enabled": tc.prior["enabled"] != "false", "enforce": tc.prior["enforce"] == "true",
 			}))
 
-			state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, cacheSettingState(tc.prior), tc.config)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, cacheSettingState(tc.prior), tc.config)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -305,7 +306,7 @@ func TestCacheSettingUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, cacheSettingStored(map[string]any{"modified": "2026-10-02T12:00:00+0200"}))
 
-		state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, cacheSettingState(nil), changed)
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, cacheSettingState(nil), changed)
 		lifecycleWantError(t, diags, "Error updating cache setting", staleMessage)
 		if modified := api.last(cacheSettingWrite).body["modified"]; modified != "2026-10-02T11:30:00+0200" {
 			t.Errorf("update body: modified = %v, want the one of the state", modified)
@@ -325,7 +326,7 @@ func TestCacheSettingUpdate(t *testing.T) {
 			t.Parallel()
 			_, client := lifecycleClient(t, map[string]lifecycleAnswer{cacheSettingWrite: lifecycleRefusal(tc.status, tc.message)})
 
-			state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, cacheSettingState(nil), changed)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, cacheSettingState(nil), changed)
 			lifecycleWantError(t, diags, "Error updating cache setting", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused update, want the cache setting 7", state)
@@ -337,7 +338,7 @@ func TestCacheSettingUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, cacheSettingState(map[string]string{"modified": "yesterday"}), changed)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, cacheSettingState(map[string]string{"modified": "yesterday"}), changed)
 		lifecycleWantError(t, diags, "Error building cache setting", "yesterday")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -348,7 +349,7 @@ func TestCacheSettingUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, cacheSettingState(map[string]string{"id": "seven"}), changed)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, cacheSettingState(map[string]string{"id": "seven"}), changed)
 		lifecycleWantError(t, diags, "Error parsing cache setting ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -390,7 +391,7 @@ func TestCacheSettingDelete(t *testing.T) {
 
 			prior := cacheSettingState(tc.state)
 			delete(prior.Attributes, tc.without)
-			state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, prior, nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, prior, nil)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -414,7 +415,7 @@ func TestCacheSettingDelete(t *testing.T) {
 				cacheSettingList:   lifecycleData(),
 			})
 
-			state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, cacheSettingState(nil), nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, cacheSettingState(nil), nil)
 			if len(diags) != 0 || state != nil {
 				t.Fatalf("the destroy of a missing cache setting failed: state=%v diags=%v", state, diags)
 			}
@@ -434,7 +435,7 @@ func TestCacheSettingDelete(t *testing.T) {
 				cacheSettingList:   lifecycleData(cacheSettingJSON(nil)),
 			})
 
-			state, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, cacheSettingState(nil), nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, cacheSettingState(nil), nil)
 			lifecycleWantError(t, diags, "Error deleting cache setting", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused delete, want the cache setting 7", state)
@@ -449,7 +450,7 @@ func TestCacheSettingDelete(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecCacheSetting(), client, cacheSettingState(map[string]string{"id": "seven"}), nil)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, cacheSettingState(map[string]string{"id": "seven"}), nil)
 		lifecycleWantError(t, diags, "Error parsing cache setting ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -471,10 +472,10 @@ func TestCacheSettingDomainLookupFails(t *testing.T) {
 			return resourceMyrasecCacheSetting().RefreshWithoutUpgrade(context.Background(), state, client)
 		}},
 		{name: "update", run: func(t *testing.T, client *myrasec.API, state *terraform.InstanceState) (*terraform.InstanceState, diag.Diagnostics) {
-			return lifecycleApply(t, resourceMyrasecCacheSetting(), client, state, cacheSettingConfig(map[string]any{"ttl": 600}))
+			return lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, state, cacheSettingConfig(map[string]any{"ttl": 600}))
 		}},
 		{name: "delete", run: func(t *testing.T, client *myrasec.API, state *terraform.InstanceState) (*terraform.InstanceState, diag.Diagnostics) {
-			return lifecycleApply(t, resourceMyrasecCacheSetting(), client, state, nil)
+			return lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, state, nil)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -600,21 +601,17 @@ func TestCacheSettingImport(t *testing.T) {
 	}
 }
 
-// TestCacheSettingSort pins the sort of a cache setting among the cache settings of its
-// subdomain, see lifecycleSortCases. The API takes 0 for a write without a sort and the
-// client leaves a 0 out. A general domain name stands for all subdomains of its domain, so
-// no domain is looked up.
-func TestCacheSettingSort(t *testing.T) {
-	t.Parallel()
-
-	lifecycleSortCases(t, lifecycleSortFixture{
+// cacheSettingSortFixture describes the cache settings of a subdomain of a domain for the
+// sort cases. The API takes 0 for a write without a sort and the client leaves a 0 out.
+func cacheSettingSortFixture(domain int, subdomain string, client func(*testing.T, map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API)) lifecycleSortFixture {
+	path := fmt.Sprintf("/domain/%d/%s/cache-settings", domain, subdomain)
+	return lifecycleSortFixture{
 		resource: "myrasec_cache_setting", what: "cache setting", first: 0, absent: 0,
-		list: "GET /domain/1/ALL-1/cache-settings", create: "POST /domain/1/ALL-1/cache-settings",
-		item: "/domain/1/ALL-1/cache-settings/%d", removal: "/domain/1/ALL-1/cache-settings/%d",
-		client: lifecycleClient,
-		routes: (*lifecycleAPI).routes,
+		list: "GET " + path, create: "POST " + path, item: path + "/%d", removal: path + "/%d",
+		context: subdomainSortContext("cache_setting", domain, subdomain),
+		client:  client,
 		config: func(n int) map[string]any {
-			return map[string]any{"subdomain_name": "ALL-1", "path": fmt.Sprintf("/assets-%d", n), "type": "prefix", "ttl": 3600, "not_found_ttl": 60}
+			return map[string]any{"subdomain_name": subdomain, "path": fmt.Sprintf("/assets-%d", n), "type": "prefix", "ttl": 3600, "not_found_ttl": 60}
 		},
 		stored: func(id int, body map[string]any) map[string]any {
 			setting := cacheSettingJSON(map[string]any{"path": fmt.Sprintf("/other-%d", id)})
@@ -627,5 +624,17 @@ func TestCacheSettingSort(t *testing.T) {
 		equal: func(n int) map[string]any {
 			return map[string]any{"path": fmt.Sprintf("/assets-%d", n), "type": "prefix", "ttl": 3600, "notFoundTtl": 60}
 		},
+	}
+}
+
+// TestCacheSettingSort pins the sort of a cache setting among the cache settings of its
+// subdomain, see lifecycleSortCases. A general domain name stands for all subdomains of its
+// domain and holds the ID of the domain, so no domain is looked up for it.
+func TestCacheSettingSort(t *testing.T) {
+	t.Parallel()
+
+	lifecycleSortCases(t, func(domain int) lifecycleSortFixture {
+		return cacheSettingSortFixture(domain, fmt.Sprintf("ALL-%d", domain), lifecycleClient)
 	})
+	lifecycleSortSubdomainCases(t, cacheSettingSortFixture(1, cacheSettingSubdomain, lifecycleLookupClient))
 }

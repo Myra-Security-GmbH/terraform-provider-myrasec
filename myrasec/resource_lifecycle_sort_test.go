@@ -2,29 +2,114 @@ package myrasec
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
+
+// lifecycleApplyWritten is lifecycleApply for a resource that reads its configuration as it
+// is written: like Terraform it hands that configuration to the plan and to the apply. The
+// resources with a sort tell a configured sort from none by it. It does not hand over the
+// planned values, so it is not for a resource that reads those. The state of the caller
+// stays as it is.
+func lifecycleApplyWritten(t *testing.T, r *schema.Resource, client *myrasec.API, state *terraform.InstanceState, config map[string]any) (*terraform.InstanceState, diag.Diagnostics) {
+	t.Helper()
+	if config == nil {
+		return lifecycleApply(t, r, client, state, nil)
+	}
+
+	// The SDK takes the written configuration from the prior state. A new resource has an
+	// empty one.
+	prior := &terraform.InstanceState{RawConfig: lifecycleRawConfig(t, r, config)}
+	if state != nil {
+		prior.ID, prior.Attributes, prior.Meta, prior.Tainted = state.ID, maps.Clone(state.Attributes), maps.Clone(state.Meta), state.Tainted
+	}
+	return lifecycleApply(t, r, client, prior, config)
+}
+
+// lifecycleRawConfig builds the configuration as it is written from the one of a test: an
+// attribute the test leaves out is null and unknownVariableValue stands for a value that is
+// not known yet. A configuration that leaves out a required attribute fails the test.
+func lifecycleRawConfig(t *testing.T, r *schema.Resource, config map[string]any) cty.Value {
+	t.Helper()
+
+	// The detour over JSON turns the typed lists and maps of a test into plain ones.
+	text, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain any
+	if err := json.Unmarshal(text, &plain); err != nil {
+		t.Fatal(err)
+	}
+
+	var written func(value any) cty.Value
+	written = func(value any) cty.Value {
+		switch value := value.(type) {
+		case string:
+			if value == unknownVariableValue {
+				return cty.DynamicVal
+			}
+			return cty.StringVal(value)
+		case bool:
+			return cty.BoolVal(value)
+		case float64:
+			return cty.NumberFloatVal(value)
+		case []any:
+			entries := make([]cty.Value, len(value))
+			for i, entry := range value {
+				entries[i] = written(entry)
+			}
+			return cty.TupleVal(entries)
+		case map[string]any:
+			attributes := make(map[string]cty.Value, len(value))
+			for name, attribute := range value {
+				attributes[name] = written(attribute)
+			}
+			return cty.ObjectVal(attributes)
+		}
+		return cty.NullVal(cty.DynamicPseudoType)
+	}
+
+	raw, err := r.CoreConfigSchema().CoerceValue(written(plain))
+	if err != nil {
+		t.Fatalf("the configuration of the test does not fit the schema: %v", err)
+	}
+	return raw
+}
 
 // lifecycleSorted stands in for the objects of one sort context of the API: the cache
 // settings, the redirects or the WAF rules of one subdomain or the WAF rules of one tag.
 // Like the API it keeps their sort values apart. A new object and an object whose sort
 // changes get the value the write asks for. When another object of the context has that
 // value, every other object with that value or a higher one is moved up by one first. The
-// API does not move anything for a value nobody has and for the highest value it stores.
+// API moves nothing for a value nobody has and nothing for the highest value it stores.
+// It has no cap for the move itself: a write that would move an object beyond the highest
+// value fails. How the API reports that is not known here, the stand-in answers a server
+// error.
 //
-// It does not check the version of an update and its dates never change.
+// The API promises no order of a list without a sort parameter. The stand-in lists the
+// objects in the order they were stored in, whatever the request asks for. That the
+// provider asks for an order is checked on its requests.
+//
+// The stand-in does not check the version of an update and its dates never change.
 type lifecycleSorted struct {
 	// absent is the sort the API takes for a write without one. Below zero it refuses such
 	// a write, like it does for a WAF rule.
@@ -49,8 +134,8 @@ const (
 )
 
 // place gives the object the sort value like the API does on an insert and on a changed
-// value.
-func (s *lifecycleSorted) place(row map[string]any, sort int) {
+// value. It reports false for a write the API cannot carry out.
+func (s *lifecycleSorted) place(row map[string]any, sort int) bool {
 	used := false
 	for _, other := range s.rows {
 		if other["id"] != row["id"] && other["sort"] == sort {
@@ -58,6 +143,11 @@ func (s *lifecycleSorted) place(row map[string]any, sort int) {
 		}
 	}
 	if used && sort < lifecycleSortedMax {
+		for _, other := range s.rows {
+			if other["id"] != row["id"] && other["sort"] == lifecycleSortedMax {
+				return false
+			}
+		}
 		s.moving = append(s.moving, sort)
 		for _, other := range s.rows {
 			if other["id"] != row["id"] && other["sort"].(int) >= sort {
@@ -66,6 +156,7 @@ func (s *lifecycleSorted) place(row map[string]any, sort int) {
 		}
 	}
 	row["sort"] = sort
+	return true
 }
 
 // add stores an object with the sort value that no test created, as a write outside of
@@ -80,6 +171,13 @@ func (s *lifecycleSorted) add(sort int, body map[string]any) {
 	row["id"] = id
 	s.place(row, sort)
 	s.rows = append(s.rows, row)
+}
+
+// drop deletes the object with the ID outside of Terraform.
+func (s *lifecycleSorted) drop(id int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rows = slices.DeleteFunc(s.rows, func(row map[string]any) bool { return row["id"] == id })
 }
 
 // sorts returns the sort values the API holds by the ID of their object.
@@ -129,10 +227,13 @@ func (s *lifecycleSorted) create(w http.ResponseWriter, r lifecycleRequest) {
 	if !ok {
 		return
 	}
+	row := s.stored(s.created+1, r.body)
+	row["id"] = s.created + 1
+	if !s.place(row, sort) {
+		accessError(w, http.StatusInternalServerError, "The object could not be saved.")
+		return
+	}
 	s.created++
-	row := s.stored(s.created, r.body)
-	row["id"] = s.created
-	s.place(row, sort)
 	s.rows = append(s.rows, row)
 	lifecycleData(row)(w, r)
 }
@@ -173,11 +274,12 @@ func (s *lifecycleSorted) update(id int) lifecycleAnswer {
 		row := s.stored(id, r.body)
 		row["id"] = id
 		row["sort"] = s.rows[at]["sort"]
-		s.rows[at] = row
 		// The API only looks at the siblings when the value changes.
-		if sort != row["sort"] {
-			s.place(row, sort)
+		if sort != row["sort"] && !s.place(row, sort) {
+			accessError(w, http.StatusInternalServerError, "The object could not be saved.")
+			return
 		}
+		s.rows[at] = row
 		lifecycleData(row)(w, r)
 	}
 }
@@ -210,17 +312,24 @@ type lifecycleSortFixture struct {
 	absent int
 
 	// list and create are the routes of the context. item and removal are the paths of a
-	// single object of it, with %d for its ID: the object is read and updated on item and
-	// deleted on removal.
+	// single object of it, with %d for its ID: the object is updated on item and deleted on
+	// removal and can be read on both.
 	list, create, item, removal string
+	// current is the path on which an update without a sort reads the value the API holds
+	// for its object, with %d for the ID. A resource without such a route leaves it empty
+	// and finds its object in the list.
+	current string
 	// filter holds the query parameters the read of the siblings needs to get the objects
 	// of the context and no others
 	filter map[string]string
+	// context is the name of the lock of the sort context, see lockSortContext
+	context string
 	// client starts the stand-in with the answers of the context and with what the resource
 	// asks besides
 	client func(*testing.T, map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API)
-	// routes returns the route of every recorded request the way list and create name them
-	routes func(*lifecycleAPI) []string
+	// route returns the route of a request the way the fixture names it. Nil leaves the
+	// routes as they are.
+	route func(string) string
 
 	// config returns the configuration of the object n of the context without a sort
 	config func(n int) map[string]any
@@ -252,6 +361,11 @@ type lifecycleSortObject struct {
 	n   int
 	// state is the state after the last step
 	state tftypes.Value
+	// changed tells that the configuration of the object holds the new value of the other
+	// attribute by now
+	changed bool
+	// timeouts holds the timeouts the configuration of the object sets, nil for none
+	timeouts map[string]any
 }
 
 // start starts a stand-in whose context holds an object with each of the sort values. The
@@ -264,8 +378,9 @@ func (f lifecycleSortFixture) start(t *testing.T, sorts []int, change func(map[s
 		sorted.add(sort, map[string]any{})
 	}
 	answers := map[string]lifecycleAnswer{f.list: sorted.list, f.create: sorted.create}
-	for _, id := range []int{1, 2, 3, 4, lifecycleSortedSeed} {
+	for _, id := range []int{1, 2, 3, 4, 5, lifecycleSortedSeed} {
 		answers["GET "+fmt.Sprintf(f.item, id)] = sorted.single(id)
+		answers["GET "+fmt.Sprintf(f.removal, id)] = sorted.single(id)
 		answers["PUT "+fmt.Sprintf(f.item, id)] = sorted.update(id)
 		answers["DELETE "+fmt.Sprintf(f.removal, id)] = sorted.remove(id)
 	}
@@ -295,6 +410,9 @@ func (o *lifecycleSortObject) config(sort any, changed bool) tftypes.Value {
 	if changed {
 		config[o.run.f.change] = o.run.f.value
 	}
+	if o.timeouts != nil {
+		config["timeouts"] = o.timeouts
+	}
 	return wafRuleProtocolValue(o.p.schema.ValueType(), config)
 }
 
@@ -305,6 +423,35 @@ func (o *lifecycleSortObject) apply(config tftypes.Value) tftypes.Value {
 	planned := o.p.plan(o.state, config)
 	o.state = o.p.apply(o.state, planned, config)
 	return planned
+}
+
+// answer plans the configuration against the state of the object and applies the plan like
+// apply. It returns what Terraform gets for the apply, also when the apply fails, and
+// leaves the state of the object as it is.
+func (o *lifecycleSortObject) answer(ctx context.Context, config tftypes.Value) *tfprotov5.ApplyResourceChangeResponse {
+	o.run.t.Helper()
+	planned := o.p.plan(o.state, config)
+	resp, err := o.p.server.ApplyResourceChange(ctx, &tfprotov5.ApplyResourceChangeRequest{
+		TypeName: o.p.name, PriorState: o.p.encode(o.state), PlannedState: o.p.encode(planned), Config: o.p.encode(config), PlannedPrivate: o.p.private,
+	})
+	if err != nil {
+		o.run.t.Fatalf("the apply of %s failed: %v", o.p.name, err)
+	}
+	return resp
+}
+
+// refused checks that the answer to an apply is a single error with the summary whose
+// detail holds every part.
+func (o *lifecycleSortObject) refused(resp *tfprotov5.ApplyResourceChangeResponse, summary string, parts ...string) {
+	o.run.t.Helper()
+	if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Severity != tfprotov5.DiagnosticSeverityError || resp.Diagnostics[0].Summary != summary {
+		o.run.t.Fatalf("diagnostics = %v, want one error %q", resp.Diagnostics, summary)
+	}
+	for _, part := range parts {
+		if detail := resp.Diagnostics[0].Detail; !strings.Contains(detail, part) {
+			o.run.t.Errorf("error = %s, want %q in it", detail, part)
+		}
+	}
 }
 
 // create creates the object n of the context with the sort, nil for none.
@@ -354,7 +501,7 @@ func (run *lifecycleSortRun) settled(objects []*lifecycleSortObject, sorts []any
 	held := run.sorted.sorts()
 	for i, o := range objects {
 		o.state = o.p.read(o.state)
-		if names := o.p.changed(o.state, o.p.plan(o.state, o.config(sorts[i], false))); len(names) != 0 {
+		if names := o.p.changed(o.state, o.p.plan(o.state, o.config(sorts[i], o.changed))); len(names) != 0 {
 			run.t.Errorf("object %d: the plan after the refresh changes %v, want nothing", o.n, names)
 		}
 		if sort, known := o.number(o.state, "sort"); !known || sort != want[i] || held[o.id()] != want[i] {
@@ -363,48 +510,77 @@ func (run *lifecycleSortRun) settled(objects []*lifecycleSortObject, sorts []any
 	}
 }
 
+// requests returns the recorded requests, each with its route the way the fixture names it.
+func (run *lifecycleSortRun) requests() []lifecycleRequest {
+	run.api.mu.Lock()
+	requests := slices.Clone(run.api.requests)
+	run.api.mu.Unlock()
+
+	if run.f.route != nil {
+		for i := range requests {
+			requests[i].route = run.f.route(requests[i].route)
+		}
+	}
+	return requests
+}
+
+// routes returns the routes of the recorded requests.
+func (run *lifecycleSortRun) routes() []string {
+	var routes []string
+	for _, request := range run.requests() {
+		routes = append(routes, request.route)
+	}
+	return routes
+}
+
 // sent returns the sort the last request to the route asked for.
 func (run *lifecycleSortRun) sent(route string) int {
 	run.t.Helper()
 
-	routes := run.f.routes(run.api)
-	for i, recorded := range slices.Backward(routes) {
-		if recorded != route {
+	for _, request := range slices.Backward(run.requests()) {
+		if request.route != route {
 			continue
 		}
-		run.api.mu.Lock()
-		body := run.api.requests[i].body
-		run.api.mu.Unlock()
-		if sort, sent := body["sort"].(float64); sent {
+		if sort, sent := request.body["sort"].(float64); sent {
 			return int(sort)
 		}
 		if run.f.absent < 0 {
-			run.t.Fatalf("the request to %s holds no sort: %v", route, body)
+			run.t.Fatalf("the request to %s holds no sort: %v", route, request.body)
 		}
 		return run.f.absent
 	}
-	run.t.Fatalf("no request to %s, got %v", route, routes)
+	run.t.Fatalf("no request to %s, got %v", route, run.routes())
 	return 0
 }
 
 // listedBeforeCreate reports whether the siblings were read before the first create was
-// sent, with the filter that selects the context.
+// sent. That read has to select the context and to ask for an order: without one the API
+// promises none, so a walk through the pages of the list could miss a sibling.
 func (run *lifecycleSortRun) listedBeforeCreate() bool {
-	routes := run.f.routes(run.api)
-	list, create := slices.Index(routes, run.f.list), slices.Index(routes, run.f.create)
+	requests := run.requests()
+	list := slices.IndexFunc(requests, func(r lifecycleRequest) bool { return r.route == run.f.list })
+	create := slices.IndexFunc(requests, func(r lifecycleRequest) bool { return r.route == run.f.create })
 	if list < 0 || (create >= 0 && list > create) {
 		return false
 	}
 
-	run.api.mu.Lock()
-	query := run.api.requests[list].query
-	run.api.mu.Unlock()
-	for name, value := range run.f.filter {
-		if query.Get(name) != value {
-			run.t.Errorf("the read of the siblings asks for %s = %q, want %q", name, query.Get(name), value)
+	wanted := map[string]string{"sort": "id:asc"}
+	maps.Copy(wanted, run.f.filter)
+	for name, value := range wanted {
+		if got := requests[list].query.Get(name); got != value {
+			run.t.Errorf("the read of the siblings asks for %s = %q, want %q", name, got, value)
 		}
 	}
 	return true
+}
+
+// currentRoute returns the route on which an update without a sort reads the value the API
+// holds for the object.
+func (f lifecycleSortFixture) currentRoute(id int) string {
+	if f.current == "" {
+		return f.list
+	}
+	return "GET " + fmt.Sprintf(f.current, id)
 }
 
 // lifecycleHeldTogether holds every request to the route until a second one has arrived,
@@ -432,14 +608,40 @@ func lifecycleHeldTogether(next http.Handler, route string, wait time.Duration) 
 	})
 }
 
+// lifecycleHeldOpen holds every request the function picks until release is closed and
+// passes it on then. The other requests are not held up by it.
+func lifecycleHeldOpen(next http.Handler, held func(route string) bool, release <-chan struct{}) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if held(r.Method + " " + r.URL.Path) {
+			<-release
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// lifecycleSortScopes counts the domains and tags handed out by lifecycleSortScope.
+var lifecycleSortScopes atomic.Int64
+
+// lifecycleSortScope returns the ID of a domain or a tag no other case uses. The locks of
+// the sort contexts are shared by all tests of the process, so cases on the same domain or
+// tag would wait for each other.
+func lifecycleSortScope() int {
+	return 1000 + int(lifecycleSortScopes.Add(1))
+}
+
 // lifecycleSortCases pins what a resource does with the sort of its objects. The API keeps
-// the value unique among the objects of a context: a write that asks for a value in use
-// moves the object that has it and every one behind it. An object without a configured sort
-// must therefore never ask for a fixed value. It is created behind the objects the context
-// has and keeps the value the API holds for it.
-func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
+// the values of the objects of a context apart: a write that asks for a value in use moves
+// the object that has it and every one behind it. An object without a configured sort must
+// therefore never ask for a value of its own choice. It is created behind the objects the
+// context has and an update of it sends the value the API holds for it.
+//
+// fixture returns the fixture for the domain or the tag with the passed ID. Every case gets
+// one of its own.
+func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixture) {
 	t.Helper()
-	low := f.first
+	// What does not depend on the domain or the tag is taken from this one.
+	common := fixture(0)
+	low := common.first
 
 	// Next to a sibling with the lowest value an object without a sort used to ask for that
 	// value with every apply, which moved the sibling each time. Created first, the object
@@ -451,6 +653,7 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 	} {
 		t.Run("siblings with the lowest value, without a sort and with a higher value/"+name, func(t *testing.T) {
 			t.Parallel()
+			f := fixture(lifecycleSortScope())
 			run := f.start(t, nil, nil)
 
 			sorts := []any{low, nil, low + 2}
@@ -464,25 +667,56 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 
 	// A sibling whose configured value an object without a sort already has moves that
 	// object and every object behind it when it is created, the ones with a configured sort
-	// too. The plans of those set them back once. How many plans do so is not asserted.
-	t.Run("a sibling created onto the value of an object without a sort settles with one more apply", func(t *testing.T) {
-		t.Parallel()
-		run := f.start(t, nil, nil)
+	// too. The plans of those set them back. Such an update can land on the object without
+	// a sort again and move the siblings behind it once more, so the number of applies it
+	// takes depends on the order the updates arrive in. Four siblings with the values 0 to 3
+	// (1 to 4 for a rule) and one without, created in the order none, third, fourth, first,
+	// second: the third and the fourth are moved. Set back in this order one apply settles
+	// them, in the other order the third moves the fourth again and it takes two.
+	for name, tc := range map[string]struct {
+		descending bool
+		applies    int
+	}{
+		"set back from the lowest value up":    {applies: 1},
+		"set back from the highest value down": {descending: true, applies: 2},
+	} {
+		t.Run("siblings the API moved together are set back by further applies/"+name, func(t *testing.T) {
+			t.Parallel()
+			f := fixture(lifecycleSortScope())
+			run := f.start(t, nil, nil)
 
-		sorts := []any{low, nil, low + 2}
-		objects := make([]*lifecycleSortObject, len(sorts))
-		for _, n := range []int{1, 2, 0} {
-			objects[n] = run.create(n, sorts[n])
-		}
-		for i, o := range objects {
-			o.state = o.p.read(o.state)
-			if config := o.config(sorts[i], false); len(o.p.changed(o.state, o.p.plan(o.state, config))) != 0 {
-				o.apply(config)
+			sorts := []any{low, low + 1, low + 2, low + 3, nil}
+			objects := make([]*lifecycleSortObject, len(sorts))
+			for _, n := range []int{4, 2, 3, 0, 1} {
+				objects[n] = run.create(n, sorts[n])
 			}
-		}
 
-		run.settled(objects, sorts, []int{low, low + 1, low + 2})
-	})
+			applies := 0
+			for ; applies < len(sorts); applies++ {
+				// Terraform refreshes and plans everything before it applies anything.
+				var changed []int
+				for i, o := range objects {
+					o.state = o.p.read(o.state)
+					if len(o.p.changed(o.state, o.p.plan(o.state, o.config(sorts[i], false)))) != 0 {
+						changed = append(changed, i)
+					}
+				}
+				if len(changed) == 0 {
+					break
+				}
+				if tc.descending {
+					slices.Reverse(changed)
+				}
+				for _, i := range changed {
+					objects[i].apply(objects[i].config(sorts[i], false))
+				}
+			}
+			if applies != tc.applies {
+				t.Errorf("further applies until no plan changes anything = %d, want %d", applies, tc.applies)
+			}
+			run.settled(objects, sorts, []int{low, low + 1, low + 2, low + 3, low + 4})
+		})
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -490,16 +724,16 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 		siblings []int
 		want     int
 	}{
-		{name: "into an empty context", want: f.first},
+		{name: "into an empty context", want: common.first},
 		{name: "behind one sibling", siblings: []int{4}, want: 5},
 		{name: "behind several siblings with gaps", siblings: []int{3, 10, 7}, want: 11},
 		// The sibling with the highest value is the first one of the second page.
 		{name: "behind more siblings than one page holds", siblings: append(pageOfInts(0, listPageSize), 1000), want: 1001},
-		// The API stores no higher value and moves nobody for a write that asks for this one.
-		{name: "next to a sibling with the highest value", siblings: []int{5, lifecycleSortedMax}, want: lifecycleSortedMax},
+		{name: "onto the last value below the highest one", siblings: []int{5, lifecycleSortedMax - 2}, want: lifecycleSortedMax - 1},
 	} {
 		t.Run("a create without a sort goes "+tc.name, func(t *testing.T) {
 			t.Parallel()
+			f := fixture(lifecycleSortScope())
 			run := f.start(t, tc.siblings, nil)
 
 			o := run.object(1)
@@ -509,7 +743,7 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 				t.Errorf("planned sort is known, want it open until the apply")
 			}
 			if !run.listedBeforeCreate() {
-				t.Errorf("requests = %v, want the siblings read before the create", run.f.routes(run.api))
+				t.Errorf("requests = %v, want the siblings read before the create", run.routes())
 			}
 			if sent := run.sent(f.create); sent != tc.want {
 				t.Errorf("create asks for the sort %d, want %d", sent, tc.want)
@@ -521,10 +755,49 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 		})
 	}
 
+	// A new object must not get the highest value the API stores: the next write that moves
+	// it would fail. It must not share a value either. With a guessed value the create could
+	// move the siblings. In all of these cases it is not sent and the error asks for a sort.
+	for _, tc := range []struct {
+		name string
+		// siblings are the sort values the context holds and listed is the answer to the read
+		// of them, nil for the siblings themselves
+		siblings []int
+		listed   lifecycleAnswer
+		// details are the parts the error has to hold
+		details []string
+	}{
+		{name: "a sibling has the value below the highest one", siblings: []int{5, lifecycleSortedMax - 1}, details: []string{"the highest sort value in use is 2147483646, which leaves no value behind it"}},
+		{name: "a sibling has the highest value", siblings: []int{lifecycleSortedMax, 5}, details: []string{"the highest sort value in use is 2147483647, which leaves no value behind it"}},
+		{name: "the read of the siblings is refused", listed: lifecycleRefusal(http.StatusForbidden, ""), details: []string{"the existing ones could not be read", wantErrorDetail(http.StatusForbidden, "")}},
+		{name: "the read of the siblings fails", listed: lifecycleRefusal(http.StatusInternalServerError, "server error"), details: []string{"the existing ones could not be read", "server error"}},
+	} {
+		t.Run("a create without a sort is not sent when "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := fixture(lifecycleSortScope())
+			run := f.start(t, tc.siblings, func(answers map[string]lifecycleAnswer) {
+				if tc.listed != nil {
+					answers[f.list] = tc.listed
+				}
+			})
+
+			o := run.object(1)
+			resp := o.answer(context.Background(), o.config(nil, false))
+			o.refused(resp, "Error placing the new "+f.what+" behind the existing ones", append(tc.details, "the configuration sets no sort", "Set sort in the configuration")...)
+			if state, err := resp.NewState.Unmarshal(o.p.schema.ValueType()); err != nil || !state.IsNull() {
+				t.Errorf("state = %v (%v), want none", state, err)
+			}
+			if routes := run.routes(); slices.Contains(routes, f.create) {
+				t.Errorf("requests = %v, want no create", routes)
+			}
+		})
+	}
+
 	// A configured 0 is a value like any other. The client leaves a sort of 0 out of the
 	// body of a cache setting and of a redirect and the API takes 0 for those.
 	t.Run("a configured sort of 0 is kept", func(t *testing.T) {
 		t.Parallel()
+		f := fixture(lifecycleSortScope())
 		run := f.start(t, []int{8}, nil)
 
 		o := run.object(1)
@@ -533,7 +806,7 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 			t.Errorf("planned sort = %d (known = %t), want 0", planned, known)
 		}
 		if run.listedBeforeCreate() {
-			t.Errorf("requests = %v, want no read of the siblings before the create", run.f.routes(run.api))
+			t.Errorf("requests = %v, want no read of the siblings before the create", run.routes())
 		}
 		if sent := run.sent(f.create); sent != 0 {
 			t.Errorf("create asks for the sort %d, want 0", sent)
@@ -541,9 +814,12 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 		run.settled([]*lifecycleSortObject{o}, []any{0}, []int{0})
 	})
 
-	// Terraform always hands the configuration to a create. Without one no sort is set.
+	// Terraform always hands the configuration to a create, so this is no path of a run. It
+	// guards the code that reads the configuration: called without one, as by a test that
+	// calls the create itself, it must take the sort for not configured and must not panic.
 	t.Run("a create without a configuration goes behind the siblings", func(t *testing.T) {
 		t.Parallel()
+		f := fixture(lifecycleSortScope())
 		run := f.start(t, []int{4}, nil)
 
 		r := Provider().ResourcesMap[f.resource]
@@ -557,18 +833,19 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 			t.Fatalf("diagnostics = %v, want none", diags)
 		}
 		if sent := run.sent(f.create); !run.listedBeforeCreate() || sent != 5 {
-			t.Errorf("requests = %v with the sort %d, want the siblings read and the sort 5", run.f.routes(run.api), sent)
+			t.Errorf("requests = %v with the sort %d, want the siblings read and the sort 5", run.routes(), sent)
 		}
 	})
 
 	// The provider does not look for a sibling with the configured value. The API moves it.
 	t.Run("a configured sort a sibling has is sent as it is", func(t *testing.T) {
 		t.Parallel()
+		f := fixture(lifecycleSortScope())
 		run := f.start(t, []int{5, 6}, nil)
 
 		o := run.create(1, 5)
 		if run.listedBeforeCreate() {
-			t.Errorf("requests = %v, want no read of the siblings before the create", run.f.routes(run.api))
+			t.Errorf("requests = %v, want no read of the siblings before the create", run.routes())
 		}
 		if sent := run.sent(f.create); sent != 5 {
 			t.Errorf("create asks for the sort %d, want 5", sent)
@@ -581,6 +858,7 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 	for name, moved := range map[string]bool{"the API holds the value of the state": false, "the API holds another value": true} {
 		t.Run("a state with the former default and a configuration without a sort/"+name, func(t *testing.T) {
 			t.Parallel()
+			f := fixture(lifecycleSortScope())
 			run := f.start(t, nil, nil)
 
 			o := run.create(1, f.first)
@@ -595,41 +873,116 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 
 	t.Run("a sort that is taken out of the configuration stays", func(t *testing.T) {
 		t.Parallel()
+		f := fixture(lifecycleSortScope())
 		run := f.start(t, []int{3}, nil)
 
 		o := run.create(1, 7)
 		run.settled([]*lifecycleSortObject{o}, []any{nil}, []int{7})
 	})
 
-	t.Run("an update of an object without a sort sends the stored one", func(t *testing.T) {
-		t.Parallel()
-		run := f.start(t, []int{3, 10}, nil)
+	// The state can hold an older value than the API: the API moves an object when another
+	// write asks for its value, in the same apply or since the last refresh. An update that
+	// sent the value of the state would ask for the old place again and move the sibling
+	// that has it now. The update reads the value the API holds and sends that one.
+	t.Run("an update without a sort sends the value the API holds", func(t *testing.T) {
+		for name, moved := range map[string]bool{"which is the one of the state": false, "which a sibling changed in the same apply": true} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				f := fixture(lifecycleSortScope())
+				run := f.start(t, []int{3, 10}, nil)
 
-		o := run.create(1, nil)
-		before := run.sorted.sorts()
-		config := o.config(nil, true)
-		planned := o.p.plan(o.state, config)
-		if names := o.p.changed(o.state, planned); !slices.Equal(names, []string{f.change}) {
-			t.Fatalf("plan changes %v, want %s only", names, f.change)
-		}
-		o.state = o.p.apply(o.state, planned, config)
+				o := run.create(1, nil)
+				objects, sorts, want := []*lifecycleSortObject{o}, []any{nil}, []int{11}
+				if moved {
+					// The sibling arrives with the value of the object, which the API moves.
+					objects, sorts, want = append(objects, run.create(2, 11)), append(sorts, 11), []int{12, 11}
+				}
+				before := run.sorted.sorts()
+				moves := len(run.sorted.moved())
+				sent := len(run.routes())
 
-		update := "PUT " + fmt.Sprintf(f.item, o.id())
-		if sent := run.sent(update); sent != 11 {
-			t.Errorf("update asks for the sort %d, want the stored 11", sent)
-		}
-		if after := run.sorted.sorts(); fmt.Sprint(after) != fmt.Sprint(before) || len(run.sorted.moved()) != 0 {
-			t.Errorf("sort values after the update = %v, want the unchanged %v", after, before)
-		}
-		if names := o.p.changed(o.state, o.p.plan(o.state, config)); len(names) != 0 {
-			t.Errorf("the plan after the update changes %v, want nothing", names)
+				// The state of the object is the one from before the sibling.
+				config := o.config(nil, true)
+				if names := o.p.changed(o.state, o.p.plan(o.state, config)); !slices.Equal(names, []string{f.change}) {
+					t.Fatalf("plan changes %v, want %s only", names, f.change)
+				}
+				resp := o.answer(context.Background(), config)
+				if len(resp.Diagnostics) != 0 {
+					t.Fatalf("diagnostics = %v, want none", resp.Diagnostics)
+				}
+				// The state after the apply can differ from the plan in the sort. Terraform takes
+				// that from a provider that marks its answer like this and refuses it otherwise.
+				if !resp.UnsafeToUseLegacyTypeSystem {
+					t.Errorf("the answer is not marked as one whose values may differ from the plan")
+				}
+				o.state, o.changed = o.p.decode("apply", resp.NewState, resp.Diagnostics), true
+
+				update := "PUT " + fmt.Sprintf(f.item, o.id())
+				requests := run.requests()[sent:]
+				if len(requests) != 2 || requests[0].route != f.currentRoute(o.id()) || requests[1].route != update {
+					t.Fatalf("requests of the update = %v, want the read of the value on %s and the update", run.routes()[sent:], f.currentRoute(o.id()))
+				}
+				// A resource that finds its object in the list walks through its pages.
+				if order := requests[0].query.Get("sort"); f.current == "" && order != "id:asc" {
+					t.Errorf("the read of the value asks for the order %q, want id:asc", order)
+				}
+				if sent := run.sent(update); sent != want[0] {
+					t.Errorf("update asks for the sort %d, want %d", sent, want[0])
+				}
+				if after := run.sorted.sorts(); fmt.Sprint(after) != fmt.Sprint(before) || len(run.sorted.moved()) != moves {
+					t.Errorf("sort values after the update = %v, want the unchanged %v", after, before)
+				}
+				run.settled(objects, sorts, want)
+			})
 		}
 	})
 
-	// A new object replaces the old one: without a sort it goes behind the siblings again
-	// and does not take the place of the old one.
-	t.Run("a replacement without a sort goes behind the siblings", func(t *testing.T) {
+	// With the value of the state the update could move a sibling, so it is not sent.
+	for _, tc := range []struct {
+		name string
+		// gone tells that the object was deleted outside of Terraform
+		gone    bool
+		summary string
+		parts   []string
+	}{
+		{name: "the value cannot be read", summary: "Error reading the sort value of the " + common.what, parts: []string{"the configuration sets no sort", "server error"}},
+		{name: "the object is gone", gone: true, summary: common.what + " 1 no longer exists, run terraform plan again"},
+	} {
+		t.Run("an update without a sort is not sent when "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			// The value is read on the route of the object or in the list the create reads too.
+			var failing atomic.Bool
+			f := fixture(lifecycleSortScope())
+			run := f.start(t, []int{3}, func(answers map[string]lifecycleAnswer) {
+				answer := answers[f.currentRoute(1)]
+				answers[f.currentRoute(1)] = func(w http.ResponseWriter, r lifecycleRequest) {
+					if failing.Load() {
+						lifecycleRefusal(http.StatusInternalServerError, "server error")(w, r)
+						return
+					}
+					answer(w, r)
+				}
+			})
+
+			o := run.create(1, nil)
+			if tc.gone {
+				run.sorted.drop(o.id())
+			} else {
+				failing.Store(true)
+			}
+			o.refused(o.answer(context.Background(), o.config(nil, true)), tc.summary, tc.parts...)
+			if routes := run.routes(); slices.Contains(routes, "PUT "+fmt.Sprintf(f.item, o.id())) {
+				t.Errorf("requests = %v, want no update", routes)
+			}
+		})
+	}
+
+	// A replacement is a destroy and a create with a plan of its own: the provider does not
+	// get to know that the new object replaces another. Without a sort it goes behind the
+	// siblings like every new object and does not take the place of the old one.
+	t.Run("an object without a sort that is destroyed and created again goes behind the siblings", func(t *testing.T) {
 		t.Parallel()
+		f := fixture(lifecycleSortScope())
 		run := f.start(t, nil, nil)
 
 		o := run.create(1, nil)
@@ -645,46 +998,12 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 		run.settled([]*lifecycleSortObject{o}, []any{nil}, []int{f.first + 6})
 	})
 
-	// With a guessed value the create could move the siblings, so it is not sent.
-	for _, tc := range []apiErrorCase{
-		{name: "forbidden without body", status: http.StatusForbidden},
-		{name: "server error", status: http.StatusInternalServerError, message: "server error"},
-	} {
-		t.Run("a create without a sort fails when the siblings cannot be read/"+tc.name, func(t *testing.T) {
-			t.Parallel()
-			run := f.start(t, nil, func(answers map[string]lifecycleAnswer) {
-				answers[f.list] = lifecycleRefusal(tc.status, tc.message)
-			})
-
-			o := run.object(1)
-			config := o.config(nil, false)
-			resp, err := o.p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
-				TypeName: o.p.name, PriorState: o.p.encode(o.state), PlannedState: o.p.encode(o.p.plan(o.state, config)), Config: o.p.encode(config), PlannedPrivate: o.p.private,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			summary := "Error reading the sort values of the existing " + f.what + "s"
-			if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Severity != tfprotov5.DiagnosticSeverityError || resp.Diagnostics[0].Summary != summary {
-				t.Fatalf("diagnostics = %v, want one error %q", resp.Diagnostics, summary)
-			}
-			if detail := resp.Diagnostics[0].Detail; !containsAll(detail, "the configuration sets no sort", wantErrorDetail(tc.status, tc.message)) {
-				t.Errorf("error = %s, want the reason and the answer of the API in it", detail)
-			}
-			if state, err := resp.NewState.Unmarshal(o.p.schema.ValueType()); err != nil || !state.IsNull() {
-				t.Errorf("state = %v (%v), want none", state, err)
-			}
-			if routes := run.f.routes(run.api); slices.Contains(routes, f.create) {
-				t.Errorf("requests = %v, want no create", routes)
-			}
-		})
-	}
-
 	// After a refused create the cache setting and the redirect take over an object the API
 	// holds that equals the configuration. It keeps the sort it has.
-	if f.equal != nil {
+	if common.equal != nil {
 		t.Run("an object taken over after a refused create keeps its sort", func(t *testing.T) {
 			t.Parallel()
+			f := fixture(lifecycleSortScope())
 			run := f.start(t, nil, func(answers map[string]lifecycleAnswer) {
 				answers[f.create] = lifecycleRefusal(http.StatusBadRequest, "create refused")
 			})
@@ -696,7 +1015,7 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 				t.Fatalf("ID = %d, want the one of the object the API holds", id)
 			}
 			if sent := run.sent(f.create); !run.listedBeforeCreate() || sent != 10 {
-				t.Errorf("requests = %v with the sort %d, want the siblings read and the sort 10", run.f.routes(run.api), sent)
+				t.Errorf("requests = %v with the sort %d, want the siblings read and the sort 10", run.routes(), sent)
 			}
 			run.settled([]*lifecycleSortObject{o}, []any{nil}, []int{4})
 		})
@@ -708,6 +1027,7 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 	// second one arrives, which only happens when the creates do not wait for each other.
 	t.Run("creates without a sort that run at the same time get values of their own", func(t *testing.T) {
 		t.Parallel()
+		f := fixture(lifecycleSortScope())
 
 		sorted := &lifecycleSorted{absent: f.absent, stored: f.stored}
 		sorted.add(4, map[string]any{})
@@ -736,6 +1056,290 @@ func lifecycleSortCases(t *testing.T, f lifecycleSortFixture) {
 		if got := []int{held[1], held[2]}; !slices.Equal(got, []int{5, 6}) {
 			t.Errorf("sort values of the new objects = %v, want 5 and 6", got)
 		}
+	})
+
+	// Every create and every update of a context waits for the one before it, with or
+	// without a configured sort: its request must not land between the read and the request
+	// of another one. The wait ends with the context of the write. For the create that is
+	// the timeout of the resource, set to one second here. For the update it is the run,
+	// which is cancelled. By then the write has neither read a value nor written anything.
+	for name, sort := range map[string]any{"without a sort": nil, "with a configured sort": 7} {
+		t.Run("a write that waits for its turn ends with the timeout of the resource or the run/"+name, func(t *testing.T) {
+			t.Parallel()
+			f := fixture(lifecycleSortScope())
+			run := f.start(t, []int{3}, nil)
+			o := run.create(1, sort)
+			other := run.object(2)
+			other.timeouts = map[string]any{"create": "1s"}
+			sent := len(run.routes())
+
+			unlock, waited := lockSortContext(context.Background(), f.context, f.what)
+			if waited != nil {
+				t.Fatal(waited)
+			}
+			defer unlock()
+
+			summary := "Error waiting for the other writes to the " + f.what + "s"
+			other.refused(other.answer(context.Background(), other.config(sort, false)), summary, "still waiting for its turn", context.DeadlineExceeded.Error(), "timeouts block")
+
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(200*time.Millisecond, cancel)
+			o.refused(o.answer(ctx, o.config(sort, true)), summary, "still waiting for its turn", context.Canceled.Error())
+
+			if routes := run.routes()[sent:]; slices.ContainsFunc(routes, func(route string) bool {
+				return route == f.list || route == f.currentRoute(o.id()) || route == f.create || strings.HasPrefix(route, "PUT ")
+			}) {
+				t.Errorf("requests while the context was locked = %v, want no read of a sort value and no write", routes)
+			}
+		})
+	}
+
+	// The lock is held up to the answer to the create and no longer: what the create does
+	// with the answer needs no lock. The stand-in holds the first request after the create,
+	// which is the read of the new object. For a cache setting and a redirect it is the
+	// search for an equal object after a refused create. The lock has to be free meanwhile.
+	t.Run("the lock of the context is free once the create is answered", func(t *testing.T) {
+		t.Parallel()
+		f := fixture(lifecycleSortScope())
+		run := f.start(t, nil, func(answers map[string]lifecycleAnswer) {
+			if f.equal != nil {
+				answers[f.create] = lifecycleRefusal(http.StatusBadRequest, "create refused")
+			}
+		})
+
+		var created atomic.Bool
+		arrived, release := make(chan struct{}), make(chan struct{})
+		hold := sync.OnceFunc(func() {
+			close(arrived)
+			<-release
+		})
+		run.client = domainTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			route := r.Method + " " + r.URL.Path
+			if f.route != nil {
+				route = f.route(route)
+			}
+			if created.Load() {
+				hold()
+			}
+			run.api.ServeHTTP(w, r)
+			if route == f.create {
+				created.Store(true)
+			}
+		}))
+
+		free := make(chan bool, 1)
+		go func() {
+			defer close(release)
+			select {
+			case <-arrived:
+			case <-time.After(10 * time.Second):
+				free <- false
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			unlock, waited := lockSortContext(ctx, f.context, f.what)
+			if waited == nil {
+				unlock()
+			}
+			free <- waited == nil
+		}()
+
+		o := run.object(1)
+		o.answer(context.Background(), o.config(7, false))
+		if !<-free {
+			t.Errorf("the lock was not free while the create worked on its answer, requests = %v", run.routes())
+		}
+	})
+
+	// The requests a write sends while it holds the lock end with the context too. One that
+	// is still open when the context ends is given up and the lock is free for the next write.
+	for name, tc := range map[string]struct {
+		sort   any
+		update bool
+	}{
+		"the read of the siblings":         {},
+		"the create":                       {sort: 7},
+		"the read of the value of the API": {update: true},
+		"the update":                       {sort: 7, update: true},
+	} {
+		t.Run("a request that is open when the context ends is given up/"+name, func(t *testing.T) {
+			t.Parallel()
+			f := fixture(lifecycleSortScope())
+			run := f.start(t, []int{3}, nil)
+
+			target := map[bool]map[bool]string{
+				false: {false: f.list, true: f.create},
+				true:  {false: f.currentRoute(1), true: "PUT " + fmt.Sprintf(f.item, 1)},
+			}[tc.update][tc.sort != nil]
+			var holding atomic.Bool
+			release := make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			defer free()
+			// Without the context the request would stay open until this gives it up.
+			defer time.AfterFunc(10*time.Second, free).Stop()
+			run.client = domainTestClient(t, lifecycleHeldOpen(run.api, func(route string) bool {
+				if f.route != nil {
+					route = f.route(route)
+				}
+				return holding.Load() && route == target
+			}, release))
+
+			o := run.object(1)
+			if tc.update {
+				o.apply(o.config(tc.sort, false))
+			}
+			holding.Store(true)
+
+			started := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+			defer cancel()
+			resp := o.answer(ctx, o.config(tc.sort, tc.update))
+			if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Severity != tfprotov5.DiagnosticSeverityError || !strings.Contains(resp.Diagnostics[0].Detail, context.DeadlineExceeded.Error()) {
+				t.Errorf("diagnostics = %v, want the error of the ended context", resp.Diagnostics)
+			}
+			if waited := time.Since(started); waited > 5*time.Second {
+				t.Errorf("the write returned after %s, want it to end with its context", waited)
+			}
+
+			next, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			unlock, waited := lockSortContext(next, f.context, f.what)
+			if waited != nil {
+				t.Fatalf("the lock of the context is still held: %v", waited)
+			}
+			unlock()
+		})
+	}
+}
+
+// lifecycleSortSubdomainCases runs the cases that depend on the subdomain of the objects
+// for a fixture whose context is a subdomain of its own. Its domain is looked up by the
+// name of the subdomain, the stand-in knows example.com with the ID 1 and www.example.com.
+func lifecycleSortSubdomainCases(t *testing.T, f lifecycleSortFixture) {
+	t.Helper()
+
+	t.Run("a create without a sort goes behind the siblings of its subdomain", func(t *testing.T) {
+		t.Parallel()
+		run := f.start(t, []int{3, 10, 7}, nil)
+
+		o := run.create(1, nil)
+		if !run.listedBeforeCreate() {
+			t.Errorf("requests = %v, want the siblings read before the create", run.routes())
+		}
+		if sent := run.sent(f.create); sent != 11 {
+			t.Errorf("create asks for the sort %d, want 11", sent)
+		}
+
+		sent := len(run.routes())
+		o.apply(o.config(nil, true))
+		o.changed = true
+		update := "PUT " + fmt.Sprintf(f.item, o.id())
+		if routes := run.routes()[sent:]; !slices.Equal(routes, []string{f.currentRoute(o.id()), update}) {
+			t.Errorf("requests of the update = %v, want the read of the value on %s and the update", routes, f.currentRoute(o.id()))
+		}
+		if sent := run.sent(update); sent != 11 || len(run.sorted.moved()) != 0 {
+			t.Errorf("update asks for the sort %d and moved %v, want 11 and nobody moved", sent, run.sorted.moved())
+		}
+		run.settled([]*lifecycleSortObject{o}, []any{nil}, []int{11})
+	})
+
+	// The lock of the subdomain is the one the resource takes, whatever the notation.
+	t.Run("a create waits for the writes to its subdomain", func(t *testing.T) {
+		t.Parallel()
+		run := f.start(t, nil, nil)
+		o := run.object(1)
+
+		unlock, waited := lockSortContext(context.Background(), f.context, f.what)
+		if waited != nil {
+			t.Fatal(waited)
+		}
+		defer unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		o.refused(o.answer(ctx, o.config(nil, false)), "Error waiting for the other writes to the "+f.what+"s")
+		if routes := run.routes(); slices.Contains(routes, f.list) || slices.Contains(routes, f.create) {
+			t.Errorf("requests = %v, want neither the read of the siblings nor the create", routes)
+		}
+	})
+}
+
+// TestSortContext pins the names of the sort contexts and their locks. Objects that the API
+// sorts together have one name and one lock, all others must not wait for each other.
+func TestSortContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("names", func(t *testing.T) {
+		t.Parallel()
+		subdomain := subdomainSortContext("redirect", 1, "www.example.com")
+		for name, other := range map[string]string{
+			"upper case":             subdomainSortContext("redirect", 1, "WWW.Example.com"),
+			"trailing dot":           subdomainSortContext("redirect", 1, "www.example.com."),
+			"general level by ID":    subdomainSortContext("redirect", 1, "ALL-1"),
+			"another subdomain":      subdomainSortContext("redirect", 1, "shop.example.com"),
+			"another domain":         subdomainSortContext("redirect", 2, "www.example.com"),
+			"another kind":           subdomainSortContext("cache_setting", 1, "www.example.com"),
+			"a tag with the same ID": tagSortContext("redirect", 1),
+		} {
+			if same, want := other == subdomain, name == "upper case" || name == "trailing dot"; same != want {
+				t.Errorf("%s: context %q, same as %q: %t, want %t", name, other, subdomain, same, want)
+			}
+		}
+
+		general := subdomainSortContext("waf_rule", 1, "ALL-1")
+		for name, other := range map[string]string{
+			"with a trailing dot":       subdomainSortContext("waf_rule", 1, "ALL-1."),
+			"with leading zeros":        subdomainSortContext("waf_rule", 1, "ALL-0001"),
+			"by the name of the domain": subdomainSortContext("waf_rule", 1, "ALL:example.com"),
+			"of another domain":         subdomainSortContext("waf_rule", 2, "ALL-2"),
+		} {
+			if same, want := other == general, name != "of another domain"; same != want {
+				t.Errorf("general level %s: context %q, same as %q: %t, want %t", name, other, general, same, want)
+			}
+		}
+
+		if a, b := tagSortContext("tag_waf_rule", 3), tagSortContext("tag_waf_rule", 4); a == b || a != tagSortContext("tag_waf_rule", 3) {
+			t.Errorf("tag contexts %q and %q, want one per tag", a, b)
+		}
+	})
+
+	t.Run("locks", func(t *testing.T) {
+		t.Parallel()
+		held, other := "test/"+t.Name()+"/held", "test/"+t.Name()+"/other"
+
+		unlock, waited := lockSortContext(context.Background(), held, "object")
+		if waited != nil {
+			t.Fatal(waited)
+		}
+
+		// Another context does not wait.
+		free, waited := lockSortContext(context.Background(), other, "object")
+		if waited != nil {
+			t.Fatalf("the lock of another context waited: %v", waited)
+		}
+		free()
+
+		// The same context waits until the context of the caller ends.
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, waited := lockSortContext(ctx, held, "object"); len(waited) != 1 || waited[0].Severity != diag.Error || !strings.Contains(waited[0].Detail, context.DeadlineExceeded.Error()) {
+			t.Fatalf("the lock of a held context: %v, want the error of the wait", waited)
+		}
+
+		// A lock that is given back twice lets one caller in and not two.
+		unlock()
+		unlock()
+		again, waited := lockSortContext(context.Background(), held, "object")
+		if waited != nil {
+			t.Fatal(waited)
+		}
+		ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, waited := lockSortContext(ctx, held, "object"); waited == nil {
+			t.Error("the lock was given to a second caller")
+		}
+		again()
 	})
 }
 

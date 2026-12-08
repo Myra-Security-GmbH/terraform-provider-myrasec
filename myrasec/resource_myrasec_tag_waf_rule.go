@@ -6,7 +6,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -214,9 +213,8 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 	}
 }
 
-// tagWAFRuleCreates lets the creates of the WAF rules of tags reach the API one after the
-// other in this provider process, see cacheSettingCreates.
-var tagWAFRuleCreates sync.Mutex
+func idOfTagWAFRule(rule myrasec.TagWAFRule) int   { return rule.ID }
+func sortOfTagWAFRule(rule myrasec.TagWAFRule) int { return rule.Sort }
 
 // resourceMyrasecTagWAFRuleCreate ...
 func resourceMyrasecTagWAFRuleCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -249,19 +247,25 @@ func resourceMyrasecTagWAFRuleCreate(ctx context.Context, d *schema.ResourceData
 	// NOTE: This is a temporary "fix"
 	time.Sleep(200 * time.Millisecond)
 
-	tagWAFRuleCreates.Lock()
+	// The lock is held from the read of the siblings to the answer to the create, see
+	// lockSortContext.
+	unlock, waited := lockSortContext(ctx, tagSortContext("tag_waf_rule", tag.ID), "tag WAF rule")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
 	if !sortConfigured(d) {
-		siblings, err := listPages(map[string]string{}, func(row myrasec.TagWAFRule) int { return row.ID }, func(params map[string]string) ([]myrasec.TagWAFRule, error) {
-			return client.ListTagWAFRules(tag.ID, params)
+		sort, err := sortBehindSiblings(map[string]string{}, idOfTagWAFRule, sortOfTagWAFRule, 1, func(params map[string]string) ([]myrasec.TagWAFRule, error) {
+			return client.ListTagWAFRulesContext(ctx, tag.ID, params)
 		})
 		if err != nil {
-			tagWAFRuleCreates.Unlock()
 			return sortPlacementError("tag WAF rule", err)
 		}
-		rule.Sort = sortBehind(siblings, func(row myrasec.TagWAFRule) int { return row.Sort }, 1)
+		rule.Sort = sort
 	}
-	resp, err := client.CreateTagWAFRule(rule, tag.ID)
-	tagWAFRuleCreates.Unlock()
+	resp, err := client.CreateTagWAFRuleContext(ctx, rule, tag.ID)
+	unlock()
 
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -355,7 +359,26 @@ func resourceMyrasecTagWAFRuleUpdate(ctx context.Context, d *schema.ResourceData
 	// NOTE: This is a temporary "fix"
 	time.Sleep(200 * time.Millisecond)
 
-	rule, err = client.UpdateTagWAFRule(rule)
+	unlock, waited := lockSortContext(ctx, tagSortContext("tag_waf_rule", rule.TagId), "tag WAF rule")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	// Without a configured sort the update sends the value the API holds now. The one of the
+	// state can be older: the API moves a rule when another one asks for its value.
+	if !sortConfigured(d) {
+		current, err := client.GetTagWAFRuleContext(ctx, rule.TagId, ruleID)
+		if isNotFoundError(err) {
+			return diag.Errorf("tag WAF rule %d no longer exists, run terraform plan again", ruleID)
+		}
+		if err != nil {
+			return sortReadError("tag WAF rule", ruleID, err)
+		}
+		rule.Sort = current.Sort
+	}
+
+	rule, err = client.UpdateTagWAFRuleContext(ctx, rule)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

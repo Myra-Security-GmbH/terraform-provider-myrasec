@@ -46,8 +46,8 @@ func TestCreateFallback(t *testing.T) {
 		resource func() *schema.Resource
 		// path is the route of the create and of the list
 		path string
-		// config is the configuration of the resource. It sets a sort: without one the cache
-		// setting and the redirect read their siblings before the create, see
+		// config is the configuration of the resource. The cache setting and the redirect get
+		// a sort: without a configured one they read their siblings before the create, see
 		// lifecycleSortCases.
 		config map[string]any
 		// equal is the object on the server that equals the configuration. Every one of
@@ -61,7 +61,7 @@ func TestCreateFallback(t *testing.T) {
 			name:     "myrasec_cache_setting",
 			resource: resourceMyrasecCacheSetting,
 			path:     "/domain/1/www.example.com/cache-settings",
-			config:   map[string]any{"subdomain_name": "www.example.com", "type": "exact", "path": "/index.html", "ttl": 60, "not_found_ttl": 10, "sort": 5},
+			config:   map[string]any{"subdomain_name": "www.example.com", "domain_id": 1, "type": "exact", "path": "/index.html", "ttl": 60, "not_found_ttl": 10, "sort": 5},
 			equal:    cacheSetting(7, "exact", "/index.html"),
 			others:   []map[string]any{cacheSetting(8, "prefix", "/index.html"), cacheSetting(9, "exact", "/index.html.gz")},
 			summary:  "Error creating cache setting",
@@ -70,7 +70,7 @@ func TestCreateFallback(t *testing.T) {
 			name:     "myrasec_tag_cache_setting",
 			resource: resourceMyrasecTagCacheSetting,
 			path:     "/tag/1/cache-settings",
-			config:   map[string]any{"tag_id": 1, "type": "exact", "path": "/index.html", "ttl": 60, "not_found_ttl": 10, "sort": 5},
+			config:   map[string]any{"tag_id": 1, "type": "exact", "path": "/index.html", "ttl": 60, "not_found_ttl": 10},
 			equal:    cacheSetting(7, "exact", "/index.html"),
 			others:   []map[string]any{cacheSetting(8, "prefix", "/index.html"), cacheSetting(9, "exact", "/index.html.gz")},
 			summary:  "Error creating tag cache setting",
@@ -80,7 +80,7 @@ func TestCreateFallback(t *testing.T) {
 			resource: resourceMyrasecRedirect,
 			path:     "/domain/1/redirects/www.example.com",
 			config: map[string]any{
-				"subdomain_name": "www.example.com", "type": "permanent", "matching_type": "exact",
+				"subdomain_name": "www.example.com", "domain_id": 1, "type": "permanent", "matching_type": "exact",
 				"source": "/old", "destination": "/new", "sort": 5,
 			},
 			equal:   redirect(7, "/old", "/new"),
@@ -144,15 +144,16 @@ func TestCreateFallback(t *testing.T) {
 				}
 			}))
 
-			// The create takes the configuration as it is written to tell a configured sort from
-			// none. The ID of the domain is known from an earlier read, it spares the lookup.
 			r := res.resource()
-			d = r.Data(&terraform.InstanceState{RawConfig: lifecycleRawConfig(t, r, res.config)})
-			values := maps.Clone(res.config)
-			if _, ok := r.Schema["domain_id"]; ok {
-				values["domain_id"] = 1
+			d = r.TestResourceData()
+			// The create tells a configured sort from none by the configuration as it is
+			// written. The ID of the domain is no part of it, the state knows it from a read.
+			if _, sorted := res.config["sort"]; sorted {
+				written := maps.Clone(res.config)
+				delete(written, "domain_id")
+				d = r.Data(&terraform.InstanceState{RawConfig: lifecycleRawConfig(t, r, written)})
 			}
-			for k, v := range values {
+			for k, v := range res.config {
 				if err := d.Set(k, v); err != nil {
 					t.Fatal(err)
 				}
