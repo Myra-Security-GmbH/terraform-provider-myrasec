@@ -28,7 +28,7 @@ resource "myrasec_waf_rule" "waf" {
 
 **NOTE** The API keeps `sort` unique among the WAF rules of one subdomain. A write that asks for a value another WAF rule has moves that one and every one above it up by one (nothing moves at 2147483647). Leave `sort` out or give every WAF rule of the subdomain its own value.
 
-A WAF rule without `sort` is created behind the highest value in use. It then follows the value the API gives it and moves no other WAF rule.
+A WAF rule without `sort` is created behind the highest value in use, so it takes effect after all existing WAF rules of the subdomain. It then follows the value the API gives it and moves no other WAF rule. Configure `sort` for a rule that has to win over existing ones, for example to allow or to block a request.
 
 A configured value can land on a WAF rule without `sort` that holds it at that moment, for example when both are created in one apply. The API then moves that WAF rule and every one above it, configured ones included. The next apply sets the configured ones back, which can move others again: it may take more than one apply. Two equal configured values never settle.
 
@@ -38,7 +38,7 @@ Limits:
 * The create of a WAF rule without `sort` fails when the highest value in use is 2147483646 or more.
 * An API key or token that sees only some of the WAF rules of a subdomain cannot place a new one reliably, because the API orders all of them.
 * A configured `sort` that Terraform is told to ignore (`ignore_changes`) is sent with the value of the state.
-* Earlier versions of the provider reset `sort` to `1` when it was removed from the configuration. Now the WAF rule keeps the value it has.
+* Changed in version 1.88.0: earlier versions created a WAF rule without `sort` with the value `1`, which put it in front of the others. They also reset `sort` to `1` when it was removed from the configuration. Now a new WAF rule comes last and an existing one keeps the value it has.
 
 ## Import example
 Importing an existing WAF rule requires the subdomain and the ID of the WAF rule you want to import.
