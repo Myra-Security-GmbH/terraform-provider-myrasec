@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -221,6 +222,12 @@ func diagnosticsError(diags diag.Diagnostics) error {
 // listPageSize is the number of rows requested per page from the list endpoints
 const listPageSize = 250
 
+// secondWalkPageSize is the number of rows per page of the second walk of findInPages. It
+// differs from listPageSize on purpose: the client caches the answers by their URL, so a
+// walk with the same pages would read the answers of the first one again. It also cuts the
+// list at other positions.
+const secondWalkPageSize = 199
+
 // listPageOrder is the order a page walk asks for. Most list endpoints return their rows in
 // no fixed order unless one is requested. Without it a row can come back on another page
 // with every request, so a walk over several pages can miss it. An endpoint that does not
@@ -236,20 +243,20 @@ const listPageOrder = "id:asc"
 // The walk asks for the rows in the order of their id unless the caller set the sort
 // parameter, see listPageOrder.
 func forEachPage[T any](params map[string]string, id func(T) int, fetch func(map[string]string) ([]T, error), visit func(T) bool) error {
-	_, err := walkPages(params, true, id, fetch, visit)
+	_, err := walkPages(params, listPageSize, true, id, fetch, visit)
 
 	return err
 }
 
 // walkPages is the walk behind forEachPage. ordered asks for the rows in the order of their
 // id unless the caller set the sort parameter. A walk that is not ordered sends the
-// parameters as they are and gets the order of the endpoint. It returns the number of pages
-// it asked for.
-func walkPages[T any](params map[string]string, ordered bool, id func(T) int, fetch func(map[string]string) ([]T, error), visit func(T) bool) (int, error) {
-	if params == nil {
+// parameters as they are and gets the order of the endpoint. The map of the caller stays as
+// it is. It returns the number of pages it asked for.
+func walkPages[T any](params map[string]string, pageSize int, ordered bool, id func(T) int, fetch func(map[string]string) ([]T, error), visit func(T) bool) (int, error) {
+	if params = maps.Clone(params); params == nil {
 		params = map[string]string{}
 	}
-	params["pageSize"] = strconv.Itoa(listPageSize)
+	params["pageSize"] = strconv.Itoa(pageSize)
 	if _, set := params["sort"]; ordered && !set {
 		params["sort"] = listPageOrder
 	}
@@ -283,7 +290,7 @@ func walkPages[T any](params map[string]string, ordered bool, id func(T) int, fe
 			}
 		}
 
-		if len(rows) < listPageSize || added == 0 {
+		if len(rows) < pageSize || added == 0 {
 			return page, nil
 		}
 	}
@@ -307,7 +314,7 @@ func listPages[T any](params map[string]string, id func(T) int, fetch func(map[s
 func listPagesInEndpointOrder[T any](params map[string]string, id func(T) int, fetch func(map[string]string) ([]T, error)) ([]T, error) {
 	var rows []T
 
-	_, err := walkPages(params, false, id, fetch, func(row T) bool {
+	_, err := walkPages(params, listPageSize, false, id, fetch, func(row T) bool {
 		rows = append(rows, row)
 		return false
 	})
@@ -320,7 +327,7 @@ func listPagesInEndpointOrder[T any](params map[string]string, id func(T) int, f
 // A list that takes more than one page is walked a second time before the row counts as
 // missing. The pages are cut by position: when a row of an earlier page is deleted while the
 // walk runs, every later row moves up by one and the row at the start of the next page is
-// skipped. Other writes of the same apply do exactly that.
+// skipped. Other writes of the same apply do exactly that. See also secondWalkPageSize.
 func findInPages[T any](params map[string]string, id func(T) int, fetch func(map[string]string) ([]T, error), match func(T) bool) (*T, error) {
 	var found *T
 
@@ -332,12 +339,12 @@ func findInPages[T any](params map[string]string, id func(T) int, fetch func(map
 		return true
 	}
 
-	pages, err := walkPages(params, true, id, fetch, visit)
+	pages, err := walkPages(params, listPageSize, true, id, fetch, visit)
 	if err != nil || found != nil || pages < 2 {
 		return found, err
 	}
 
-	_, err = walkPages(params, true, id, fetch, visit)
+	_, err = walkPages(params, secondWalkPageSize, true, id, fetch, visit)
 
 	return found, err
 }

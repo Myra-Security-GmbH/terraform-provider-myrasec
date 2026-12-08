@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strconv"
@@ -199,7 +201,8 @@ func TestListPagesCollectsAllPages(t *testing.T) {
 // TestPageWalkOrder pins the order a page walk asks for. The list endpoints return their rows
 // in no fixed order unless one is requested, so every page of a walk carries the same sort
 // parameter. A caller keeps the order it set. A list that is read in the order of the
-// endpoint itself is walked without the parameter, also with a map that was used before.
+// endpoint itself is walked without the parameter. The map of the caller stays as it is, so
+// it can be used for a walk of the other kind.
 func TestPageWalkOrder(t *testing.T) {
 	ordered := func(params map[string]string, fetch func(map[string]string) ([]int, error)) ([]int, error) {
 		return listPages(params, func(row int) int { return row }, fetch)
@@ -224,6 +227,12 @@ func TestPageWalkOrder(t *testing.T) {
 		{name: "the order of the endpoint with an order of the caller", list: inEndpointOrder, params: map[string]string{"sort": "name:desc"}, want: "name:desc"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			before := maps.Clone(tc.params)
+			defer func() {
+				if !maps.Equal(tc.params, before) {
+					t.Errorf("parameters of the caller = %v after the walk, want %v", tc.params, before)
+				}
+			}()
 			// Two walks with the same map: the second one must ask like the first.
 			for walk := 1; walk <= 2; walk++ {
 				pages := [][]int{pageOfInts(1, listPageSize), pageOfInts(listPageSize+1, listPageSize), pageOfInts(2*listPageSize+1, 3)}
@@ -267,9 +276,13 @@ func TestFindInPagesWalksAgainBeforeARowIsMissing(t *testing.T) {
 				walk++
 			}
 			rows := walks[min(walk, len(walks)-1)]
-			from := min((page-1)*listPageSize, len(rows))
+			size, err := strconv.Atoi(params["pageSize"])
+			if err != nil {
+				return nil, err
+			}
+			from := min((page-1)*size, len(rows))
 
-			return rows[from:min(from+listPageSize, len(rows))], nil
+			return rows[from:min(from+size, len(rows))], nil
 		}
 	}
 
@@ -285,10 +298,9 @@ func TestFindInPagesWalksAgainBeforeARowIsMissing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Two pages of the first walk, then the first page of the second one, which holds
-		// the row now.
-		if found == nil || *found != listPageSize+1 || requests != 3 {
-			t.Errorf("found = %v, requests = %d, want row %d with the third request", found, requests, listPageSize+1)
+		// Two pages of each walk.
+		if found == nil || *found != listPageSize+1 || requests != 4 {
+			t.Errorf("found = %v, requests = %d, want row %d with the fourth request", found, requests, listPageSize+1)
 		}
 	})
 
@@ -340,6 +352,40 @@ func TestFindInPagesWalksAgainBeforeARowIsMissing(t *testing.T) {
 			t.Errorf("error = %v, want %v", err, failure)
 		}
 	})
+}
+
+// TestFindInPagesReachesTheAPIAgain runs the second walk through the client with the response
+// cache the provider has by default. The cache tells answers apart by their URL: a second
+// walk over the same URLs would read the pages of the first one again.
+func TestFindInPagesReachesTheAPIAgain(t *testing.T) {
+	var rows []any
+	for id := 1; id <= listPageSize+50; id++ {
+		rows = append(rows, map[string]any{"id": id, "path": "/", "type": "prefix"})
+	}
+
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		query := r.URL.Query()
+		page, _ := strconv.Atoi(query.Get("page"))
+		size, _ := strconv.Atoi(query.Get("pageSize"))
+		from := min((page-1)*size, len(rows))
+		accessResponse(w, rows[from:min(from+size, len(rows))])
+		// A row of the first page is deleted elsewhere before the second page is read.
+		if requests == 1 {
+			rows = slices.Delete(slices.Clone(rows), 2, 3)
+		}
+	}))
+	defer server.Close()
+	client, err := (Config{APIToken: "token", Language: "en", APIBaseURL: server.URL + "/%s", APICacheTTL: 30}).Client()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setting, diags := findCacheSetting(listPageSize+1, client, "www.example.com", 1)
+	if len(diags) != 0 || setting == nil || setting.ID != listPageSize+1 {
+		t.Errorf("setting = %v, diagnostics = %v after %d requests, want setting %d", setting, diags, requests, listPageSize+1)
+	}
 }
 
 func TestListPagesPropagatesError(t *testing.T) {
