@@ -27,6 +27,30 @@ resource "myrasec_dns_record" "www-example-domain" {
 }
 ```
 
+## Referring to a DNS record from other resources
+
+Once the record exists, `name` holds its full name (`www.example.com`), also when the configuration writes it relative to the domain (`www`). A resource that takes its `subdomain_name` from the `name` of a record written that way gets another value during the apply than in the plan. The first apply then fails with `Provider produced inconsistent final plan`, a second apply succeeds.
+
+Write the full name in `name`, in lower case and without a trailing dot, when other resources refer to it:
+
+```hcl
+resource "myrasec_dns_record" "www" {
+    domain_name = "example.com"
+    name        = "www.example.com"
+    record_type = "A"
+    value       = "192.168.0.1"
+    ttl         = 300
+}
+
+resource "myrasec_redirect" "redirect" {
+    subdomain_name = myrasec_dns_record.www.name
+    matching_type  = "exact"
+    type           = "permanent"
+    source         = "/index_old"
+    destination    = "/index_new"
+}
+```
+
 ## Import example
 Importing an existing DNS record requires the domain name and the ID of the DNS record you want to import.
 ```hcl
@@ -42,7 +66,7 @@ The following arguments are supported:
 * `modified` (*Computed*) Date of last modification.
 * `domain_name` (**Required**) The Domain for the DNS record.
 * `record_type` (**Required**) A record type to identify the type of a record. Valid types are: `A`, `AAAA`, `MX`, `CNAME`, `TXT`, `NS`, `SRV`, `CAA`, `PTR` and `DS`.
-* `name` (**Required**) Subdomain name of a DNS record.
+* `name` (**Required**) Subdomain name of a DNS record. A name relative to the domain (`www`) is accepted. The attribute holds the full name (`www.example.com`) once the record exists, see [Referring to a DNS record from other resources](#referring-to-a-dns-record-from-other-resources).
 * `value` (**Required**) Depends on the record type. Typically an IPv4/6 address or a domain entry. The trailing dot of a host name is optional for `CNAME`, `MX`, `NS`, `SRV` and `PTR` records. For `CNAME`, `MX`, `NS` and `SRV` records the attribute holds the value as the API answers it, with the trailing dot. For `PTR` records it holds the value without the dot.
 * `ttl` (**Required**) Time to live.
 * `alternative_cname` (*Computed*) The alternative CNAME that points to the record.

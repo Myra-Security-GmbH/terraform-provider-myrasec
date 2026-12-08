@@ -68,7 +68,7 @@ func resourceMyrasecDNSRecord() *schema.Resource {
 				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
 					return dnsRecordNamesEqual(old, new, d.Get("domain_name").(string))
 				},
-				Description: "Subdomain name of a DNS record.",
+				Description: "Subdomain name of a DNS record. A name relative to the domain is accepted, the attribute holds the full name once the record exists.",
 			},
 			"ttl": {
 				Type:     schema.TypeInt,
