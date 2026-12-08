@@ -39,8 +39,20 @@ The following arguments are supported:
 * `enforce` (Optional) Enforce cache TTL allows you to set the cache TTL (Cache Control: max-age) in the backend regardless of the response sent from your Origin. Default `false`.
 * `comment` A comment to describe this cache setting.
 
-**NOTE** Two cache settings of one subdomain must not have the same configured `sort`. A create, an update that changes `sort` and a replacement (which is a create) can ask for a value another cache setting of the subdomain has. The API then moves that one and every one with a higher value up by one. Only for the highest value, 2147483647, it moves nothing. A moved cache setting with a configured `sort` shows the change in the next plan and its apply sets the value back, which can move others again: it may take further applies until all configured values hold. Two equal configured values never settle. With distinct configured values a move still happens when a cache setting without `sort` holds one of them at that moment, for example after both kinds were created in one apply. A cache setting without `sort` gets the value behind the highest one when it is created and follows the API from then on: an update sends the value the API holds for it and no change is planned when the API moves it. With a configured `sort` that Terraform is told to ignore (`ignore_changes`), an update still sends the value of the state. Its create fails and asks for a configured `sort` when the highest value in use is 2147483646 or more. An API key or token that sees only some of the cache settings of a subdomain cannot place a new one reliably, because the API orders all of them. Earlier versions of the provider reset `sort` to the default `0` when it was removed from the configuration, now the cache setting keeps the value it has.
+**NOTE** The API keeps `sort` unique among the cache settings of one subdomain. A write that asks for a value another cache setting has moves that one and every one above it up by one (nothing moves at 2147483647). Leave `sort` out or give every cache setting of the subdomain its own value.
+
+A cache setting without `sort` is created behind the highest value in use. It then follows the value the API gives it and moves no other cache setting.
+
+A configured value can land on a cache setting without `sort` that holds it at that moment, for example when both are created in one apply. The API then moves that cache setting and every one above it, configured ones included. The next apply sets the configured ones back, which can move others again: it may take more than one apply. Two equal configured values never settle.
+
+Limits:
+
+* New cache settings without `sort` are placed one after the other within one provider configuration only. An alias, a parallel run or a change in the dashboard can take the same value.
+* The create of a cache setting without `sort` fails when the highest value in use is 2147483646 or more.
+* An API key or token that sees only some of the cache settings of a subdomain cannot place a new one reliably, because the API orders all of them.
+* A configured `sort` that Terraform is told to ignore (`ignore_changes`) is sent with the value of the state.
+* Earlier versions of the provider reset `sort` to `0` when it was removed from the configuration. Now the cache setting keeps the value it has.
 
 ## Timeouts
 
-The `create` and `update` operations default to 5 minutes. Their timeout includes the time spent waiting for other writes to the cache settings of the same subdomain, which the provider sends one after the other, as well as the API requests. Override these limits with a `timeouts` block when needed for larger configurations or slower API responses.
+The `create` and `update` operations default to 5 minutes. The limit covers the wait for other writes of this provider configuration to the cache settings of the same subdomain and the read of their `sort` values. A write that was sent is finished. Override the limits with a `timeouts` block when needed for larger configurations or slower API responses.

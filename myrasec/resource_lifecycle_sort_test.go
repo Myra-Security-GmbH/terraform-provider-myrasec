@@ -3,6 +3,7 @@ package myrasec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math/big"
@@ -851,8 +852,8 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 		// details are the parts the error has to hold
 		details []string
 	}{
-		{name: "a sibling has the value below the highest one", siblings: []int{5, lifecycleSortedMax - 1}, details: []string{"the highest sort value in use is 2147483646, which leaves no value behind it"}},
-		{name: "a sibling has the highest value", siblings: []int{lifecycleSortedMax, 5}, details: []string{"the highest sort value in use is 2147483647, which leaves no value behind it"}},
+		{name: "a sibling has the value below the highest one", siblings: []int{5, lifecycleSortedMax - 1}, details: []string{"the highest sort value in use is 2147483646 and the provider places no object behind a value of 2147483646 or more"}},
+		{name: "a sibling has the highest value", siblings: []int{lifecycleSortedMax, 5}, details: []string{"the highest sort value in use is 2147483647 and the provider places no object behind a value of 2147483646 or more"}},
 		{name: "the read of the siblings is refused", listed: lifecycleRefusal(http.StatusForbidden, ""), details: []string{"the existing ones could not be read", wantErrorDetail(http.StatusForbidden, "")}},
 		{name: "the read of the siblings fails", listed: lifecycleRefusal(http.StatusInternalServerError, "server error"), details: []string{"the existing ones could not be read", "server error"}},
 	} {
@@ -1310,7 +1311,11 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 
 			ctx, cancel := context.WithCancel(context.Background())
 			time.AfterFunc(200*time.Millisecond, cancel)
-			o.refused(o.answer(ctx, o.config(sort, true)), summary, "still waiting for its turn", context.Canceled.Error())
+			resp := o.answer(ctx, o.config(sort, true))
+			o.refused(resp, summary, "still waiting for its turn", context.Canceled.Error())
+			if strings.Contains(resp.Diagnostics[0].Detail, "timeouts block") {
+				t.Errorf("detail = %q, want no word about the timeout in a cancelled run", resp.Diagnostics[0].Detail)
+			}
 
 			if routes := run.routes()[sent:]; slices.ContainsFunc(routes, func(route string) bool {
 				return route == f.list || route == f.currentRoute(o.id()) || route == f.create || strings.HasPrefix(route, "PUT ")
@@ -1378,6 +1383,67 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 		}
 	})
 
+	// The lock is held until the write is answered. A write that gave it back before could be
+	// overtaken: another one would land on the value that was just read. The stand-in tries
+	// to take the lock while the request is open.
+	for name, tc := range map[string]struct {
+		sort   any
+		update bool
+	}{
+		"a create without a sort":          {},
+		"a create with a configured sort":  {sort: 7},
+		"an update without a sort":         {update: true},
+		"an update with a configured sort": {sort: 7, update: true},
+	} {
+		t.Run("the lock of the context is held while the write is open/"+name, func(t *testing.T) {
+			t.Parallel()
+			f := fixture(lifecycleSortScope())
+			run := f.start(t, []int{3}, nil)
+
+			target := f.create
+			if tc.update {
+				target = "PUT " + fmt.Sprintf(f.item, 1)
+			}
+			var watching atomic.Bool
+			taken := make(chan bool, 10)
+			run.client = domainTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				route := r.Method + " " + r.URL.Path
+				if f.route != nil {
+					route = f.route(route)
+				}
+				if watching.Load() && route == target {
+					ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+					defer cancel()
+					unlock, waited := lockSortContext(ctx, f.context, f.what)
+					if waited == nil {
+						unlock()
+					}
+					taken <- waited == nil
+				}
+				run.api.ServeHTTP(w, r)
+			}))
+
+			o := run.object(1)
+			if tc.update {
+				o.apply(o.config(tc.sort, false))
+			}
+			watching.Store(true)
+
+			if resp := o.answer(context.Background(), o.config(tc.sort, tc.update)); len(resp.Diagnostics) != 0 {
+				t.Fatalf("diagnostics = %v", resp.Diagnostics)
+			}
+			if len(taken) != 1 {
+				t.Fatalf("%d writes were sent, want one", len(taken))
+			}
+			if <-taken {
+				t.Error("the lock of the context was free while the write was open")
+			}
+			if !run.unlocked() {
+				t.Error("the lock of the context is still held after the write")
+			}
+		})
+	}
+
 	// A read a write needs while it holds the lock ends with the context. One that is still
 	// open then is given up, nothing is written and the lock is free for the next write. The
 	// context ends when the read has arrived.
@@ -1430,7 +1496,13 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 			if tc.cancelled {
 				o.refused(resp, summary, context.Canceled.Error())
 			} else {
-				o.refused(resp, summary, context.DeadlineExceeded.Error())
+				o.refused(resp, summary, context.DeadlineExceeded.Error(), "timeouts block")
+			}
+			// The advice to configure a sort is for a read that failed. The timeout is none of
+			// the reasons of a cancelled run.
+			detail := resp.Diagnostics[0].Detail
+			if strings.Contains(detail, "Set sort") || (tc.cancelled && strings.Contains(detail, "timeouts block")) {
+				t.Errorf("detail = %q, want no advice that does not help", detail)
 			}
 			if waited := time.Since(started); waited > 5*time.Second {
 				t.Errorf("the write returned after %s, want it to end with its context", waited)
@@ -1631,6 +1703,20 @@ func TestSortContext(t *testing.T) {
 			t.Fatalf("the lock of a held context: %v, want the error of the wait", waited)
 		}
 
+		// A caller whose context has ended never gets a lock, also when it is free. It leaves
+		// the lock free.
+		ended, end := context.WithCancel(context.Background())
+		end()
+		for range 100 {
+			if _, waited := lockSortContext(ended, other, "object"); waited == nil {
+				t.Fatal("a caller whose context has ended got the lock")
+			}
+		}
+		if free, waited = lockSortContext(context.Background(), other, "object"); waited != nil {
+			t.Fatalf("the lock is held by a caller whose context has ended: %v", waited)
+		}
+		free()
+
 		// A lock that is given back twice lets one caller in and not two.
 		unlock()
 		unlock()
@@ -1645,6 +1731,41 @@ func TestSortContext(t *testing.T) {
 		}
 		again()
 	})
+}
+
+// TestSortErrorAdvice pins the advice of the errors of a placement. The end of the operation
+// points to the timeout, also when the rate limiter of the client gave up before it. A failed
+// read and a single request that timed out point to the configuration.
+func TestSortErrorAdvice(t *testing.T) {
+	t.Parallel()
+
+	ended, end := context.WithCancel(context.Background())
+	end()
+	late, stop := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer stop()
+
+	for _, tc := range []struct {
+		name               string
+		ctx                context.Context
+		err                error
+		timeout, configure bool
+	}{
+		{name: "a failed read", ctx: context.Background(), err: errors.New("server error"), configure: true},
+		{name: "a request that timed out", ctx: context.Background(), err: fmt.Errorf("Client.Timeout exceeded: %w", context.DeadlineExceeded), configure: true},
+		{name: "the timeout of the resource", ctx: late, err: context.DeadlineExceeded, timeout: true},
+		{name: "the rate limiter before the timeout", ctx: context.Background(), err: fmt.Errorf("%s: %w", myrasec.ErrorMsgRateLimitReached, context.DeadlineExceeded), timeout: true},
+		{name: "a cancelled run", ctx: ended, err: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			placing, reading := sortPlacementError(tc.ctx, "redirect", tc.err)[0].Detail, sortReadError(tc.ctx, "redirect", 7, tc.err)[0].Detail
+			if strings.Contains(placing, "timeouts block") != tc.timeout || strings.Contains(placing, "Set sort") != tc.configure {
+				t.Errorf("detail of the create = %q", placing)
+			}
+			if strings.Contains(reading, "timeouts block") != tc.timeout || strings.Contains(reading, "Set sort") {
+				t.Errorf("detail of the update = %q", reading)
+			}
+		})
+	}
 }
 
 // containsAll reports whether the text holds every part.

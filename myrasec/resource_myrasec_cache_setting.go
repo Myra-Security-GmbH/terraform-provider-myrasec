@@ -158,7 +158,7 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 			return client.ListCacheSettingsContext(ctx, domainID, subDomainName, params)
 		})
 		if err != nil {
-			return sortPlacementError("cache setting", err)
+			return sortPlacementError(ctx, "cache setting", err)
 		}
 		setting.Sort = sort
 	}
@@ -288,7 +288,7 @@ func resourceMyrasecCacheSettingUpdate(ctx context.Context, d *schema.ResourceDa
 			return diag.Errorf("cache setting %d no longer exists, run terraform plan again", settingID)
 		}
 		if err != nil {
-			return sortReadError("cache setting", settingID, err)
+			return sortReadError(ctx, "cache setting", settingID, err)
 		}
 		setting.Sort = current.Sort
 	}

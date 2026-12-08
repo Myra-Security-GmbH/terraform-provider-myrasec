@@ -266,7 +266,7 @@ func resourceMyrasecTagWAFRuleCreate(ctx context.Context, d *schema.ResourceData
 			return client.ListTagWAFRulesContext(ctx, tag.ID, params)
 		})
 		if err != nil {
-			return sortPlacementError("tag WAF rule", err)
+			return sortPlacementError(ctx, "tag WAF rule", err)
 		}
 		rule.Sort = sort
 	}
@@ -383,7 +383,7 @@ func resourceMyrasecTagWAFRuleUpdate(ctx context.Context, d *schema.ResourceData
 			return diag.Errorf("tag WAF rule %d no longer exists, run terraform plan again", ruleID)
 		}
 		if err != nil {
-			return sortReadError("tag WAF rule", ruleID, err)
+			return sortReadError(ctx, "tag WAF rule", ruleID, err)
 		}
 		rule.Sort = current.Sort
 	}

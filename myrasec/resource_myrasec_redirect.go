@@ -175,7 +175,7 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 			return client.ListRedirectsContext(ctx, domainID, subDomainName, params)
 		})
 		if err != nil {
-			return sortPlacementError("redirect", err)
+			return sortPlacementError(ctx, "redirect", err)
 		}
 		redirect.Sort = sort
 	}
@@ -308,7 +308,7 @@ func resourceMyrasecRedirectUpdate(ctx context.Context, d *schema.ResourceData, 
 			return diag.Errorf("redirect %d no longer exists, run terraform plan again", redirectID)
 		}
 		if err != nil {
-			return sortReadError("redirect", redirectID, err)
+			return sortReadError(ctx, "redirect", redirectID, err)
 		}
 		redirect.Sort = current.Sort
 	}

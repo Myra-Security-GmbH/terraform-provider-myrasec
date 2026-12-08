@@ -2,8 +2,10 @@ package myrasec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -39,8 +41,9 @@ func sortConfigured(d *schema.ResourceData) bool {
 
 // sortBehind returns the sort value that places a new object behind its siblings: one more
 // than the highest value among them. Without a sibling it gets first, the value the schema
-// had as the default of sort. It fails when the highest value leaves no room behind it: the
-// new object must neither get the highest value the API stores nor share a value.
+// had as the default of sort. It fails when the new object would get the highest value the
+// API stores or would have to share it: the next write that collides in the context could
+// not be stored then.
 func sortBehind[T any](siblings []T, sort func(T) int, first int) (int, error) {
 	if len(siblings) == 0 {
 		return first, nil
@@ -51,7 +54,7 @@ func sortBehind[T any](siblings []T, sort func(T) int, first int) (int, error) {
 		highest = max(highest, sort(sibling))
 	}
 	if highest >= maxSort-1 {
-		return 0, fmt.Errorf("the highest sort value in use is %d, which leaves no value behind it", highest)
+		return 0, fmt.Errorf("the highest sort value in use is %d and the provider places no object behind a value of %d or more", highest, maxSort-1)
 	}
 
 	return highest + 1, nil
@@ -70,25 +73,55 @@ func sortBehindSiblings[T any](params map[string]string, id func(T) int, sort fu
 	return sortBehind(siblings, sort, first)
 }
 
+// operationEnded returns the error of the context when err is the error of a step that the
+// end of the context stopped: the timeout of the resource or a cancelled run. The client
+// also gives up before the deadline when its rate limiter would hold the request beyond it.
+// It returns nil for every other error, a single request that timed out included.
+func operationEnded(ctx context.Context, err error) error {
+	if ended := ctx.Err(); ended != nil {
+		return ended
+	}
+	if errors.Is(err, context.DeadlineExceeded) && strings.Contains(err.Error(), myrasec.ErrorMsgRateLimitReached) {
+		return context.DeadlineExceeded
+	}
+
+	return nil
+}
+
+// timeoutHint returns the sentence that helps a user whose write was stopped by the timeout
+// of the resource. It is empty for a cancelled run.
+func timeoutHint(ended error) string {
+	if !errors.Is(ended, context.DeadlineExceeded) {
+		return ""
+	}
+
+	return ". A higher timeout in the timeouts block of the resource gives it more time"
+}
+
 // sortPlacementError reports that a new object without a configured sort could not be
-// placed behind its siblings: they could not be read or they leave no value. The create is
-// not sent, with a guessed value it could move the others.
-func sortPlacementError(what string, err error) diag.Diagnostics {
+// placed behind its siblings: they could not be read or their values are too high. The
+// create is not sent, with a guessed value it could move the others.
+func sortPlacementError(ctx context.Context, what string, err error) diag.Diagnostics {
+	hint := ". Set sort in the configuration to create it without this step"
+	if ended := operationEnded(ctx, err); ended != nil {
+		hint = timeoutHint(ended)
+	}
+
 	return diag.Diagnostics{{
 		Severity: diag.Error,
 		Summary:  fmt.Sprintf("Error placing the new %s behind the existing ones", what),
-		Detail:   formatError(fmt.Errorf("the configuration sets no sort, so the new %s gets the value behind the highest one in use: %w. Set sort in the configuration to create it without this step", what, err)),
+		Detail:   formatError(fmt.Errorf("the configuration sets no sort, so the new %s gets the value behind the highest one in use: %w%s", what, err, hint)),
 	}}
 }
 
 // sortReadError reports that the sort value the API holds for an object without a
 // configured sort could not be read. The update is not sent: with the value of the state it
 // could move the object back to a place the API moved it away from.
-func sortReadError(what string, id int, err error) diag.Diagnostics {
+func sortReadError(ctx context.Context, what string, id int, err error) diag.Diagnostics {
 	return diag.Diagnostics{{
 		Severity: diag.Error,
 		Summary:  fmt.Sprintf("Error reading the sort value of the %s", what),
-		Detail:   formatError(fmt.Errorf("the configuration sets no sort, so the update of the %s %d sends the value the API holds for it, which could not be read: %w", what, id, err)),
+		Detail:   formatError(fmt.Errorf("the configuration sets no sort, so the update of the %s %d sends the value the API holds for it, which could not be read: %w%s", what, id, err, timeoutHint(operationEnded(ctx, err)))),
 	}}
 }
 
@@ -141,13 +174,19 @@ func lockSortContext(ctx context.Context, name string, what string) (func(), dia
 
 	select {
 	case lock <- struct{}{}:
-		var once sync.Once
-		return func() { once.Do(func() { <-lock }) }, nil
+		// A free lock and a context that has ended are both ready: the lock can be taken
+		// although the write must not start any more.
+		if ctx.Err() == nil {
+			var once sync.Once
+			return func() { once.Do(func() { <-lock }) }, nil
+		}
+		<-lock
 	case <-ctx.Done():
-		return nil, diag.Diagnostics{{
-			Severity: diag.Error,
-			Summary:  fmt.Sprintf("Error waiting for the other writes to the %ss", what),
-			Detail:   formatError(fmt.Errorf("the creates and updates of the %ss of one subdomain or tag reach the API one after the other and this one was still waiting for its turn: %w. A higher timeout in the timeouts block of the resource gives it more time", what, ctx.Err())),
-		}}
 	}
+
+	return nil, diag.Diagnostics{{
+		Severity: diag.Error,
+		Summary:  fmt.Sprintf("Error waiting for the other writes to the %ss", what),
+		Detail:   formatError(fmt.Errorf("the creates and updates of %ss that are sorted among each other reach the API one after the other and this one was still waiting for its turn: %w%s", what, ctx.Err(), timeoutHint(ctx.Err()))),
+	}}
 }
