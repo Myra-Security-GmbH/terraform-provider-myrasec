@@ -214,12 +214,14 @@ func dnsRecordCases() []dnsRecordCase {
 			state:  dnsRecordState(map[string]string{"record_type": "AAAA", "value": "2001:db8::10"}).Attributes,
 		},
 		{
+			// The API stores the host name of a CNAME, MX, NS and SRV record with a trailing
+			// dot and answers with it, whether the value was sent with the dot or without.
 			name:   "CNAME record",
 			domain: dnsRecordForward,
 			config: map[string]any{"domain_name": "example.com", "name": "www", "record_type": "CNAME", "value": "origin.example.net", "ttl": 300},
 			body:   map[string]any{"name": "www", "recordType": "CNAME", "value": "origin.example.net", "ttl": 300, "active": true, "enabled": true},
-			answer: dnsRecordJSON(map[string]any{"recordType": "CNAME", "value": "origin.example.net"}),
-			state:  dnsRecordState(map[string]string{"record_type": "CNAME", "value": "origin.example.net"}).Attributes,
+			answer: dnsRecordJSON(map[string]any{"recordType": "CNAME", "value": "origin.example.net."}),
+			state:  dnsRecordState(map[string]string{"record_type": "CNAME", "value": "origin.example.net."}).Attributes,
 		},
 		{
 			// The plan drops the default of active for a record that is not proxied, so the
@@ -230,8 +232,8 @@ func dnsRecordCases() []dnsRecordCase {
 			body: map[string]any{
 				"name": "example.com", "recordType": "MX", "value": "mail.example.com", "ttl": 3600, "priority": 10, "active": false, "enabled": true,
 			},
-			answer: dnsRecordJSON(dnsRecordPlain("example.com", map[string]any{"recordType": "MX", "value": "mail.example.com", "ttl": 3600, "priority": 10})),
-			state:  dnsRecordPlainState("example.com", map[string]string{"record_type": "MX", "value": "mail.example.com", "ttl": "3600", "priority": "10"}),
+			answer: dnsRecordJSON(dnsRecordPlain("example.com", map[string]any{"recordType": "MX", "value": "mail.example.com.", "ttl": 3600, "priority": 10})),
+			state:  dnsRecordPlainState("example.com", map[string]string{"record_type": "MX", "value": "mail.example.com.", "ttl": "3600", "priority": "10"}),
 		},
 		{
 			name:   "SRV record with priority, weight and port",
@@ -245,10 +247,10 @@ func dnsRecordCases() []dnsRecordCase {
 				"active": false, "enabled": true,
 			},
 			answer: dnsRecordJSON(dnsRecordPlain("_sip._tcp.example.com", map[string]any{
-				"recordType": "SRV", "value": "sip.example.com", "priority": 20, "weight": 60, "port": 5060,
+				"recordType": "SRV", "value": "sip.example.com.", "priority": 20, "weight": 60, "port": 5060,
 			})),
 			state: dnsRecordPlainState("_sip._tcp.example.com", map[string]string{
-				"record_type": "SRV", "value": "sip.example.com", "priority": "20", "weight": "60", "port": "5060",
+				"record_type": "SRV", "value": "sip.example.com.", "priority": "20", "weight": "60", "port": "5060",
 			}),
 		},
 		{
@@ -271,8 +273,8 @@ func dnsRecordCases() []dnsRecordCase {
 			domain: dnsRecordForward,
 			config: map[string]any{"domain_name": "example.com", "name": "sub", "record_type": "NS", "value": "ns1.example.net", "ttl": 86400, "enabled": false},
 			body:   map[string]any{"name": "sub", "recordType": "NS", "value": "ns1.example.net", "ttl": 86400, "active": false, "enabled": false},
-			answer: dnsRecordJSON(dnsRecordPlain("sub.example.com", map[string]any{"recordType": "NS", "value": "ns1.example.net", "ttl": 86400, "enabled": false})),
-			state:  dnsRecordPlainState("sub.example.com", map[string]string{"record_type": "NS", "value": "ns1.example.net", "ttl": "86400", "enabled": "false"}),
+			answer: dnsRecordJSON(dnsRecordPlain("sub.example.com", map[string]any{"recordType": "NS", "value": "ns1.example.net.", "ttl": 86400, "enabled": false})),
+			state:  dnsRecordPlainState("sub.example.com", map[string]string{"record_type": "NS", "value": "ns1.example.net.", "ttl": "86400", "enabled": "false"}),
 		},
 		{
 			// The API returns no priority for a CAA record.
@@ -486,6 +488,147 @@ func TestDNSRecordPlanChecksTheValue(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDNSRecordValueTrailingDot pins the plan for a value that differs from the stored one
+// by a trailing dot. The API stores the host name of a CNAME, MX, NS, SRV and PTR record
+// with the dot, so for these types both forms are the same value and plan no change. For
+// every other type the dot is a part of the value and the change is planned.
+func TestDNSRecordValueTrailingDot(t *testing.T) {
+	t.Parallel()
+
+	optional := []string{"CNAME", "MX", "NS", "SRV", "PTR"}
+
+	for _, tc := range dnsRecordCases() {
+		recordType := tc.config["record_type"].(string)
+		value := strings.TrimSuffix(tc.config["value"].(string), ".")
+
+		for _, form := range []struct {
+			name               string
+			stored, configured string
+		}{
+			{name: "stored with the dot and configured without", stored: value + ".", configured: value},
+			{name: "stored without the dot and configured with", stored: value, configured: value + "."},
+		} {
+			t.Run(tc.name+"/"+form.name, func(t *testing.T) {
+				t.Parallel()
+				_, client := dnsRecordClient(t, nil)
+
+				attributes := maps.Clone(tc.state)
+				attributes["value"] = form.stored
+				config := maps.Clone(tc.config)
+				config["value"] = form.configured
+
+				changed, err := lifecyclePlanWith(t, resourceMyrasecDNSRecord(), client, &terraform.InstanceState{ID: "5", Attributes: attributes}, config)
+
+				switch {
+				case slices.Contains(optional, recordType):
+					if err != nil || len(changed) != 0 {
+						t.Errorf("plan changes %v (error %v), want nothing", changed, err)
+					}
+				case form.configured != value && (recordType == "A" || recordType == "AAAA"):
+					// An address with a dot is no address, the plan refuses it.
+					if err == nil || !strings.Contains(err.Error(), "not a valid ip address") {
+						t.Errorf("plan changes %v with the error %v, want the address refused", changed, err)
+					}
+				default:
+					if err != nil || !slices.Equal(changed, []string{"value"}) {
+						t.Errorf("plan changes %v (error %v), want the value", changed, err)
+					}
+				}
+			})
+		}
+	}
+
+	// Another host name is another value, with the dot or without.
+	for _, tc := range []struct {
+		name               string
+		recordType         string
+		stored, configured string
+	}{
+		{name: "CNAME record with another host name", recordType: "CNAME", stored: "origin.example.net.", configured: "other.example.net"},
+		{name: "CNAME record with another host name and the dot", recordType: "CNAME", stored: "origin.example.net.", configured: "other.example.net."},
+		{name: "NS record with a longer host name", recordType: "NS", stored: "ns1.example.net.", configured: "ns1.example.net.example.org"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := dnsRecordClient(t, nil)
+
+			state := dnsRecordPlainState("sub.example.com", map[string]string{"record_type": tc.recordType, "value": tc.stored})
+			config := map[string]any{"domain_name": "example.com", "name": "sub", "record_type": tc.recordType, "value": tc.configured, "ttl": 300}
+			changed, err := lifecyclePlanWith(t, resourceMyrasecDNSRecord(), client, &terraform.InstanceState{ID: "5", Attributes: state}, config)
+			if err != nil || !slices.Contains(changed, "value") {
+				t.Errorf("plan changes %v (error %v), want the value among them", changed, err)
+			}
+		})
+	}
+
+	// A plan that changes the type of a record as well compares the values by the type the
+	// record gets, not by the one it has.
+	t.Run("CNAME record that becomes a TXT record without the dot", func(t *testing.T) {
+		t.Parallel()
+		_, client := dnsRecordClient(t, nil)
+
+		state := dnsRecordState(map[string]string{"record_type": "CNAME", "value": "origin.example.net."})
+		config := map[string]any{"domain_name": "example.com", "name": "www", "record_type": "TXT", "value": "origin.example.net", "ttl": 300}
+		changed, err := lifecyclePlanWith(t, resourceMyrasecDNSRecord(), client, state, config)
+		if err != nil || !slices.Contains(changed, "record_type") || !slices.Contains(changed, "value") {
+			t.Errorf("plan changes %v (error %v), want the type and the value among them", changed, err)
+		}
+	})
+
+	t.Run("TXT record that becomes a CNAME record with the dot", func(t *testing.T) {
+		t.Parallel()
+		_, client := dnsRecordClient(t, nil)
+
+		state := dnsRecordState(map[string]string{"record_type": "TXT", "value": "origin.example.net"})
+		config := map[string]any{"domain_name": "example.com", "name": "www", "record_type": "CNAME", "value": "origin.example.net.", "ttl": 300}
+		changed, err := lifecyclePlanWith(t, resourceMyrasecDNSRecord(), client, state, config)
+		if err != nil || !slices.Contains(changed, "record_type") || slices.Contains(changed, "value") {
+			t.Errorf("plan changes %v (error %v), want the type among them and the value not", changed, err)
+		}
+	})
+
+	// The plan of a record whose value differs by the dot only holds no value. An update of
+	// another attribute sends the value the state holds, which is the one the API answered.
+	t.Run("update of the TTL of a CNAME record sends the stored value", func(t *testing.T) {
+		t.Parallel()
+		const update = "PUT /domain/1/dns-records/5"
+		answer := dnsRecordJSON(map[string]any{"recordType": "CNAME", "value": "origin.example.net.", "ttl": 600, "modified": "2026-10-03T09:15:00+0200"})
+		api, client := dnsRecordClient(t, map[string]lifecycleAnswer{update: lifecycleData(answer)})
+
+		prior := dnsRecordState(map[string]string{"record_type": "CNAME", "value": "origin.example.net."})
+		config := map[string]any{"domain_name": "example.com", "name": "www", "record_type": "CNAME", "value": "origin.example.net", "ttl": 600}
+		state, diags := lifecycleApply(t, resourceMyrasecDNSRecord(), client, prior, config)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %v, want none", diags)
+		}
+		if got, want := lifecycleRoutesWithoutLookups(api), []string{update}; !slices.Equal(got, want) {
+			t.Fatalf("requests = %v, want %v", got, want)
+		}
+		if body := api.last(update).body; body["value"] != "origin.example.net." || body["ttl"] != float64(600) {
+			t.Errorf("update body = %v, want the stored value with the dot and the TTL 600", body)
+		}
+		if state == nil || state.Attributes["value"] != "origin.example.net." || state.Attributes["ttl"] != "600" {
+			t.Fatalf("state = %v, want the value of the answer and the TTL 600", state)
+		}
+		if changed, err := lifecyclePlanWith(t, resourceMyrasecDNSRecord(), client, state, config); err != nil || len(changed) != 0 {
+			t.Errorf("plan after the update changes %v (error %v), want nothing", changed, err)
+		}
+	})
+
+	// A single dot is the value of an SRV record that offers no service. It is a value of
+	// its own and not an empty one, so the plan of a new record holds it.
+	t.Run("SRV record with a dot as value is planned for a new record", func(t *testing.T) {
+		t.Parallel()
+		_, client := dnsRecordClient(t, nil)
+
+		config := map[string]any{"domain_name": "example.com", "name": "_sip._tcp", "record_type": "SRV", "value": ".", "ttl": 300, "port": 5060}
+		changed, err := lifecyclePlanWith(t, resourceMyrasecDNSRecord(), client, nil, config)
+		if err != nil || !slices.Contains(changed, "value") {
+			t.Errorf("plan changes %v (error %v), want the value among them", changed, err)
+		}
+	})
 }
 
 // TestDNSRecordFailTimeoutUnits pins the plan for the fail timeout of the upstream options.
