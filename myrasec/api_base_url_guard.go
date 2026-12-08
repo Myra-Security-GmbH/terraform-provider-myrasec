@@ -2,9 +2,7 @@ package myrasec
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/http"
 	"sync"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -18,15 +16,13 @@ import (
 // as gone while all of them live on. The guard in this file tells the two apart with one
 // request that says nothing about an object: the user of the credentials. That user exists
 // as long as the credentials work, so "does not exist" for it can only come from the route.
-// The API looks for the route before it looks at the credentials, so a refusal of the
-// request comes from a route it knows.
 
 const (
 	apiBaseURLUnknownSummary = "The API does not know the configured api_base_url"
-	apiBaseURLUnknownDetail  = "The API answers the request for the user of the credentials with \"does not exist\" as well. " +
-		"It gives that answer for every path it does not know, so the answer says nothing about the objects of this configuration: " +
-		"api_base_url does not lead to the API. " +
-		"Nothing was removed from the state and nothing was deleted. Correct api_base_url and run again."
+	apiBaseURLUnknownDetail  = "The request for the user of the credentials is answered with \"does not exist\" or HTTP 404 as well. " +
+		"The API gives that answer for every path it does not know, so it says nothing about the objects of this configuration: " +
+		"api_base_url does not lead to the API. Correct it and run again."
+	apiBaseURLKeptDetail = " The resource was kept: it stays in the state and no delete was sent for it."
 )
 
 // apiBaseURLVerdict is what the answer to the request for the user of the credentials says
@@ -34,10 +30,11 @@ const (
 type apiBaseURLVerdict int
 
 const (
-	// apiBaseURLNoStatement stands for every outcome that proves nothing: a server error or
-	// no answer at all. It is not remembered and stops no operation.
+	// apiBaseURLNoStatement stands for every outcome that proves nothing: a server error, no
+	// answer at all or a refusal, which a gateway in front of the API can give as well. It is
+	// not remembered and stops no operation.
 	apiBaseURLNoStatement apiBaseURLVerdict = iota
-	// apiBaseURLKnown: the API answered with the user or refused the request.
+	// apiBaseURLKnown: the API answered with the user.
 	apiBaseURLKnown
 	// apiBaseURLUnknown: the API answered that the user does not exist.
 	apiBaseURLUnknown
@@ -114,7 +111,7 @@ func (p *apiBaseURLProbe) ask(ctx context.Context, client *myrasec.API, run *api
 	switch {
 	case isNotFoundError(err):
 		run.verdict = apiBaseURLUnknown
-	case err == nil, apiBaseURLRefused(err):
+	case err == nil:
 		run.verdict = apiBaseURLKnown
 	default:
 		run.abandoned = ctx.Err() != nil
@@ -129,47 +126,48 @@ func (p *apiBaseURLProbe) ask(ctx context.Context, client *myrasec.API, run *api
 	return run.verdict
 }
 
-// apiBaseURLRefused reports whether the API refused the request: HTTP 401 or 403. It is
-// asked after isNotFoundError, which takes the 403 of a route the API does not know.
-func apiBaseURLRefused(err error) bool {
-	var apiErr *myrasec.APIError
-
-	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden)
+// apiBaseURLUnknownError returns the error for a resource that is kept because the API does
+// not know the base URL.
+func apiBaseURLUnknownError() diag.Diagnostics {
+	return diag.Diagnostics{{Severity: diag.Error, Summary: apiBaseURLUnknownSummary, Detail: apiBaseURLUnknownDetail + apiBaseURLKeptDetail}}
 }
 
-// read wraps the read of a resource. A read that drops the resource from the state or fails
-// is passed on as it is when the API knows the base URL or says nothing about it. With an
-// unknown base URL the resource keeps its ID and the read ends with the error of the guard.
-// The diagnostics of a failed read follow that error. The ones of a drop are left out, they
-// report a removal that does not take place.
+// read wraps the read of a resource. A read that drops the resource from the state is passed
+// on as it is when the API knows the base URL or says nothing about it. With an unknown base
+// URL the resource keeps its ID and the read ends with the error of the guard. The warning of
+// the drop is left out, it reports a removal that does not take place. A read whose context
+// ended before there was an answer keeps the resource as well.
+//
+// A read that fails keeps the resource anyway, so nothing is asked after it.
 func (g *apiBaseURLGuard) read(read schema.ReadContextFunc) schema.ReadContextFunc {
 	return func(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 		id := d.Id()
 		diags := read(ctx, d, meta)
-		failed := diags.HasError()
-		dropped := id != "" && d.Id() == ""
-		if (!failed && !dropped) || g.check(ctx, meta) != apiBaseURLUnknown {
+		if id == "" || d.Id() != "" || diags.HasError() {
 			return diags
 		}
 
-		d.SetId(id)
-		unknown := diag.Diagnostics{{Severity: diag.Error, Summary: apiBaseURLUnknownSummary, Detail: apiBaseURLUnknownDetail}}
-		if failed {
-			return append(unknown, diags...)
+		verdict := g.check(ctx, meta)
+		if verdict == apiBaseURLUnknown {
+			d.SetId(id)
+			return apiBaseURLUnknownError()
+		}
+		if err := ctx.Err(); err != nil && verdict == apiBaseURLNoStatement {
+			d.SetId(id)
+			return diag.Errorf("the read of the resource %s ended before it was clear that the resource no longer exists: %v", id, err)
 		}
 
-		return unknown
+		return diags
 	}
 }
 
 // delete wraps the delete of a resource: with an unknown base URL the delete is not called,
 // it would take "does not exist" for an object that is gone already. The question comes
-// before every delete until the API has made a statement, so a delete that fails is not
-// asked about a second time.
+// before every delete until the API has made a statement.
 func (g *apiBaseURLGuard) delete(remove schema.DeleteContextFunc) schema.DeleteContextFunc {
 	return func(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 		if g.check(ctx, meta) == apiBaseURLUnknown {
-			return diag.Diagnostics{{Severity: diag.Error, Summary: apiBaseURLUnknownSummary, Detail: apiBaseURLUnknownDetail}}
+			return apiBaseURLUnknownError()
 		}
 
 		return remove(ctx, d, meta)

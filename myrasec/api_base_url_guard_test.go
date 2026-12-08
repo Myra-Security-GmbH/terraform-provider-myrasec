@@ -42,26 +42,37 @@ type apiBaseURLAnswer struct {
 
 // apiBaseURLAnswers returns the answers the guard has to tell apart. The API answers a route
 // it does not know with "does not exist". A host that is no API at all may answer every path
-// with a 404. The API refuses a request only for a route it knows: it looks for the route
-// before it looks at the credentials. A server error and a lost connection say nothing.
+// with a 404. A refusal says nothing, a gateway in front of the API can give it as well. A
+// server error and a lost connection say nothing either.
 func apiBaseURLAnswers() []apiBaseURLAnswer {
 	return []apiBaseURLAnswer{
 		{name: "the user", answer: lifecycleData(map[string]any{"id": 12, "login": "user@example.com"}), verdict: apiBaseURLKnown},
 		{name: "does not exist", answer: lifecycleGone, verdict: apiBaseURLUnknown},
 		{name: "HTTP not found", answer: lifecycleRefusal(http.StatusNotFound, ""), verdict: apiBaseURLUnknown},
-		{name: "unauthorized", answer: lifecycleRefusal(http.StatusUnauthorized, ""), verdict: apiBaseURLKnown},
-		{name: "forbidden without body", answer: lifecycleRefusal(http.StatusForbidden, ""), verdict: apiBaseURLKnown},
-		{name: "forbidden with another message", answer: lifecycleRefusal(http.StatusForbidden, "access denied"), verdict: apiBaseURLKnown},
+		{name: "unauthorized", answer: lifecycleRefusal(http.StatusUnauthorized, "")},
+		{name: "forbidden without body", answer: lifecycleRefusal(http.StatusForbidden, "")},
+		{name: "forbidden with another message", answer: lifecycleRefusal(http.StatusForbidden, "access denied")},
 		{name: "server error", answer: lifecycleRefusal(http.StatusInternalServerError, "server error")},
-		{name: "lost connection", answer: lifecycleLostConnection},
+		{name: "lost connection", answer: apiBaseURLCutAnswer},
 	}
+}
+
+// apiBaseURLCutAnswer loses the connection in the middle of its answer. The HTTP client sends
+// a read once more when a connection it used before is lost without any answer, which would
+// make the number of requests depend on the other connections of the test run.
+func apiBaseURLCutAnswer(w http.ResponseWriter, _ lifecycleRequest) {
+	w.Header().Set("Content-Length", "100")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("{"))
+	_ = http.NewResponseController(w).Flush()
+	panic(http.ErrAbortHandler)
 }
 
 // apiBaseURLWantError checks that the diagnostics are the one error of the guard.
 func apiBaseURLWantError(t *testing.T, diags diag.Diagnostics) {
 	t.Helper()
 	lifecycleWantError(t, diags, apiBaseURLUnknownSummary, "api_base_url")
-	for _, part := range []string{"user of the credentials", "does not exist", "Nothing was removed from the state"} {
+	for _, part := range []string{"user of the credentials", "does not exist", "The resource was kept"} {
 		if !strings.Contains(diags[0].Detail, part) {
 			t.Errorf("detail = %q, want %q in it", diags[0].Detail, part)
 		}
@@ -109,65 +120,51 @@ func TestAPIBaseURLGuardRead(t *testing.T) {
 	}
 }
 
-// TestAPIBaseURLGuardFailedRead pins the guard around a read that fails: it asks for the user
-// of the credentials as well. With an unknown base URL the error of the guard comes first and
-// the read's own error after it. With every other answer the read returns what it returned.
-// The state stays as it was in every case.
+// TestAPIBaseURLGuardFailedRead pins that a read that fails is passed on as it is and that
+// nothing is asked after it: it keeps the resource anyway. The stand-in has no answer for the
+// user of the credentials and fails the test for a request to it.
 func TestAPIBaseURLGuardFailedRead(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range apiBaseURLAnswers() {
-		t.Run("the list answers with a server error/"+tc.name, func(t *testing.T) {
-			t.Parallel()
-			api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
-				maintenanceTemplateCrudList: lifecycleRefusal(http.StatusInternalServerError, "server error"),
-				apiBaseURLUser:              tc.answer,
-			})
+	_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{maintenanceTemplateCrudList: lifecycleRefusal(http.StatusInternalServerError, "server error")})
 
-			state, diags := apiBaseURLTemplate().RefreshWithoutUpgrade(context.Background(), maintenanceTemplateCrudState(nil), client)
-			if got, want := lifecycleRoutesWithoutLookups(api), []string{maintenanceTemplateCrudList, apiBaseURLUser}; !slices.Equal(got, want) {
-				t.Errorf("requests = %v, want %v", got, want)
-			}
-			if state == nil || state.ID != "9" {
-				t.Errorf("state = %v, want the template 9", state)
-			}
-			if tc.verdict == apiBaseURLUnknown {
-				if len(diags) != 2 {
-					t.Fatalf("diagnostics = %v, want the error of the guard and the one of the read", diags)
-				}
-				apiBaseURLWantError(t, diags[:1])
-				diags = diags[1:]
-			}
-			lifecycleWantError(t, diags, "Error loading maintenance template", "server error")
-		})
+	state, diags := apiBaseURLTemplate().RefreshWithoutUpgrade(context.Background(), maintenanceTemplateCrudState(nil), client)
+	lifecycleWantError(t, diags, "Error loading maintenance template", "server error")
+	if state == nil || state.ID != "9" {
+		t.Errorf("state = %v, want the template 9", state)
 	}
+}
 
-	// No read of the provider clears the ID and fails. If one did, the resource would keep
-	// its ID with an unknown base URL and the read would stay as it is with a known one.
-	for _, tc := range apiBaseURLAnswers()[:2] {
-		t.Run("a read that clears the ID and fails/"+tc.name, func(t *testing.T) {
-			t.Parallel()
-			_, client := lifecycleClient(t, map[string]lifecycleAnswer{apiBaseURLUser: tc.answer})
-			read := (&apiBaseURLGuard{}).read(func(_ context.Context, d *schema.ResourceData, _ any) diag.Diagnostics {
-				d.SetId("")
-				return diag.Errorf("the read failed")
-			})
+// TestAPIBaseURLGuardReadEndsWithItsContext pins a read that drops the resource and whose
+// context ends before the guard has an answer: the resource is kept and the read fails. A
+// base URL that is known by then lets the drop through.
+func TestAPIBaseURLGuardReadEndsWithItsContext(t *testing.T) {
+	t.Parallel()
 
-			d := apiBaseURLTemplate().Data(maintenanceTemplateCrudState(nil))
-			diags := read(context.Background(), d, client)
-			wantID := ""
-			if tc.verdict == apiBaseURLUnknown {
-				if len(diags) != 2 {
-					t.Fatalf("diagnostics = %v, want the error of the guard and the one of the read", diags)
-				}
-				apiBaseURLWantError(t, diags[:1])
-				diags, wantID = diags[1:], "9"
-			}
-			lifecycleWantError(t, diags, "the read failed", "")
-			if d.Id() != wantID {
-				t.Errorf("ID after the read = %q, want %q", d.Id(), wantID)
-			}
+	for _, known := range []bool{false, true} {
+		_, client := lifecycleClient(t, nil)
+		guard := &apiBaseURLGuard{}
+		if known {
+			guard.know(client)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		read := guard.read(func(_ context.Context, d *schema.ResourceData, _ any) diag.Diagnostics {
+			d.SetId("")
+			cancel()
+			return nil
 		})
+
+		d := apiBaseURLTemplate().Data(maintenanceTemplateCrudState(nil))
+		diags := read(ctx, d, client)
+		if known {
+			if len(diags) != 0 || d.Id() != "" {
+				t.Errorf("known base URL: ID = %q, diagnostics = %v, want the template dropped", d.Id(), diags)
+			}
+			continue
+		}
+		if !diags.HasError() || !strings.Contains(diags[0].Summary, context.Canceled.Error()) || d.Id() != "9" {
+			t.Errorf("ID = %q, diagnostics = %v, want the template kept and the end of the context reported", d.Id(), diags)
+		}
 	}
 }
 
@@ -204,7 +201,7 @@ func TestAPIBaseURLGuardDelete(t *testing.T) {
 }
 
 // TestAPIBaseURLGuardAsksNothingInARunThatWorks pins what the guard costs: nothing as long
-// as no resource is dropped, none is destroyed and no read or import fails. The stand-in has
+// as no resource is dropped, none is destroyed and no import fails. The stand-in has
 // no answer for the user of the credentials and fails the test for a request to it.
 func TestAPIBaseURLGuardAsksNothingInARunThatWorks(t *testing.T) {
 	t.Parallel()
@@ -311,8 +308,7 @@ func (c *apiBaseURLObservedContext) Done() <-chan struct{} {
 
 // TestAPIBaseURLGuardAsksOnce pins that the user of the credentials is asked for once per
 // client: by the first of many callers that arrive together and never again once the API has
-// made a statement about the base URL. A refusal of the request is such a statement. An
-// answer that says nothing is not remembered.
+// made a statement about the base URL. An answer that says nothing is not remembered.
 func TestAPIBaseURLGuardAsksOnce(t *testing.T) {
 	t.Parallel()
 
@@ -434,23 +430,23 @@ func TestAPIBaseURLGuardAsksOnce(t *testing.T) {
 
 	for _, tc := range apiBaseURLAnswers() {
 		switch tc.verdict {
-		// The user and a refusal are remembered: a read that drops asks, the read that fails
-		// after it and the destroys of the same client do not.
+		// The user is remembered: the first read that drops asks, the second one and the
+		// destroys of the same client do not.
 		case apiBaseURLKnown:
 			t.Run("a known base URL is remembered/"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				template := apiBaseURLTemplate()
 				api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
-					maintenanceTemplateCrudList:   lifecycleInTurn(lifecycleGone, lifecycleRefusal(http.StatusInternalServerError, "server error")),
+					maintenanceTemplateCrudList:   lifecycleGone,
 					maintenanceTemplateCrudDelete: lifecycleData(),
 					apiBaseURLUser:                tc.answer,
 				})
 
-				if state, diags := template.RefreshWithoutUpgrade(context.Background(), maintenanceTemplateCrudState(nil), client); state != nil || diags.HasError() {
-					t.Fatalf("read: state = %v, diagnostics = %v, want the template dropped", state, diags)
+				for range 2 {
+					if state, diags := template.RefreshWithoutUpgrade(context.Background(), maintenanceTemplateCrudState(nil), client); state != nil || diags.HasError() {
+						t.Fatalf("read: state = %v, diagnostics = %v, want the template dropped", state, diags)
+					}
 				}
-				_, diags := template.RefreshWithoutUpgrade(context.Background(), maintenanceTemplateCrudState(nil), client)
-				lifecycleWantError(t, diags, "Error loading maintenance template", "server error")
 				for range 2 {
 					if state, diags := lifecycleApply(t, template, client, maintenanceTemplateCrudState(nil), nil); state != nil || len(diags) != 0 {
 						t.Fatalf("destroy: state = %v, diagnostics = %v, want the template deleted", state, diags)
@@ -462,20 +458,22 @@ func TestAPIBaseURLGuardAsksOnce(t *testing.T) {
 				}
 			})
 
-		// A server error and a lost connection are not remembered: the read that fails and
-		// the first destroy both ask. The second destroy gets the user and is the last to ask.
+		// A refusal, a server error and a lost connection are not remembered: the read that
+		// drops and the first destroy both ask. The second destroy gets the user and is the
+		// last to ask.
 		case apiBaseURLNoStatement:
 			t.Run("an answer that says nothing is not remembered/"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				template := apiBaseURLTemplate()
 				api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
-					maintenanceTemplateCrudList:   lifecycleRefusal(http.StatusInternalServerError, "server error"),
+					maintenanceTemplateCrudList:   lifecycleGone,
 					maintenanceTemplateCrudDelete: lifecycleData(),
 					apiBaseURLUser:                lifecycleInTurn(tc.answer, tc.answer, apiBaseURLAnswers()[0].answer),
 				})
 
-				_, diags := template.RefreshWithoutUpgrade(context.Background(), maintenanceTemplateCrudState(nil), client)
-				lifecycleWantError(t, diags, "Error loading maintenance template", "server error")
+				if state, diags := template.RefreshWithoutUpgrade(context.Background(), maintenanceTemplateCrudState(nil), client); state != nil || diags.HasError() {
+					t.Fatalf("read: state = %v, diagnostics = %v, want the template dropped", state, diags)
+				}
 				for range 3 {
 					if state, diags := lifecycleApply(t, template, client, maintenanceTemplateCrudState(nil), nil); state != nil || len(diags) != 0 {
 						t.Fatalf("destroy: state = %v, diagnostics = %v, want the template deleted", state, diags)
@@ -643,9 +641,9 @@ func TestAPIBaseURLGuardImport(t *testing.T) {
 // TestAPIBaseURLGuardOverTheProtocol runs a provider against an API that answers every
 // request with "does not exist", which is what a wrong path in api_base_url looks like. A
 // refresh of resources of several types reports the base URL for each and hands Terraform no
-// new state, so the prior one stays. A read that fails on its own reports the base URL
-// first. A destroy deletes nothing. The settings are imported without a request, their first
-// read ends the same way. All of it asks for the user of the credentials once.
+// new state, so the prior one stays. A destroy deletes nothing. The settings are imported
+// without a request, their first read ends the same way. All of it asks for the user of the
+// credentials once.
 func TestAPIBaseURLGuardOverTheProtocol(t *testing.T) {
 	t.Parallel()
 
@@ -678,24 +676,6 @@ func TestAPIBaseURLGuardOverTheProtocol(t *testing.T) {
 		if resp.NewState != nil {
 			t.Errorf("read of %s: a new state came back with the error, want none so that Terraform keeps the prior one", name)
 		}
-	}
-
-	// The settings of a subdomain look for its domain first and fail when the API does not
-	// find it. That error follows the one of the guard.
-	settings := resource("myrasec_settings")
-	failed, err := server.ReadResource(context.Background(), &tfprotov5.ReadResourceRequest{
-		TypeName: settings.name, CurrentState: settings.encode(settings.object(map[string]any{"id": "www.example.com", "subdomain_name": "www.example.com"})),
-	})
-	if err != nil {
-		t.Fatalf("the read of the settings of a subdomain failed: %v", err)
-	}
-	if len(failed.Diagnostics) != 2 {
-		t.Fatalf("diagnostics of a read that fails = %v, want the error of the guard and the one of the read", failed.Diagnostics)
-	}
-	lifecycleWantProtocolError(t, failed.Diagnostics[:1], apiBaseURLUnknownSummary)
-	lifecycleWantProtocolError(t, failed.Diagnostics[1:], "Error fetching domain for given subdomain name")
-	if failed.NewState != nil {
-		t.Error("read that fails: a new state came back with the errors, want none")
 	}
 
 	tag := resource("myrasec_tag")
