@@ -346,7 +346,9 @@ func listDnsRecords(meta any, domainName string, params map[string]string) ([]my
 		return nil, diags
 	}
 
-	records, err := listPages(params, func(row myrasec.DNSRecord) int { return row.ID }, func(params map[string]string) ([]myrasec.DNSRecord, error) {
+	// The endpoint orders the records by their type and their ID. The result keeps that
+	// order.
+	records, err := listPagesInEndpointOrder(params, func(row myrasec.DNSRecord) int { return row.ID }, func(params map[string]string) ([]myrasec.DNSRecord, error) {
 		return client.ListDNSRecords(domain.ID, params)
 	})
 	if err != nil {

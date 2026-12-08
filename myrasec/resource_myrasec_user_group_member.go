@@ -70,14 +70,18 @@ func resourceMyrasecUserGroupMemberCreate(ctx context.Context, d *schema.Resourc
 	client := meta.(*myrasec.API)
 	client.PruneCache()
 	groupID, userID := d.Get("group_id").(int), d.Get("user_id").(int)
-	members, err := listGroupMembers(ctx, client, groupID)
-	if err != nil {
+	// One walk is enough here. The creates run one after the other and normally find no
+	// member, a second walk of a large group would hold up all of them.
+	exists := false
+	params, fetch, id := groupMemberPages(client, groupID)
+	if _, err := walkPages(params, listPageSize, true, id, fetchAccessPage(ctx, fetch, id), func(member myrasec.User) bool {
+		exists = member.ID == userID
+		return exists
+	}); err != nil {
 		return diag.FromErr(err)
 	}
-	for _, member := range members {
-		if member.ID == userID {
-			return diag.Errorf("membership already exists, import it as %d:%d", groupID, userID)
-		}
+	if exists {
+		return diag.Errorf("membership already exists, import it as %d:%d", groupID, userID)
 	}
 	return resourceMyrasecUserGroupMemberUpsert(ctx, d, meta)
 }
@@ -117,7 +121,8 @@ func resourceMyrasecUserGroupMemberRead(ctx context.Context, d *schema.ResourceD
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	users, err := listGroupMembers(ctx, meta.(*myrasec.API), ids[0])
+	params, fetch, id := groupMemberPages(meta.(*myrasec.API), ids[0])
+	user, err := findAccessRow(ctx, params, fetch, id, func(user myrasec.User) bool { return user.ID == ids[1] })
 	if isNotFoundError(err) {
 		d.SetId("")
 		return nil
@@ -125,11 +130,8 @@ func resourceMyrasecUserGroupMemberRead(ctx context.Context, d *schema.ResourceD
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	for _, user := range users {
-		if user.ID != ids[1] {
-			continue
-		}
-		role, err := memberRole(user, ids[0])
+	if user != nil {
+		role, err := memberRole(*user, ids[0])
 		if err != nil {
 			return diag.FromErr(err)
 		}

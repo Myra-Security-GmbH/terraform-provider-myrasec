@@ -355,7 +355,14 @@ func TestDomainReadErrorPreservesState(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{"error": true, "violationList": []any{map[string]string{"message": tc.message}}})
 				case "/domains":
 					listCalls++
-					if r.URL.Query().Get("search") != "example.com" || r.URL.Query().Get("page") != strconv.Itoa(listCalls) || r.URL.Query().Get("pageSize") != strconv.Itoa(listPageSize) {
+					// A list of two pages that does not hold the domain is walked a second time
+					// with smaller pages, the full page takes two of those.
+					wantPage, wantSize := strconv.Itoa(listCalls), listPageSize
+					if listCalls > 2 {
+						wantPage, wantSize = strconv.Itoa(listCalls-2), secondWalkPageSize
+					}
+					page := r.URL.Query().Get("page")
+					if r.URL.Query().Get("search") != "example.com" || page != wantPage || r.URL.Query().Get("pageSize") != strconv.Itoa(wantSize) {
 						t.Errorf("unexpected list parameters: %s", r.URL.RawQuery)
 					}
 					if tc.listStatus != 0 {
@@ -364,8 +371,8 @@ func TestDomainReadErrorPreservesState(t *testing.T) {
 						return
 					}
 					domains := []any{}
-					if tc.fullPage && listCalls == 1 {
-						for id := 100; id < 100+listPageSize; id++ {
+					if tc.fullPage && page == "1" {
+						for id := 100; id < 100+wantSize; id++ {
 							domains = append(domains, map[string]any{"id": id, "name": "other.example.com"})
 						}
 					} else if tc.listedID != 0 {
@@ -409,6 +416,10 @@ func TestDomainReadErrorPreservesState(t *testing.T) {
 				wantCalls = 1
 				if tc.fullPage {
 					wantCalls = 2
+					// The domain was on neither page: the list is walked once more.
+					if tc.listedID == 0 {
+						wantCalls = 4
+					}
 				}
 			}
 			if listCalls != wantCalls {

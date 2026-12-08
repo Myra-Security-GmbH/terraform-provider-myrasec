@@ -263,19 +263,19 @@ func TestSubdomainsOfOneDomain(t *testing.T) {
 			name:     "all",
 			filter:   map[string]any{"domain_name": "example.com"},
 			want:     []string{"11 api.example.com example.com true", "13 example.com example.com false", "14 shop.example.com example.com false", "12 www.example.com example.com false"},
-			requests: []string{"/domains?page=1&pageSize=250&search=example.com", "/domain/1/subdomains?page=1&pageSize=250"},
+			requests: []string{"/domains?page=1&pageSize=250&search=example.com&sort=id%3Aasc", "/domain/1/subdomains?page=1&pageSize=250&sort=id%3Aasc"},
 		},
 		{
 			name:     "other spelling of the domain and a name",
 			filter:   map[string]any{"domain_name": "Example.COM.", "name": "api"},
 			want:     []string{"11 api.example.com example.com true"},
-			requests: []string{"/domains?page=1&pageSize=250&search=example.com", "/domain/1/subdomains?page=1&pageSize=250&search=api"},
+			requests: []string{"/domains?page=1&pageSize=250&search=example.com&sort=id%3Aasc", "/domain/1/subdomains?page=1&pageSize=250&search=api&sort=id%3Aasc"},
 		},
 		{
 			name:     "domain whose name is a subdomain of another domain",
 			filter:   map[string]any{"domain_name": "shop.example.com"},
 			want:     []string{"22 shop.example.com shop.example.com false", "21 www.shop.example.com shop.example.com false"},
-			requests: []string{"/domains?page=1&pageSize=250&search=shop.example.com", "/domain/2/subdomains?page=1&pageSize=250"},
+			requests: []string{"/domains?page=1&pageSize=250&search=shop.example.com&sort=id%3Aasc", "/domain/2/subdomains?page=1&pageSize=250&sort=id%3Aasc"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -311,7 +311,9 @@ func TestSubdomainsOfOneDomainAllPages(t *testing.T) {
 	if len(listed) != listPageSize+1 || listed[0] != "1000 host-000.example.com example.com false" || listed[listPageSize] != fmt.Sprintf("%d host-%03d.example.com example.com false", 1000+listPageSize, listPageSize) {
 		t.Errorf("%d subdomains, first %q, last %q", len(listed), listed[0], listed[len(listed)-1])
 	}
-	want := []string{"/domains?page=1&pageSize=250&search=example.com", "/domain/1/subdomains?page=1&pageSize=250", "/domain/1/subdomains?page=2&pageSize=250"}
+	want := []string{"/domains?page=1&pageSize=250&search=example.com&sort=id%3Aasc", "/domain/1/subdomains?page=1&pageSize=250&sort=id%3Aasc", "/domain/1/subdomains?page=2&pageSize=250&sort=id%3Aasc",
+		// A list of more than one page is walked a second time with smaller pages.
+		"/domain/1/subdomains?page=1&pageSize=199&sort=id%3Aasc", "/domain/1/subdomains?page=2&pageSize=199&sort=id%3Aasc"}
 	if !reflect.DeepEqual(api.requests, want) {
 		t.Errorf("requests %q", api.requests)
 	}

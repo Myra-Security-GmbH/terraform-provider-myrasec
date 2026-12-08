@@ -10,10 +10,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
 
-// listAccessPages collects every page of a permission endpoint, see forEachPage. Access
+// fetchAccessPage returns the function that fetches a page of a permission endpoint. Access
 // records always carry an ID, a record without one is an error.
-func listAccessPages[T any](ctx context.Context, params map[string]string, fetch func(context.Context, map[string]string) ([]T, error), id func(T) int) ([]T, error) {
-	rows, err := listPages(params, id, func(params map[string]string) ([]T, error) {
+func fetchAccessPage[T any](ctx context.Context, fetch func(context.Context, map[string]string) ([]T, error), id func(T) int) func(map[string]string) ([]T, error) {
+	return func(params map[string]string) ([]T, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -27,7 +27,19 @@ func listAccessPages[T any](ctx context.Context, params map[string]string, fetch
 			}
 		}
 		return rows, nil
-	})
+	}
+}
+
+// findAccessRow returns the first record of a permission endpoint that match accepts, nil
+// when there is none. It stops at the match: a resource that looks for its one record must
+// not read a long list to its end, see findInPages.
+func findAccessRow[T any](ctx context.Context, params map[string]string, fetch func(context.Context, map[string]string) ([]T, error), id func(T) int, match func(T) bool) (*T, error) {
+	return findInPages(params, id, fetchAccessPage(ctx, fetch, id), match)
+}
+
+// listAccessPages collects every page of a permission endpoint, see listPages
+func listAccessPages[T any](ctx context.Context, params map[string]string, fetch func(context.Context, map[string]string) ([]T, error), id func(T) int) ([]T, error) {
+	rows, err := listPages(params, id, fetchAccessPage(ctx, fetch, id))
 	if err != nil {
 		return nil, err
 	}
@@ -87,10 +99,20 @@ func accessFilter(d *schema.ResourceData) map[string]any {
 	return filters[0].(map[string]any)
 }
 
-func listGroupMembers(ctx context.Context, client *myrasec.API, groupID int) ([]myrasec.User, error) {
-	return listAccessPages(ctx, map[string]string{"includeRoles": "true"}, func(ctx context.Context, params map[string]string) ([]myrasec.User, error) {
+// groupMemberPages returns the parameters and the functions that read the members of a group
+// with their roles page by page
+func groupMemberPages(client *myrasec.API, groupID int) (map[string]string, func(context.Context, map[string]string) ([]myrasec.User, error), func(myrasec.User) int) {
+	fetch := func(ctx context.Context, params map[string]string) ([]myrasec.User, error) {
 		return client.ListUsersFromGroupContext(ctx, groupID, params)
-	}, func(u myrasec.User) int { return u.ID })
+	}
+
+	return map[string]string{"includeRoles": "true"}, fetch, func(u myrasec.User) int { return u.ID }
+}
+
+func listGroupMembers(ctx context.Context, client *myrasec.API, groupID int) ([]myrasec.User, error) {
+	params, fetch, id := groupMemberPages(client, groupID)
+
+	return listAccessPages(ctx, params, fetch, id)
 }
 
 func memberRole(user myrasec.User, groupID int) (*myrasec.UserRole, error) {

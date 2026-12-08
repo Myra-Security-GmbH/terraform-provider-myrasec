@@ -1,12 +1,15 @@
 package myrasec
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -221,16 +224,48 @@ func diagnosticsError(diags diag.Diagnostics) error {
 // listPageSize is the number of rows requested per page from the list endpoints
 const listPageSize = 250
 
-// forEachPage walks the pages of a list endpoint and hands every row to visit until visit
+// secondWalkPageSize is the number of rows per page when a list of more than one page is
+// walked a second time. One walk over several pages can miss a row for two reasons:
+//   - The pages are cut by position. When a row of an earlier page is deleted while the walk
+//     runs, every later row moves up by one and the row at the start of the next page is
+//     skipped. Other writes of the same apply do exactly that.
+//   - Some endpoints ignore the requested order, see listPageOrder. Their rows can come back
+//     in another order with every request.
+//
+// The size differs from listPageSize on purpose: the client caches the answers by their URL,
+// so a walk with the same pages would read the answers of the first one again. It also cuts
+// the list at other positions. The second walk makes a miss unlikely, it cannot rule it out
+// for an endpoint without a fixed order.
+const secondWalkPageSize = 199
+
+// listPageOrder is the order a page walk asks for. Most list endpoints return their rows in
+// no fixed order unless one is requested. Without it a row can come back on another page
+// with every request, so a walk over several pages can miss it. The endpoints for the
+// subdomains, the maintenances, the certificate requests, the SSL providers with their
+// certificates and the tag information of a subdomain ignore the parameter and keep no fixed
+// order, see secondWalkPageSize.
+const listPageOrder = "id:asc"
+
+// walkPages walks the pages of a list endpoint and hands every row to visit until visit
 // returns true. The walk ends with a short page, an empty page, a page that brings no new
 // row or a page equal to the one before: an endpoint that ignores the page parameter returns
 // the same rows for every page and must not loop forever. Rows are told apart by id, a row
 // whose id is 0 counts as new, the comparison of whole pages covers rows without an id.
-func forEachPage[T any](params map[string]string, id func(T) int, fetch func(map[string]string) ([]T, error), visit func(T) bool) error {
-	if params == nil {
+//
+// ordered asks for the rows in the order of their id unless the caller set the sort
+// parameter, see listPageOrder. A walk that is not ordered sends the parameters as they are
+// and gets the order of the endpoint. The map of the caller stays as it is.
+//
+// It returns the number of pages it got, an empty one at the end included. A full page that
+// only repeats rows does not count: the endpoint returns the whole list for every page.
+func walkPages[T any](params map[string]string, pageSize int, ordered bool, id func(T) int, fetch func(map[string]string) ([]T, error), visit func(T) bool) (int, error) {
+	if params = maps.Clone(params); params == nil {
 		params = map[string]string{}
 	}
-	params["pageSize"] = strconv.Itoa(listPageSize)
+	params["pageSize"] = strconv.Itoa(pageSize)
+	if _, set := params["sort"]; ordered && !set {
+		params["sort"] = listPageOrder
+	}
 
 	seen := map[int]struct{}{}
 	var previous []T
@@ -239,10 +274,10 @@ func forEachPage[T any](params map[string]string, id func(T) int, fetch func(map
 
 		rows, err := fetch(params)
 		if err != nil {
-			return err
+			return page, err
 		}
 		if page > 1 && reflect.DeepEqual(rows, previous) {
-			return nil
+			return page - 1, nil
 		}
 		previous = rows
 
@@ -257,39 +292,88 @@ func forEachPage[T any](params map[string]string, id func(T) int, fetch func(map
 			added++
 
 			if visit(row) {
-				return nil
+				return page, nil
 			}
 		}
 
-		if len(rows) < listPageSize || added == 0 {
-			return nil
+		if len(rows) < pageSize {
+			return page, nil
+		}
+		if added == 0 {
+			return page - 1, nil
 		}
 	}
 }
 
-// listPages collects every row of a list endpoint, see forEachPage
+// listPages collects every row of a list endpoint and asks for the order of their id, see
+// walkPages and collectPages
 func listPages[T any](params map[string]string, id func(T) int, fetch func(map[string]string) ([]T, error)) ([]T, error) {
-	var rows []T
-
-	err := forEachPage(params, id, fetch, func(row T) bool {
-		rows = append(rows, row)
-		return false
-	})
-
-	return rows, err
+	return collectPages(params, true, id, fetch)
 }
 
-// findInPages returns the first row of a list endpoint that match accepts, nil when there is none
+// listPagesInEndpointOrder collects every row of a list endpoint in the order the endpoint
+// has of its own. It is for the lists whose result is meant to show that order. No sort
+// parameter is added.
+func listPagesInEndpointOrder[T any](params map[string]string, id func(T) int, fetch func(map[string]string) ([]T, error)) ([]T, error) {
+	return collectPages(params, false, id, fetch)
+}
+
+// collectPages collects every row of a list endpoint. A list that takes more than one page is
+// walked a second time to pick up the rows the first walk missed, see secondWalkPageSize. An
+// ordered list is then put in the order of the ids, unless the caller asked for another one:
+// its order must not depend on whether a row was missed. Otherwise such rows come last.
+func collectPages[T any](params map[string]string, ordered bool, id func(T) int, fetch func(map[string]string) ([]T, error)) ([]T, error) {
+	var rows []T
+	seen := map[int]struct{}{}
+
+	pages, err := walkPages(params, listPageSize, ordered, id, fetch, func(row T) bool {
+		rows = append(rows, row)
+		seen[id(row)] = struct{}{}
+		return false
+	})
+	if err != nil || pages < 2 {
+		return rows, err
+	}
+
+	_, err = walkPages(params, secondWalkPageSize, ordered, id, fetch, func(row T) bool {
+		// A row without an id cannot be told apart from the ones of the first walk.
+		if _, ok := seen[id(row)]; !ok && id(row) > 0 {
+			rows = append(rows, row)
+		}
+		return false
+	})
+	if err != nil {
+		return rows, err
+	}
+
+	if _, set := params["sort"]; ordered && !set {
+		slices.SortStableFunc(rows, func(a, b T) int { return cmp.Compare(id(a), id(b)) })
+	}
+
+	return rows, nil
+}
+
+// findInPages returns the first row of a list endpoint that match accepts, nil when there is none.
+//
+// A list that takes more than one page is walked a second time before the row counts as
+// missing, see secondWalkPageSize.
 func findInPages[T any](params map[string]string, id func(T) int, fetch func(map[string]string) ([]T, error), match func(T) bool) (*T, error) {
 	var found *T
 
-	err := forEachPage(params, id, fetch, func(row T) bool {
+	visit := func(row T) bool {
 		if !match(row) {
 			return false
 		}
 		found = &row
 		return true
-	})
+	}
+
+	pages, err := walkPages(params, listPageSize, true, id, fetch, visit)
+	if err != nil || found != nil || pages < 2 {
+		return found, err
+	}
+
+	_, err = walkPages(params, secondWalkPageSize, true, id, fetch, visit)
 
 	return found, err
 }

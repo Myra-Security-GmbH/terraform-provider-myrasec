@@ -203,31 +203,31 @@ func TestTagInformationOfSubdomain(t *testing.T) {
 			name:    "subdomain",
 			filter:  map[string]any{"subdomain_name": "www.example.com"},
 			want:    []string{"11 0 cost-center 4711", "12 0 owner team-a", "21 0 Owner-Backup team-b", "22 0 phone owner hotline"},
-			request: "/tags/www.example.com/information?page=1&pageSize=250",
+			request: "/tags/www.example.com/information?page=1&pageSize=250&sort=id%3Aasc",
 		},
 		{
 			name:    "subdomain and key",
 			filter:  map[string]any{"subdomain_name": "www.example.com", "key": "owner"},
 			want:    []string{"12 0 owner team-a", "21 0 Owner-Backup team-b", "22 0 phone owner hotline"},
-			request: "/tags/www.example.com/information?page=1&pageSize=250",
+			request: "/tags/www.example.com/information?page=1&pageSize=250&sort=id%3Aasc",
 		},
 		{
 			name:    "key in another letter case",
 			filter:  map[string]any{"subdomain_name": "www.example.com", "key": "COST"},
 			want:    []string{"11 0 cost-center 4711"},
-			request: "/tags/www.example.com/information?page=1&pageSize=250",
+			request: "/tags/www.example.com/information?page=1&pageSize=250&sort=id%3Aasc",
 		},
 		{
 			name:    "whole domain",
 			filter:  map[string]any{"subdomain_name": "ALL-7"},
 			want:    []string{"21 0 Owner-Backup team-b", "22 0 phone owner hotline"},
-			request: "/tags/ALL-7/information?page=1&pageSize=250",
+			request: "/tags/ALL-7/information?page=1&pageSize=250&sort=id%3Aasc",
 		},
 		{
 			name:    "no tag is assigned",
 			filter:  map[string]any{"subdomain_name": "shop.example.com"},
 			want:    []string{},
-			request: "/tags/shop.example.com/information?page=1&pageSize=250",
+			request: "/tags/shop.example.com/information?page=1&pageSize=250&sort=id%3Aasc",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -281,7 +281,9 @@ func TestTagInformationOfSubdomainAllPages(t *testing.T) {
 	if len(listed) != listPageSize+2 || listed[0] != "21 0 Owner-Backup team-b" || listed[len(listed)-1] != fmt.Sprintf("%d 0 key %d", 1000+listPageSize-1, listPageSize-1) {
 		t.Errorf("%d information, first %q, last %q", len(listed), listed[0], listed[len(listed)-1])
 	}
-	want := []string{"/tags/ALL-7/information?page=1&pageSize=250", "/tags/ALL-7/information?page=2&pageSize=250"}
+	want := []string{"/tags/ALL-7/information?page=1&pageSize=250&sort=id%3Aasc", "/tags/ALL-7/information?page=2&pageSize=250&sort=id%3Aasc",
+		// A list of more than one page is walked a second time with smaller pages.
+		"/tags/ALL-7/information?page=1&pageSize=199&sort=id%3Aasc", "/tags/ALL-7/information?page=2&pageSize=199&sort=id%3Aasc"}
 	if !reflect.DeepEqual(api.requests, want) {
 		t.Errorf("requests %q", api.requests)
 	}
@@ -310,8 +312,8 @@ func TestTagInformationOfSubdomainOverlappingPages(t *testing.T) {
 	if len(listed) != listPageSize+52 {
 		t.Errorf("%d information", len(listed))
 	}
-	if len(api.requests) != 2 {
-		t.Errorf("requests %q", api.requests)
+	if len(api.requests) != 4 {
+		t.Errorf("requests %q, want two pages in each of two walks", api.requests)
 	}
 }
 
@@ -350,9 +352,9 @@ func TestTagInformationKeyMatch(t *testing.T) {
 				if !reflect.DeepEqual(got, tc.want) {
 					t.Errorf("information %v, want %v", got, tc.want)
 				}
-				want := "/tags/match.example.com/information?page=1&pageSize=250"
+				want := "/tags/match.example.com/information?page=1&pageSize=250&sort=id%3Aasc"
 				if lookup == "tag" {
-					want = "/tags/4/information?page=1&pageSize=250" + tc.search
+					want = "/tags/4/information?page=1&pageSize=250" + tc.search + "&sort=id%3Aasc"
 				}
 				if !reflect.DeepEqual(api.requests, []string{want}) {
 					t.Errorf("requests %q", api.requests)
@@ -413,7 +415,7 @@ func TestTagInformationOfTags(t *testing.T) {
 		if !reflect.DeepEqual(listed, []string{"22 2 phone owner hotline", "21 2 Owner-Backup team-b"}) {
 			t.Errorf("information %q", listed)
 		}
-		if !reflect.DeepEqual(api.requests, []string{"/tags/2/information?page=1&pageSize=250&search=owner"}) {
+		if !reflect.DeepEqual(api.requests, []string{"/tags/2/information?page=1&pageSize=250&search=owner&sort=id%3Aasc"}) {
 			t.Errorf("requests %q", api.requests)
 		}
 	})
@@ -427,7 +429,7 @@ func TestTagInformationOfTags(t *testing.T) {
 		if !reflect.DeepEqual(listed, []string{"12 1 owner team-a", "11 1 cost-center 4711"}) {
 			t.Errorf("information %q", listed)
 		}
-		if !reflect.DeepEqual(api.requests, []string{"/tags/1/information?page=1&pageSize=250"}) {
+		if !reflect.DeepEqual(api.requests, []string{"/tags/1/information?page=1&pageSize=250&sort=id%3Aasc"}) {
 			t.Errorf("requests %q", api.requests)
 		}
 	})
@@ -443,11 +445,11 @@ func TestTagInformationOfTags(t *testing.T) {
 			t.Errorf("information %q", listed)
 		}
 		requests := []string{
-			"/tags?page=1&pageSize=250",
-			"/tags/2/information?page=1&pageSize=250&search=owner",
-			"/tags/1/information?page=1&pageSize=250&search=owner",
-			"/tags/3/information?page=1&pageSize=250&search=owner",
-			"/tags/4/information?page=1&pageSize=250&search=owner",
+			"/tags?page=1&pageSize=250&sort=id%3Aasc",
+			"/tags/2/information?page=1&pageSize=250&search=owner&sort=id%3Aasc",
+			"/tags/1/information?page=1&pageSize=250&search=owner&sort=id%3Aasc",
+			"/tags/3/information?page=1&pageSize=250&search=owner&sort=id%3Aasc",
+			"/tags/4/information?page=1&pageSize=250&search=owner&sort=id%3Aasc",
 		}
 		if !reflect.DeepEqual(api.requests, requests) {
 			t.Errorf("requests %q", api.requests)

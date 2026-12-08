@@ -241,7 +241,7 @@ func TestDNSZoneExportDomainOnALaterPage(t *testing.T) {
 	if !strings.Contains(d.Get("content").(string), "\nexample.com. IN SOA") {
 		t.Errorf("content %q", d.Get("content"))
 	}
-	want := []string{"/domains?page=1&pageSize=250&search=example.com", "/domains?page=2&pageSize=250&search=example.com", "/domains/1/bind-raw/myra?ipTarget=myra"}
+	want := []string{"/domains?page=1&pageSize=250&search=example.com&sort=id%3Aasc", "/domains?page=2&pageSize=250&search=example.com&sort=id%3Aasc", "/domains/1/bind-raw/myra?ipTarget=myra"}
 	if !reflect.DeepEqual(api.requests, want) {
 		t.Errorf("requests %q", api.requests)
 	}

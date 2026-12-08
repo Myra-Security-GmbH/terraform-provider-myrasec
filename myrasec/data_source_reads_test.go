@@ -1,6 +1,7 @@
 package myrasec
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -175,13 +176,23 @@ func dataSourceReadPage(rows []map[string]any, query url.Values) []map[string]an
 // dataSourceReadListRequest returns the request for a list as the stand-in records it. A
 // page above 0 adds the paging parameters.
 func dataSourceReadListRequest(path string, query map[string]string, page int) string {
+	return dataSourceReadOrderedListRequest(path, query, page, listPageSize, false)
+}
+
+// dataSourceReadOrderedListRequest is dataSourceReadListRequest for a list that can be read
+// in the order of the endpoint itself, without the sort parameter
+func dataSourceReadOrderedListRequest(path string, query map[string]string, page, pageSize int, endpointOrder bool) string {
 	values := url.Values{}
 	for name, value := range query {
 		values.Set(name, value)
 	}
 	if page > 0 {
 		values.Set("page", strconv.Itoa(page))
-		values.Set("pageSize", strconv.Itoa(listPageSize))
+		values.Set("pageSize", strconv.Itoa(pageSize))
+		// A page walk asks for the rows in the order of their ID, see listPageOrder.
+		if !endpointOrder {
+			values.Set("sort", listPageOrder)
+		}
 	}
 
 	request := http.MethodGet + " " + path
@@ -370,6 +381,9 @@ type dataSourceReadCase struct {
 	query map[string]string
 	// paged marks a list that is read page by page
 	paged bool
+	// endpointOrder marks a paged list that is read in the order of the endpoint itself:
+	// its requests carry no sort parameter
+	endpointOrder bool
 	// attribute is the list in the state. idAttribute is the attribute of its rows that
 	// holds the ID of the object, "id" when it is empty.
 	attribute   string
@@ -393,12 +407,21 @@ func (tc dataSourceReadCase) hasLookup() bool {
 // of pages
 func (tc dataSourceReadCase) listRequests(query map[string]string, pages int) []string {
 	if !tc.paged {
-		return []string{dataSourceReadListRequest(tc.path, query, 0)}
+		return []string{dataSourceReadOrderedListRequest(tc.path, query, 0, 0, tc.endpointOrder)}
 	}
 
-	requests := make([]string, 0, pages)
-	for page := 1; page <= pages; page++ {
-		requests = append(requests, dataSourceReadListRequest(tc.path, query, page))
+	// A list of more than one page is walked a second time with smaller pages. The lists of
+	// the cases are short enough to take as many of those.
+	sizes := []int{listPageSize}
+	if pages > 1 {
+		sizes = append(sizes, secondWalkPageSize)
+	}
+
+	var requests []string
+	for _, size := range sizes {
+		for page := 1; page <= pages; page++ {
+			requests = append(requests, dataSourceReadOrderedListRequest(tc.path, query, page, size, tc.endpointOrder))
+		}
 	}
 
 	return requests
@@ -846,13 +869,15 @@ func dataSourceReadCases() []dataSourceReadCase {
 			},
 		},
 		{
-			name:      "myrasec_ssl_certificates",
-			resource:  dataSourceMyrasecSSLCertificates,
-			config:    filter(map[string]any{"domain_name": "example.com"}),
-			lookup:    domainLookup,
-			path:      "/domain/17/ssl/certificates",
-			paged:     true,
-			attribute: "certificates",
+			name:     "myrasec_ssl_certificates",
+			resource: dataSourceMyrasecSSLCertificates,
+			config:   filter(map[string]any{"domain_name": "example.com"}),
+			lookup:   domainLookup,
+			path:     "/domain/17/ssl/certificates",
+			paged:    true,
+			// The certificates keep the order of the endpoint.
+			endpointOrder: true,
+			attribute:     "certificates",
 			// The second row of the case is a certificate without both dates.
 			withoutDates: dateless[:2],
 			rows: []map[string]any{
@@ -1095,29 +1120,33 @@ func dataSourceReadCases() []dataSourceReadCase {
 			},
 		},
 		{
-			name:         "myrasec_waitingrooms of a subdomain",
-			resource:     dataSourceMyrasecWaitingRooms,
-			config:       filter(map[string]any{"subdomain_name": "www.example.com"}),
-			path:         "/waiting-rooms",
-			query:        map[string]string{"subDomainName": "www.example.com"},
-			paged:        true,
-			attribute:    "waitingrooms",
-			idAttribute:  "waitingroom_id",
-			withoutDates: dateless,
-			rows:         waitingRooms,
-			want:         waitingRoomsWant,
+			name:     "myrasec_waitingrooms of a subdomain",
+			resource: dataSourceMyrasecWaitingRooms,
+			config:   filter(map[string]any{"subdomain_name": "www.example.com"}),
+			path:     "/waiting-rooms",
+			query:    map[string]string{"subDomainName": "www.example.com"},
+			paged:    true,
+			// The waiting rooms keep the order of the endpoint.
+			endpointOrder: true,
+			attribute:     "waitingrooms",
+			idAttribute:   "waitingroom_id",
+			withoutDates:  dateless,
+			rows:          waitingRooms,
+			want:          waitingRoomsWant,
 		},
 		{
-			name:        "myrasec_waitingrooms of a domain",
-			resource:    dataSourceMyrasecWaitingRooms,
-			config:      filter(map[string]any{"domain_id": 17}),
-			path:        "/waiting-rooms",
-			query:       map[string]string{"domainId": "17"},
-			paged:       true,
-			attribute:   "waitingrooms",
-			idAttribute: "waitingroom_id",
-			rows:        waitingRooms,
-			want:        waitingRoomsWant,
+			name:     "myrasec_waitingrooms of a domain",
+			resource: dataSourceMyrasecWaitingRooms,
+			config:   filter(map[string]any{"domain_id": 17}),
+			path:     "/waiting-rooms",
+			query:    map[string]string{"domainId": "17"},
+			paged:    true,
+			// The waiting rooms keep the order of the endpoint.
+			endpointOrder: true,
+			attribute:     "waitingrooms",
+			idAttribute:   "waitingroom_id",
+			rows:          waitingRooms,
+			want:          waitingRoomsWant,
 		},
 	}
 }
@@ -1185,6 +1214,10 @@ func TestDataSourceRead(t *testing.T) {
 					}
 					rows = append(rows, tc.rows...)
 					want = append(want, tc.want...)
+					// A list of more than one page ends up in the order of the IDs.
+					if !tc.endpointOrder {
+						slices.SortStableFunc(want, func(a, b map[string]any) int { return cmp.Compare(a[idAttribute].(int), b[idAttribute].(int)) })
+					}
 
 					d, diags, requests := dataSourceReadRun(t, tc.resource(), tc.config, tc.api(t, rows))
 					dataSourceReadCheckRead(t, d, diags, tc.attribute, want)
