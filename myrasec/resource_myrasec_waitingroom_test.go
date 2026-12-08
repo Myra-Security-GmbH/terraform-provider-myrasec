@@ -181,6 +181,8 @@ func TestWaitingRoomCreate(t *testing.T) {
 		summary string
 		// requests are the requests that follow the lookup of the subdomain
 		requests []string
+		// kept is the ID the state holds next to the error, empty for no state
+		kept string
 	}{
 		{
 			name:     "the answer to the create holds no ID",
@@ -189,11 +191,15 @@ func TestWaitingRoomCreate(t *testing.T) {
 			requests: []string{"POST /waiting-room"},
 		},
 		{
+			// The request created the waiting room, so the create keeps its ID next to the
+			// error: Terraform then holds the resource as tainted and the next apply replaces
+			// it instead of creating a second one.
 			name:     "the created waiting room is not found at the read",
 			created:  lifecycleData(waitingroomWritten(nil)),
 			read:     lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
 			summary:  "created waiting room 7 could not be found during read-back",
 			requests: []string{"POST /waiting-room", "GET /waiting-room/7"},
+			kept:     "7",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -206,8 +212,8 @@ func TestWaitingRoomCreate(t *testing.T) {
 
 			state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, nil, waitingroomConfig(nil))
 			lifecycleWantError(t, diags, tc.summary, "")
-			if state != nil {
-				t.Errorf("state = %v, want none", state)
+			if (tc.kept == "" && state != nil) || (tc.kept != "" && (state == nil || state.ID != tc.kept)) {
+				t.Errorf("state = %v, want the ID %q", state, tc.kept)
 			}
 			if got, want := api.routes(), append([]string{"GET /subdomains"}, tc.requests...); !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
@@ -545,7 +551,8 @@ func TestWaitingRoomUpdate(t *testing.T) {
 
 // TestWaitingRoomDelete pins the destroy: the delete goes to the route of the ID of the
 // waiting room. The API takes the waiting room from the route, so the destroy needs no
-// other value of the state and the body is not asserted.
+// other value of the state and the body is not asserted. A waiting room that is gone already
+// counts as deleted.
 func TestWaitingRoomDelete(t *testing.T) {
 	t.Parallel()
 
@@ -574,6 +581,21 @@ func TestWaitingRoomDelete(t *testing.T) {
 			}
 			if got, want := api.routes(), []string{"DELETE /waiting-room/7"}; !slices.Equal(got, want) {
 				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range readErrorCases {
+		if !tc.removed {
+			continue
+		}
+		t.Run("the waiting room is gone already/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{"DELETE /waiting-room/7": lifecycleRefusal(tc.status, tc.message)})
+
+			state, diags := lifecycleApply(t, resourceMyrasecWaitingRoom(), client, waitingroomState(nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing waiting room failed: state=%v diags=%v", state, diags)
 			}
 		})
 	}

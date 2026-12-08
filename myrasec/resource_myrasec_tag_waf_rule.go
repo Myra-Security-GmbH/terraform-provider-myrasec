@@ -283,7 +283,11 @@ func resourceMyrasecTagWAFRuleCreate(ctx context.Context, d *schema.ResourceData
 	d.SetId(fmt.Sprintf("%d", resp.ID))
 	diags = resourceMyrasecTagWAFRuleRead(ctx, d, meta)
 	if !diags.HasError() && d.Id() == "" {
-		return diag.Errorf("created WAF rule %d could not be found during read-back", resp.ID)
+		// The request created the rule although the read does not find it. With its ID
+		// Terraform keeps the resource as tainted and the next apply replaces it. Without
+		// the ID it would be in no state and the next apply would create a second one.
+		d.SetId(fmt.Sprintf("%d", resp.ID))
+		return diag.Errorf("created tag WAF rule %d could not be found during read-back", resp.ID)
 	}
 
 	return diags
@@ -319,7 +323,7 @@ func resourceMyrasecTagWAFRuleRead(ctx context.Context, d *schema.ResourceData, 
 	}
 	if rule == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setTagWAFRuleData(d, rule)
@@ -547,6 +551,11 @@ func findTagWAFRule(wafRuleID int, tagID int, meta any) (*myrasec.TagWAFRule, di
 		return client.ListTagWAFRules(tag.ID, params)
 	}, func(row myrasec.TagWAFRule) bool { return row.ID == wafRuleID })
 	if err != nil {
+		// The tag was deleted after it was read: its list answers with "does not exist". The
+		// rule is gone with it and is reported like one the list does not hold.
+		if isNotFoundError(err) {
+			return nil, lookupDiagnostics("tag WAF rule", wafRuleID, err)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading tag WAF rules",

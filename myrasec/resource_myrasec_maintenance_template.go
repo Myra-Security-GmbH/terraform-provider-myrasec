@@ -121,6 +121,10 @@ func resourceMyrasecMaintenanceTemplateCreate(ctx context.Context, d *schema.Res
 
 	diags = resourceMyrasecMaintenanceTemplateRead(ctx, d, meta)
 	if !diags.HasError() && d.Id() == "" {
+		// The request created the template although the read does not find it. With its ID
+		// Terraform keeps the resource as tainted and the next apply replaces it. Without
+		// the ID it would be in no state and the next apply would create a second one.
+		d.SetId(fmt.Sprintf("%d", resp.ID))
 		return diag.Errorf("created maintenance template %d could not be found during read-back", resp.ID)
 	}
 
@@ -164,7 +168,7 @@ func resourceMyrasecMaintenanceTemplateRead(ctx context.Context, d *schema.Resou
 
 	if template == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setMaintenanceTemplateData(d, template, domainID)
@@ -348,17 +352,21 @@ func findMaintenanceTemplate(maintenanceTemplateID int, meta any, domainID int) 
 		return client.ListMaintenanceTemplates(domainID, params)
 	}, func(row myrasec.MaintenanceTemplate) bool { return row.ID == maintenanceTemplateID })
 	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error loading maintenance template",
-			Detail:   formatError(err),
-		})
-		return nil, diags
+		// A domain that no longer exists answers its list with "does not exist". The
+		// template is gone with it and is reported like one the list does not hold. Every
+		// other error stays an error.
+		return nil, lookupDiagnostics("maintenance template", maintenanceTemplateID, err)
 	}
 
 	if found != nil {
 		return found, diags
 	}
+
+	diags = append(diags, diag.Diagnostic{
+		Severity: diag.Warning,
+		Summary:  "Unable to find maintenance template",
+		Detail:   fmt.Sprintf("Unable to find maintenance template with ID = [%d]", maintenanceTemplateID),
+	})
 	return nil, diags
 }
 

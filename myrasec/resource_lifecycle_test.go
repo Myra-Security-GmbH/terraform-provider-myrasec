@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
@@ -328,4 +330,119 @@ func lifecycleAttributes(state *terraform.InstanceState) map[string]string {
 		attributes[collection] = strings.Join(values, ",")
 	}
 	return attributes
+}
+
+// lifecycleGone answers like the API for an object that does not exist. The API answers
+// every route below a domain or a tag that no longer exists the same way.
+func lifecycleGone(w http.ResponseWriter, r lifecycleRequest) {
+	lifecycleRefusal(http.StatusForbidden, "The entity does not exist.")(w, r)
+}
+
+// lifecycleLostConnection closes the connection without an answer.
+func lifecycleLostConnection(http.ResponseWriter, lifecycleRequest) {
+	panic(http.ErrAbortHandler)
+}
+
+// lifecycleInTurn answers the first request to a route with the first answer, the next one
+// with the second and so on. Every further request gets the last answer.
+func lifecycleInTurn(answers ...lifecycleAnswer) lifecycleAnswer {
+	requests := 0
+	return func(w http.ResponseWriter, r lifecycleRequest) {
+		answer := answers[min(requests, len(answers)-1)]
+		requests++
+		answer(w, r)
+	}
+}
+
+// lifecycleApplyAnswer applies a plan over the protocol like protocolResource.apply and
+// returns what Terraform gets for it, also when the apply fails: the diagnostics and the new
+// state, which is null when the provider returns none.
+func lifecycleApplyAnswer(t *testing.T, p *protocolResource, prior, planned, config tftypes.Value) (tftypes.Value, []*tfprotov5.Diagnostic) {
+	t.Helper()
+
+	resp, err := p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+		TypeName:       p.name,
+		PriorState:     p.encode(prior),
+		PlannedState:   p.encode(planned),
+		Config:         p.encode(config),
+		PlannedPrivate: p.private,
+	})
+	if err != nil {
+		t.Fatalf("the apply of %s failed: %v", p.name, err)
+	}
+	state, err := resp.NewState.Unmarshal(p.schema.ValueType())
+	if err != nil {
+		t.Fatalf("decoding the answer to the apply of %s failed: %v", p.name, err)
+	}
+
+	return state, resp.Diagnostics
+}
+
+// lifecycleWantProtocolError checks that the diagnostics of a step over the protocol are a
+// single error with the summary.
+func lifecycleWantProtocolError(t *testing.T, diagnostics []*tfprotov5.Diagnostic, summary string) {
+	t.Helper()
+	if len(diagnostics) != 1 || diagnostics[0].Severity != tfprotov5.DiagnosticSeverityError || diagnostics[0].Summary != summary {
+		t.Fatalf("diagnostics = %v, want one error %q", diagnostics, summary)
+	}
+}
+
+// lifecycleReadRequest is a request the read of a resource sends: a name for the test, the
+// route and the summary of the error the read reports when the request fails.
+type lifecycleReadRequest struct {
+	name    string
+	route   string
+	summary string
+}
+
+// lifecycleGoneRead refreshes the state once for every request of the read and every answer
+// of readErrorCases to it, the other requests are answered by found. An object the API
+// answers "does not exist" for is gone, alone or with the domain or the tag it belongs to:
+// the refresh ends without an error, with one warning and without the state. Every other
+// answer and a lost connection are reported with the summary of the request and keep the
+// state as it is.
+func lifecycleGoneRead(
+	t *testing.T,
+	resource func() *schema.Resource,
+	start func(*testing.T, map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API),
+	state func() *terraform.InstanceState,
+	found func() map[string]lifecycleAnswer,
+	requests ...lifecycleReadRequest,
+) {
+	t.Helper()
+
+	type failure struct {
+		name    string
+		answer  lifecycleAnswer
+		detail  string
+		removed bool
+	}
+	// The text of a lost connection depends on the moment it is lost and is not compared.
+	failures := []failure{{name: "lost connection", answer: lifecycleLostConnection}}
+	for _, tc := range readErrorCases {
+		failures = append(failures, failure{name: tc.name, answer: lifecycleRefusal(tc.status, tc.message), detail: wantErrorDetail(tc.status, tc.message), removed: tc.removed})
+	}
+
+	for _, request := range requests {
+		for _, tc := range failures {
+			t.Run(request.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				answers := found()
+				answers[request.route] = tc.answer
+				_, client := start(t, answers)
+
+				refreshed, diags := resource().RefreshWithoutUpgrade(context.Background(), state(), client)
+				if tc.removed {
+					if len(diags) != 1 || diags[0].Severity != diag.Warning || refreshed != nil {
+						t.Fatalf("state = %v, diagnostics = %v, want no state and one warning", refreshed, diags)
+					}
+					return
+				}
+				lifecycleWantError(t, diags, request.summary, tc.detail)
+				if want := state(); refreshed == nil || !maps.Equal(refreshed.Attributes, want.Attributes) {
+					t.Errorf("state after the error = %v, want the unchanged %v", refreshed, want.Attributes)
+				}
+			})
+		}
+	}
 }

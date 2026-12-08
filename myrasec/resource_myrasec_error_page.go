@@ -144,7 +144,7 @@ func resourceMyrasecErrorPageRead(ctx context.Context, d *schema.ResourceData, m
 
 	if errorPage == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setErrorPageData(d, errorPage, domainID)
@@ -233,6 +233,9 @@ func resourceMyrasecErrorPageDelete(ctx context.Context, d *schema.ResourceData,
 
 	_, err = client.DeleteErrorPage(errorPage, domainID)
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting error page",
@@ -331,6 +334,11 @@ func findErrorPage(subDomainName string, id int, idIsCode bool, meta any, domain
 			((idIsCode && ep.ErrorCode == id) || (!idIsCode && ep.ID == id))
 	})
 	if err != nil {
+		// A domain that no longer exists answers its list with "does not exist". The page is
+		// gone with it and is reported like one the list does not hold.
+		if isNotFoundError(err) {
+			return nil, missingErrorPage(subDomainName, id)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading error pages",
@@ -340,11 +348,17 @@ func findErrorPage(subDomainName string, id int, idIsCode bool, meta any, domain
 	}
 
 	if found == nil {
-		return nil, diags
+		return nil, missingErrorPage(subDomainName, id)
 	}
 
 	errorPage, err := client.GetErrorPage(domainID, found.ID)
 	if err != nil {
+		// The list held the page under an ID the API no longer knows. The page was deleted
+		// after the list was read. Or it was saved again, through the API or the dashboard:
+		// a save gives the page a new ID.
+		if isNotFoundError(err) {
+			return nil, missingErrorPage(subDomainName, id)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading error page content",
@@ -354,6 +368,16 @@ func findErrorPage(subDomainName string, id int, idIsCode bool, meta any, domain
 	}
 
 	return errorPage, diags
+}
+
+// missingErrorPage is the warning for an error page the API does not hold. The page is
+// named by its subdomain and by the error code or the ID it was searched with.
+func missingErrorPage(subDomainName string, id int) diag.Diagnostics {
+	return diag.Diagnostics{{
+		Severity: diag.Warning,
+		Summary:  "Unable to find error page",
+		Detail:   fmt.Sprintf("Unable to find error page [%d] of subdomain [%s]", id, subDomainName),
+	}}
 }
 
 // setErrorPageData ...

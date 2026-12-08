@@ -146,11 +146,74 @@ func TestCacheSettingCreate(t *testing.T) {
 			}
 		})
 	}
+
+	// After a refused create the provider takes over an equal cache setting it finds and
+	// reads it. A read that does not find it then must not end the create without a state
+	// and without an error.
+	for name, read := range map[string]lifecycleAnswer{
+		"is not listed":  lifecycleData(cacheSettingJSON(map[string]any{"id": 6, "path": "/other"})),
+		"does not exist": lifecycleGone,
+	} {
+		t.Run("the cache setting taken over after a refused create "+name+" at the read", func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				create: lifecycleRefusal(http.StatusBadRequest, "create refused"),
+				// The lookup of the equal cache setting searches for its path, the read does not.
+				"GET /domain/1/ALL-1/cache-settings": func(w http.ResponseWriter, r lifecycleRequest) {
+					if r.query.Get("search") != "" {
+						lifecycleData(cacheSettingJSON(nil))(w, r)
+						return
+					}
+					read(w, r)
+				},
+			})
+
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, nil, cacheSettingConfig(map[string]any{"subdomain_name": "ALL-1"}))
+			lifecycleWantError(t, diags, "existing cache setting 7 could not be found during read-back", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+		})
+	}
+
+	// A read that fails after the take-over is reported without a state as well. With an ID
+	// Terraform would keep the cache setting as tainted and the next apply would delete an
+	// object this run did not create. The text of a lost connection depends on the moment it
+	// is lost and is not compared.
+	for name, failure := range map[string]struct {
+		answer lifecycleAnswer
+		detail string
+	}{
+		"is answered with a server error": {answer: lifecycleRefusal(http.StatusInternalServerError, "server error"), detail: "server error"},
+		"loses the connection":            {answer: lifecycleLostConnection},
+	} {
+		t.Run("the read of the cache setting taken over after a refused create "+name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				create: lifecycleRefusal(http.StatusBadRequest, "create refused"),
+				// The lookup of the equal cache setting searches for its path, the read does not.
+				"GET /domain/1/ALL-1/cache-settings": func(w http.ResponseWriter, r lifecycleRequest) {
+					if r.query.Get("search") != "" {
+						lifecycleData(cacheSettingJSON(nil))(w, r)
+						return
+					}
+					failure.answer(w, r)
+				},
+			})
+
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecCacheSetting(), client, nil, cacheSettingConfig(map[string]any{"subdomain_name": "ALL-1"}))
+			lifecycleWantError(t, diags, "Error loading cache settings", failure.detail)
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+		})
+	}
 }
 
 // TestCacheSettingRead pins the refresh. The cache setting is looked up in the list of the
 // subdomain. The state takes every attribute of it and its ID in setting_id. A cache setting
-// that is not listed is dropped from the state.
+// that is not listed is dropped from the state with a warning, like one whose list the API
+// answers "does not exist" for. Every other API error keeps the state and fails the run.
 func TestCacheSettingRead(t *testing.T) {
 	t.Parallel()
 
@@ -201,21 +264,15 @@ func TestCacheSettingRead(t *testing.T) {
 		_, client := lifecycleClient(t, map[string]lifecycleAnswer{cacheSettingList: lifecycleData(other)})
 
 		state, diags := resourceMyrasecCacheSetting().RefreshWithoutUpgrade(context.Background(), stale(), client)
-		if diags.HasError() || state != nil {
-			t.Fatalf("missing cache setting was not dropped: state=%v diags=%v", state, diags)
+		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find cache setting" || state != nil {
+			t.Fatalf("missing cache setting was not dropped with a warning: state=%v diags=%v", state, diags)
 		}
 	})
 
-	t.Run("the list of the cache settings is refused", func(t *testing.T) {
-		t.Parallel()
-		_, client := lifecycleClient(t, map[string]lifecycleAnswer{cacheSettingList: lifecycleRefusal(http.StatusForbidden, "read denied")})
-
-		state, diags := resourceMyrasecCacheSetting().RefreshWithoutUpgrade(context.Background(), cacheSettingState(nil), client)
-		lifecycleWantError(t, diags, "Error loading cache settings", "read denied")
-		if want := cacheSettingState(nil); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
-			t.Errorf("state after the API error = %v, want the unchanged %v", state, want.Attributes)
-		}
-	})
+	// The list answers "does not exist" for a subdomain or a domain that is gone.
+	lifecycleGoneRead(t, resourceMyrasecCacheSetting, lifecycleClient, stale, func() map[string]lifecycleAnswer {
+		return map[string]lifecycleAnswer{cacheSettingList: lifecycleData(cacheSettingJSON(nil))}
+	}, lifecycleReadRequest{name: "list", route: cacheSettingList, summary: "Error loading cache settings"})
 
 	t.Run("ID is not a number", func(t *testing.T) {
 		t.Parallel()
@@ -586,6 +643,11 @@ func TestCacheSettingImport(t *testing.T) {
 			name:    "the list of the cache settings is refused",
 			answers: cacheSettingDomainLookup(map[string]lifecycleAnswer{cacheSettingList: lifecycleRefusal(http.StatusForbidden, "read denied")}),
 			want:    "read denied",
+		},
+		{
+			name:    "the list of the cache settings does not exist",
+			answers: cacheSettingDomainLookup(map[string]lifecycleAnswer{cacheSettingList: lifecycleGone}),
+			want:    "unable to find cache setting for subdomain [www.example.com] with ID = [7]",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
