@@ -151,6 +151,10 @@ func resourceMyrasecWaitingRoomCreate(ctx context.Context, d *schema.ResourceDat
 	d.SetId(fmt.Sprintf("%d", resp.ID))
 	diags = resourceMyrasecWaitingRoomRead(ctx, d, meta)
 	if !diags.HasError() && d.Id() == "" {
+		// The request created the waiting room although the read does not find it. With its ID
+		// Terraform keeps the resource as tainted and the next apply replaces it. Without
+		// the ID it would be in no state and the next apply would create a second one.
+		d.SetId(fmt.Sprintf("%d", resp.ID))
 		return diag.Errorf("created waiting room %d could not be found during read-back", resp.ID)
 	}
 
@@ -283,6 +287,9 @@ func resourceMyrasecWaitingRoomDelete(ctx context.Context, d *schema.ResourceDat
 	// one of them that cannot be read does not stand in the way of the destroy.
 	_, err = client.DeleteWaitingRoom(&myrasec.WaitingRoom{ID: waitingRoomID})
 	if err != nil {
+		if isNotFoundError(err) {
+			return diags
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting waiting room setting",

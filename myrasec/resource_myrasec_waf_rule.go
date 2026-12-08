@@ -474,6 +474,10 @@ func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, m
 	d.SetId(fmt.Sprintf("%d", resp.ID))
 	diags = resourceMyrasecWAFRuleRead(ctx, d, meta)
 	if !diags.HasError() && d.Id() == "" {
+		// The request created the rule although the read does not find it. With its ID
+		// Terraform keeps the resource as tainted and the next apply replaces it. Without
+		// the ID it would be in no state and the next apply would create a second one.
+		d.SetId(fmt.Sprintf("%d", resp.ID))
 		return diag.Errorf("created WAF rule %d could not be found during read-back", resp.ID)
 	}
 
@@ -505,7 +509,7 @@ func resourceMyrasecWAFRuleRead(ctx context.Context, d *schema.ResourceData, met
 	}
 	if rule == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setWAFRuleData(d, rule, domainID)
@@ -756,6 +760,11 @@ func findWAFRule(wafRuleID int, meta any, subDomainName string, domainID int) (*
 		return client.ListWAFRules(domainID, params)
 	}, func(row myrasec.WAFRule) bool { return row.ID == wafRuleID })
 	if err != nil {
+		// A domain that no longer exists answers its list with "does not exist". The rule is
+		// gone with it and is reported like one the list does not hold.
+		if isNotFoundError(err) {
+			return nil, lookupDiagnostics("WAF rule", wafRuleID, err)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading WAF rules",

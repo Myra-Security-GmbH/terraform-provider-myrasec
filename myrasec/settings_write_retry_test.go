@@ -351,6 +351,10 @@ func TestSettingsWriteIsRepeatedAfterAServerError(t *testing.T) {
 						if !reflect.DeepEqual(api.level, before) {
 							t.Errorf("level = %v, want it unchanged: %v", api.level, before)
 						}
+						// A destroy that failed keeps the settings in the state.
+						if op.name == "destroy" && (run.state == nil || run.state.ID == "") {
+							t.Errorf("state = %v after the failed destroy, want the settings kept", run.state)
+						}
 						return
 					}
 

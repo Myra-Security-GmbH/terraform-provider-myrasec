@@ -198,6 +198,11 @@ func TestErrorPageCreate(t *testing.T) {
 			summary: "created error page [500] of subdomain [" + general + "] could not be found during read-back",
 		},
 		{
+			name:    "the list does not exist at the read",
+			listed:  lifecycleGone,
+			summary: "created error page [500] of subdomain [" + general + "] could not be found during read-back",
+		},
+		{
 			name:    "the read after the create is refused",
 			listed:  lifecycleRefusal(http.StatusInternalServerError, "server error"),
 			summary: "Error loading error pages",
@@ -249,7 +254,8 @@ func TestErrorPageCreate(t *testing.T) {
 
 // TestErrorPageRead pins the refresh. The page is found in the list of the domain by its
 // subdomain and error code, its content is read with the single page. A page that is not
-// listed is dropped from the state, an API error keeps the state and fails the run.
+// listed is dropped from the state with a warning, like a page the API answers "does not
+// exist" for. Every other API error keeps the state and fails the run.
 func TestErrorPageRead(t *testing.T) {
 	t.Parallel()
 
@@ -333,52 +339,22 @@ func TestErrorPageRead(t *testing.T) {
 		api, client := lifecycleClient(t, map[string]lifecycleAnswer{errorPageList: lifecycleData(others...)})
 
 		state, diags := resourceMyrasecErrorPage().RefreshWithoutUpgrade(context.Background(), stale(), client)
-		if len(diags) != 0 || state != nil {
-			t.Fatalf("missing error page was not dropped: state=%v diags=%v", state, diags)
+		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find error page" || state != nil {
+			t.Fatalf("missing error page was not dropped with a warning: state=%v diags=%v", state, diags)
 		}
 		if got, want := api.routes(), []string{errorPageList}; !slices.Equal(got, want) {
 			t.Errorf("requests = %v, want %v", got, want)
 		}
 	})
 
-	for _, stage := range []struct {
-		name    string
-		answers func(refusal lifecycleAnswer) map[string]lifecycleAnswer
-		summary string
-	}{
-		{
-			name: "list",
-			answers: func(refusal lifecycleAnswer) map[string]lifecycleAnswer {
-				return map[string]lifecycleAnswer{errorPageList: refusal}
-			},
-			summary: "Error loading error pages",
-		},
-		{
-			name: "single page",
-			answers: func(refusal lifecycleAnswer) map[string]lifecycleAnswer {
-				return map[string]lifecycleAnswer{errorPageList: lifecycleData(errorPageListed(nil)), errorPageSingle: refusal}
-			},
-			summary: "Error loading error page content",
-		},
-	} {
-		for _, tc := range readErrorCases {
-			// The answers that stand for a missing domain or page are not asserted: the read
-			// reports an error for them today.
-			if tc.removed {
-				continue
-			}
-			t.Run(stage.name+"/"+tc.name, func(t *testing.T) {
-				t.Parallel()
-				_, client := lifecycleClient(t, stage.answers(lifecycleRefusal(tc.status, tc.message)))
-
-				state, diags := resourceMyrasecErrorPage().RefreshWithoutUpgrade(context.Background(), stale(), client)
-				lifecycleWantError(t, diags, stage.summary, wantErrorDetail(tc.status, tc.message))
-				if want := stale(); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
-					t.Errorf("state after the API error = %v, want the unchanged %v", state, want.Attributes)
-				}
-			})
-		}
-	}
+	// The list answers "does not exist" for a domain that is gone, the single page for a
+	// page that was deleted after the list was read.
+	lifecycleGoneRead(t, resourceMyrasecErrorPage, lifecycleClient, stale, func() map[string]lifecycleAnswer {
+		return map[string]lifecycleAnswer{errorPageList: lifecycleData(errorPageListed(nil)), errorPageSingle: lifecycleData(errorPageJSON(nil))}
+	},
+		lifecycleReadRequest{name: "list", route: errorPageList, summary: "Error loading error pages"},
+		lifecycleReadRequest{name: "single page", route: errorPageSingle, summary: "Error loading error page content"},
+	)
 }
 
 // TestErrorPageUpdate pins the update: the new content is saved for the subdomain and error
@@ -460,6 +436,18 @@ func TestErrorPageUpdate(t *testing.T) {
 			detail:   "server error",
 			requests: []string{errorPageSave, errorPageList, errorPageSingle},
 		},
+		{
+			name:     "the list does not exist",
+			answers:  map[string]lifecycleAnswer{errorPageList: lifecycleGone},
+			summary:  "updated error page [500] of subdomain [" + errorPageSubdomain + "] could not be found during read-back",
+			requests: []string{errorPageSave, errorPageList},
+		},
+		{
+			name:     "the page does not exist",
+			answers:  map[string]lifecycleAnswer{errorPageList: lifecycleData(errorPageListed(nil)), errorPageSingle: lifecycleGone},
+			summary:  "updated error page [500] of subdomain [" + errorPageSubdomain + "] could not be found during read-back",
+			requests: []string{errorPageSave, errorPageList, errorPageSingle},
+		},
 	} {
 		t.Run("read-back/"+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -518,6 +506,22 @@ func TestErrorPageDelete(t *testing.T) {
 			}
 			if got, want := lifecycleText(t, api.last(errorPageDelete).body), lifecycleText(t, errorPageSelection(errorPageSubdomain, 500, "")); got != want {
 				t.Errorf("delete body = %s, want %s", got, want)
+			}
+		})
+	}
+
+	// A page the API no longer holds, alone or with its domain, counts as deleted.
+	for _, tc := range readErrorCases {
+		if !tc.removed {
+			continue
+		}
+		t.Run("the page is gone already/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{errorPageDelete: lifecycleRefusal(tc.status, tc.message)})
+
+			state, diags := lifecycleApply(t, resourceMyrasecErrorPage(), client, errorPageState(nil), nil)
+			if len(diags) != 0 || state != nil {
+				t.Fatalf("the destroy of a missing error page failed: state=%v diags=%v", state, diags)
 			}
 		})
 	}
@@ -698,6 +702,21 @@ func TestErrorPageImport(t *testing.T) {
 			id:      general + ":500",
 			answers: map[string]lifecycleAnswer{"GET /domains/1": domain, errorPageList: lifecycleRefusal(http.StatusForbidden, "list denied")},
 			want:    "list denied",
+		},
+		{
+			name:    "the list does not exist",
+			id:      general + ":500",
+			answers: map[string]lifecycleAnswer{"GET /domains/1": domain, errorPageList: lifecycleGone},
+			want:    "unable to find error page [500] for subdomain [" + general + "]",
+		},
+		{
+			name: "the page does not exist",
+			id:   general + ":500",
+			answers: map[string]lifecycleAnswer{
+				"GET /domains/1": domain, errorPageList: listed,
+				"GET /domain/1/errorpages/8": lifecycleGone,
+			},
+			want: "unable to find error page [500] for subdomain [" + general + "]",
 		},
 		{
 			name: "the read of the page is refused",

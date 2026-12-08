@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -152,18 +154,50 @@ func TestMaintenanceTemplateCreate(t *testing.T) {
 		})
 	}
 
-	t.Run("the created template is not found by the read", func(t *testing.T) {
+	// The request created the template, so the create keeps its ID next to the error: Terraform
+	// then holds the resource as tainted and the next apply replaces it instead of creating a
+	// second one.
+	other := maintenanceTemplateCrudJSON(map[string]any{"id": 3, "name": "other", "content": "<html><body>Other</body></html>"})
+	for name, listed := range map[string]lifecycleAnswer{"is not listed": lifecyclePages([]map[string]any{other}), "does not exist": lifecycleGone} {
+		t.Run("the created template "+name+" at the read", func(t *testing.T) {
+			t.Parallel()
+			api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+				maintenanceTemplateCrudCreate: lifecycleData(maintenanceTemplateCrudJSON(nil)),
+				maintenanceTemplateCrudList:   listed,
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecMaintenanceTemplate(), client, nil, config)
+			lifecycleWantError(t, diags, "created maintenance template 9 could not be found during read-back", "")
+			if state == nil || state.ID != "9" {
+				t.Errorf("state = %v, want the template 9 kept for the next run", state)
+			}
+			if got, want := lifecycleRoutesWithoutLookups(api), []string{maintenanceTemplateCrudCreate, maintenanceTemplateCrudList}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v after the lookups of the domain", got, want)
+			}
+		})
+	}
+
+	// The same create over the protocol: Terraform gets the error together with a state
+	// that holds the ID. An object a create hands back with an error is what Terraform keeps
+	// as tainted. An error without a state would leave it with nothing.
+	t.Run("the created template is not listed at the read, over the protocol", func(t *testing.T) {
 		t.Parallel()
-		other := maintenanceTemplateCrudJSON(map[string]any{"id": 3, "name": "other", "content": "<html><body>Other</body></html>"})
-		api, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+		_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
 			maintenanceTemplateCrudCreate: lifecycleData(maintenanceTemplateCrudJSON(nil)),
 			maintenanceTemplateCrudList:   lifecyclePages([]map[string]any{other}),
 		})
+		p := newProtocolResource(t, "myrasec_maintenance_template", client)
 
-		_, diags := lifecycleApply(t, resourceMyrasecMaintenanceTemplate(), client, nil, config)
-		lifecycleWantError(t, diags, "created maintenance template 9 could not be found during read-back", "")
-		if got, want := lifecycleRoutesWithoutLookups(api), []string{maintenanceTemplateCrudCreate, maintenanceTemplateCrudList}; !slices.Equal(got, want) {
-			t.Errorf("requests = %v, want %v after the lookups of the domain", got, want)
+		none := tftypes.NewValue(p.schema.ValueType(), nil)
+		planned := p.object(map[string]any{"domain_name": "example.com", "name": "Back soon", "content": maintenanceTemplateCrudPage})
+		state, diagnostics := lifecycleApplyAnswer(t, p, none, p.plan(none, planned), planned)
+		lifecycleWantProtocolError(t, diagnostics, "created maintenance template 9 could not be found during read-back")
+		if state.IsNull() {
+			t.Fatal("state = none, want the template 9 kept for the next run")
+		}
+		var id string
+		if err := p.attributes(state)["id"].As(&id); err != nil || id != "9" {
+			t.Errorf("ID of the state = %q (error %v), want 9", id, err)
 		}
 	})
 
@@ -407,6 +441,11 @@ func TestMaintenanceTemplateImport(t *testing.T) {
 			want:    "list denied",
 		},
 		{
+			name:    "the list does not exist",
+			answers: map[string]lifecycleAnswer{maintenanceTemplateCrudList: lifecycleGone},
+			want:    "unable to find maintenance template for domain [example.com] with ID = [9]",
+		},
+		{
 			name:    "server error",
 			answers: map[string]lifecycleAnswer{maintenanceTemplateCrudList: lifecycleRefusal(http.StatusInternalServerError, "server error")},
 			want:    "server error",
@@ -428,6 +467,33 @@ func TestMaintenanceTemplateImport(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMaintenanceTemplateRead pins the refresh of a template the API does not find. A
+// template that is not listed is dropped from the state with a warning, like one whose list
+// the API answers "does not exist" for. Every other API error keeps the state and fails the
+// run.
+func TestMaintenanceTemplateRead(t *testing.T) {
+	t.Parallel()
+
+	state := func() *terraform.InstanceState { return maintenanceTemplateCrudState(nil) }
+
+	t.Run("drops a template that is not listed", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+			maintenanceTemplateCrudList: lifecycleData(maintenanceTemplateCrudJSON(map[string]any{"id": 3, "name": "other"})),
+		})
+
+		refreshed, diags := resourceMyrasecMaintenanceTemplate().RefreshWithoutUpgrade(context.Background(), state(), client)
+		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find maintenance template" || refreshed != nil {
+			t.Fatalf("missing template was not dropped with a warning: state=%v diags=%v", refreshed, diags)
+		}
+	})
+
+	// The list answers "does not exist" for a domain that is gone.
+	lifecycleGoneRead(t, resourceMyrasecMaintenanceTemplate, lifecycleLookupClient, state, func() map[string]lifecycleAnswer {
+		return map[string]lifecycleAnswer{maintenanceTemplateCrudList: lifecycleData(maintenanceTemplateCrudJSON(nil))}
+	}, lifecycleReadRequest{name: "list", route: maintenanceTemplateCrudList, summary: "Error loading maintenance template"})
 }
 
 // TestMaintenanceTemplateReadWithoutDomainName pins the read of a state that names no domain:

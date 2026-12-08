@@ -162,6 +162,10 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 		d.SetId(fmt.Sprintf("%d", resp.ID))
 		diags = resourceMyrasecRedirectRead(ctx, d, meta)
 		if !diags.HasError() && d.Id() == "" {
+			// The request created the redirect although the read does not find it. With its ID
+			// Terraform keeps the resource as tainted and the next apply replaces it. Without
+			// the ID it would be in no state and the next apply would create a second one.
+			d.SetId(fmt.Sprintf("%d", resp.ID))
 			return diag.Errorf("created redirect %d could not be found during read-back", resp.ID)
 		}
 
@@ -180,7 +184,19 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 	}
 
 	d.SetId(fmt.Sprintf("%d", redirect.ID))
-	return resourceMyrasecRedirectRead(ctx, d, meta)
+	diags = resourceMyrasecRedirectRead(ctx, d, meta)
+
+	// This run did not create the redirect. A create that ends with an error keeps no ID of
+	// it: kept as tainted, the next apply would delete an object that is not its own.
+	if diags.HasError() {
+		d.SetId("")
+		return diags
+	}
+	if d.Id() == "" {
+		return diag.Errorf("existing redirect %d could not be found during read-back", redirect.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecRedirectRead ...

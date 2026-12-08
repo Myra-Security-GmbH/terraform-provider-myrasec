@@ -131,6 +131,10 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 		d.SetId(fmt.Sprintf("%d", resp.ID))
 		diags = resourceMyrasecTagCacheSettingRead(ctx, d, meta)
 		if !diags.HasError() && d.Id() == "" {
+			// The request created the cache setting although the read does not find it. With its ID
+			// Terraform keeps the resource as tainted and the next apply replaces it. Without
+			// the ID it would be in no state and the next apply would create a second one.
+			d.SetId(fmt.Sprintf("%d", resp.ID))
 			return diag.Errorf("created tag cache setting %d could not be found during read-back", resp.ID)
 		}
 
@@ -149,7 +153,19 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 	}
 
 	d.SetId(fmt.Sprintf("%d", setting.ID))
-	return resourceMyrasecTagCacheSettingRead(ctx, d, meta)
+	diags = resourceMyrasecTagCacheSettingRead(ctx, d, meta)
+
+	// This run did not create the setting. A create that ends with an error keeps no ID of
+	// it: kept as tainted, the next apply would delete an object that is not its own.
+	if diags.HasError() {
+		d.SetId("")
+		return diags
+	}
+	if d.Id() == "" {
+		return diag.Errorf("existing tag cache setting %d could not be found during read-back", setting.ID)
+	}
+
+	return diags
 }
 
 // resourceMyrasecTagCacheSettingRead ...
@@ -182,7 +198,7 @@ func resourceMyrasecTagCacheSettingRead(ctx context.Context, d *schema.ResourceD
 	}
 	if setting == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setTagCacheSettingData(d, setting, tagID.(int))
@@ -316,6 +332,11 @@ func findTagCacheSetting(settingID int, tagID int, meta any) (*myrasec.CacheSett
 		return client.ListTagCacheSettings(tagID, params)
 	}, func(row myrasec.CacheSetting) bool { return row.ID == settingID })
 	if err != nil {
+		// A tag that no longer exists answers its list with "does not exist". The cache
+		// setting is gone with it and is reported like one the list does not hold.
+		if isNotFoundError(err) {
+			return nil, lookupDiagnostics("tag cache setting", settingID, err)
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading tag cache settings",

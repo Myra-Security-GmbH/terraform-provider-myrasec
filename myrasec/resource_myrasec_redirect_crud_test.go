@@ -161,8 +161,9 @@ func TestRedirectCreate(t *testing.T) {
 		})
 	}
 
-	// A create that ends without a state and without an error would let the next apply
-	// create the redirect a second time.
+	// The request created the redirect, so the create keeps its ID next to the error: Terraform
+	// then holds the resource as tainted and the next apply replaces it instead of creating a
+	// second one.
 	t.Run("the new redirect is not found", func(t *testing.T) {
 		t.Parallel()
 		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
@@ -170,9 +171,62 @@ func TestRedirectCreate(t *testing.T) {
 			single: lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
 		})
 
-		_, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+		state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
 		lifecycleWantError(t, diags, "created redirect 7 could not be found during read-back", "")
+		if state == nil || state.ID != "7" {
+			t.Errorf("state = %v, want the redirect 7 kept for the next run", state)
+		}
 	})
+
+	// After a refused create the provider takes over an equal redirect it finds in the list
+	// and reads it by its ID. A redirect that read does not find is an error as well, but it
+	// is not the redirect of this run: the create keeps no ID, a tainted resource would
+	// delete it at the next apply.
+	t.Run("the redirect taken over after a refused create is not found at the read", func(t *testing.T) {
+		t.Parallel()
+		const list = "GET /domain/1/redirects/ALL-1"
+		api, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			create: lifecycleRefusal(http.StatusBadRequest, "create refused"),
+			list:   lifecycleData(redirectJSON(map[string]any{"subDomainName": "ALL-1"})),
+			single: lifecycleRefusal(http.StatusForbidden, "The entity does not exist."),
+		})
+
+		state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+		lifecycleWantError(t, diags, "existing redirect 7 could not be found during read-back", "")
+		if state != nil {
+			t.Errorf("state = %v, want none", state)
+		}
+		if got, want := api.routes(), []string{create, list, single}; !slices.Equal(got, want) {
+			t.Errorf("requests = %v, want %v", got, want)
+		}
+	})
+
+	// A read that fails after the take-over is reported without a state as well. With an ID
+	// Terraform would keep the redirect as tainted and the next apply would delete an
+	// object this run did not create. The text of a lost connection depends on the moment it
+	// is lost and is not compared.
+	for name, failure := range map[string]struct {
+		answer lifecycleAnswer
+		detail string
+	}{
+		"is answered with a server error": {answer: lifecycleRefusal(http.StatusInternalServerError, "server error"), detail: "server error"},
+		"loses the connection":            {answer: lifecycleLostConnection},
+	} {
+		t.Run("the read of the redirect taken over after a refused create "+name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				create:                          lifecycleRefusal(http.StatusBadRequest, "create refused"),
+				"GET /domain/1/redirects/ALL-1": lifecycleData(redirectJSON(map[string]any{"subDomainName": "ALL-1"})),
+				single:                          failure.answer,
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecRedirect(), client, nil, config)
+			lifecycleWantError(t, diags, "Error loading redirect", failure.detail)
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+		})
+	}
 }
 
 // TestRedirectRead pins what a refresh takes from the API: every attribute of the redirect

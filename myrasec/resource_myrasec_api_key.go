@@ -2,8 +2,10 @@ package myrasec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -112,7 +114,7 @@ func resourceMyrasecApiKeyRead(ctx context.Context, d *schema.ResourceData, meta
 
 	if key == nil {
 		d.SetId("")
-		return nil
+		return diags
 	}
 
 	setApiKeyData(d, key)
@@ -138,17 +140,47 @@ func resourceMyrasecApiKeyDelete(ctx context.Context, d *schema.ResourceData, me
 
 	log.Printf("[INFO] Deleting API key: %v", keyID)
 
-	// The API takes the key from the route. The body carries the ID only, neither the key
-	// nor its secret.
-	_, err = client.DeleteApiKey(&myrasec.APIKey{ID: keyID})
-	if err != nil {
+	// The route of the delete carries the user of the credentials, the client asks for that
+	// user inside the call. Asked for here first, an error of that request is reported as
+	// what it is and never read as an answer about the key.
+	if _, err := client.MeContext(ctx); err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
-			Summary:  "Error deleting API key",
+			Summary:  "Error loading the user of the API key",
 			Detail:   formatError(err),
 		})
 		return diags
 	}
+
+	// The API takes the key from the route. The body carries the ID only, neither the key
+	// nor its secret.
+	_, err = client.DeleteApiKeyContext(ctx, &myrasec.APIKey{ID: keyID})
+	if err == nil {
+		return diags
+	}
+
+	// The API answers the delete of a key it does not find with a 403, with the "does not
+	// exist" message or without a body. It answers a delete it does not allow with a 403 as
+	// well. The key only counts as deleted when the list of the keys answers and does not
+	// hold it.
+	var apiErr *myrasec.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+		listed, listErr := findInPages(map[string]string{}, func(row myrasec.APIKey) int { return row.ID }, func(params map[string]string) ([]myrasec.APIKey, error) {
+			return client.ListApiKeysContext(ctx, params)
+		}, func(row myrasec.APIKey) bool { return row.ID == keyID })
+		if listErr == nil && listed == nil {
+			return diags
+		}
+		if listErr != nil {
+			err = fmt.Errorf("%w\nChecking whether the API key still exists also failed: %v", err, listErr)
+		}
+	}
+
+	diags = append(diags, diag.Diagnostic{
+		Severity: diag.Error,
+		Summary:  "Error deleting API key",
+		Detail:   formatError(err),
+	})
 	return diags
 }
 
@@ -187,6 +219,9 @@ func findApiKey(keyID int, meta any) (*myrasec.APIKey, diag.Diagnostics) {
 
 	found, err := findInPages(params, func(row myrasec.APIKey) int { return row.ID }, client.ListApiKeys, func(row myrasec.APIKey) bool { return row.ID == keyID })
 	if err != nil {
+		// The keys are listed for the user of the credentials, who exists as long as the
+		// credentials work. "does not exist" is no answer about the key here: it comes from
+		// a route the API does not know and stays an error like every other one.
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error loading API keys",

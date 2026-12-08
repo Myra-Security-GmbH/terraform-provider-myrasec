@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -86,23 +87,88 @@ func TestTagCacheSettingCreate(t *testing.T) {
 		})
 	}
 
-	// A create that ends without a state and without an error would let the next apply
-	// create the cache setting a second time.
-	t.Run("the new cache setting is not listed", func(t *testing.T) {
-		t.Parallel()
-		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
-			create:              lifecycleData(tagCacheSettingJSON(nil)),
-			tagCacheSettingList: lifecycleData(tagCacheSettingJSON(map[string]any{"id": 6, "path": "/other"})),
+	// The request created the cache setting, so the create keeps its ID next to the error: Terraform
+	// then holds the resource as tainted and the next apply replaces it instead of creating a
+	// second one. A cache
+	// setting the provider took over after a refused create is not its own: there the create
+	// keeps no ID, a tainted resource would delete it at the next apply.
+	for name, read := range map[string]lifecycleAnswer{
+		"is not listed":  lifecycleData(tagCacheSettingJSON(map[string]any{"id": 6, "path": "/other"})),
+		"does not exist": lifecycleGone,
+	} {
+		t.Run("the new cache setting "+name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{create: lifecycleData(tagCacheSettingJSON(nil)), tagCacheSettingList: read})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, nil, config)
+			lifecycleWantError(t, diags, "created tag cache setting 7 could not be found during read-back", "")
+			if state == nil || state.ID != "7" {
+				t.Errorf("state = %v, want the cache setting 7 kept for the next run", state)
+			}
 		})
 
-		_, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, nil, config)
-		lifecycleWantError(t, diags, "created tag cache setting 7 could not be found during read-back", "")
-	})
+		// After a refused create the provider takes over an equal cache setting it finds and
+		// reads it.
+		t.Run("the cache setting taken over after a refused create "+name+" at the read", func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				create: lifecycleRefusal(http.StatusBadRequest, "create refused"),
+				// The lookup of the equal cache setting searches for its path, the read does not.
+				tagCacheSettingList: func(w http.ResponseWriter, r lifecycleRequest) {
+					if r.query.Get("search") != "" {
+						lifecycleData(tagCacheSettingJSON(nil))(w, r)
+						return
+					}
+					read(w, r)
+				},
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, nil, config)
+			lifecycleWantError(t, diags, "existing tag cache setting 7 could not be found during read-back", "")
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+		})
+	}
+
+	// A read that fails after the take-over is reported without a state as well. With an ID
+	// Terraform would keep the cache setting as tainted and the next apply would delete an
+	// object this run did not create. The text of a lost connection depends on the moment it
+	// is lost and is not compared.
+	for name, failure := range map[string]struct {
+		answer lifecycleAnswer
+		detail string
+	}{
+		"is answered with a server error": {answer: lifecycleRefusal(http.StatusInternalServerError, "server error"), detail: "server error"},
+		"loses the connection":            {answer: lifecycleLostConnection},
+	} {
+		t.Run("the read of the cache setting taken over after a refused create "+name, func(t *testing.T) {
+			t.Parallel()
+			_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				create: lifecycleRefusal(http.StatusBadRequest, "create refused"),
+				// The lookup of the equal cache setting searches for its path, the read does not.
+				tagCacheSettingList: func(w http.ResponseWriter, r lifecycleRequest) {
+					if r.query.Get("search") != "" {
+						lifecycleData(tagCacheSettingJSON(nil))(w, r)
+						return
+					}
+					failure.answer(w, r)
+				},
+			})
+
+			state, diags := lifecycleApply(t, resourceMyrasecTagCacheSetting(), client, nil, config)
+			lifecycleWantError(t, diags, "Error loading tag cache settings", failure.detail)
+			if state != nil {
+				t.Errorf("state = %v, want none", state)
+			}
+		})
+	}
 }
 
 // TestTagCacheSettingRead pins the refresh. The cache setting is looked up in the list of
 // the tag. The state takes every attribute of it and its ID in setting_id. A cache setting
-// that is not listed is dropped from the state.
+// that is not listed is dropped from the state with a warning, like one whose list the API
+// answers "does not exist" for. Every other API error keeps the state and fails the run.
 func TestTagCacheSettingRead(t *testing.T) {
 	t.Parallel()
 
@@ -153,10 +219,15 @@ func TestTagCacheSettingRead(t *testing.T) {
 		_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagCacheSettingList: lifecycleData(other)})
 
 		state, diags := resourceMyrasecTagCacheSetting().RefreshWithoutUpgrade(context.Background(), stale(), client)
-		if diags.HasError() || state != nil {
-			t.Fatalf("missing cache setting was not dropped: state=%v diags=%v", state, diags)
+		if len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find tag cache setting" || state != nil {
+			t.Fatalf("missing cache setting was not dropped with a warning: state=%v diags=%v", state, diags)
 		}
 	})
+
+	// The list answers "does not exist" for a tag that is gone.
+	lifecycleGoneRead(t, resourceMyrasecTagCacheSetting, lifecycleClient, stale, func() map[string]lifecycleAnswer {
+		return map[string]lifecycleAnswer{tagCacheSettingList: lifecycleData(tagCacheSettingJSON(nil))}
+	}, lifecycleReadRequest{name: "list", route: tagCacheSettingList, summary: "Error loading tag cache settings"})
 
 	t.Run("ID is not a number", func(t *testing.T) {
 		t.Parallel()
@@ -514,6 +585,7 @@ func TestTagCacheSettingImport(t *testing.T) {
 		want   string
 	}{
 		{name: "no cache setting with the ID", answer: lifecycleData(other), want: "the imported resource does not exist"},
+		{name: "the list of the cache settings does not exist", answer: lifecycleGone, want: "the imported resource does not exist"},
 		{name: "the list of the cache settings is refused", answer: lifecycleRefusal(http.StatusForbidden, "read denied"), want: "read denied"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
