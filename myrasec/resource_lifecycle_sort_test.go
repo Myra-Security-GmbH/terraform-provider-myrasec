@@ -662,6 +662,36 @@ func (run *lifecycleSortRun) unlocked() bool {
 	return true
 }
 
+// lifecycleDeadline is a context that ends like one whose deadline has passed once the
+// test says so.
+type lifecycleDeadline struct {
+	context.Context
+	passed chan struct{}
+}
+
+func (c lifecycleDeadline) Done() <-chan struct{} { return c.passed }
+
+func (c lifecycleDeadline) Err() error {
+	select {
+	case <-c.passed:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// lifecycleEnding returns a context and the function that ends it: like the context of a
+// cancelled run or like one whose timeout has passed. A test ends it at the request it is
+// about, a duration could pass before or after that request.
+func lifecycleEnding(cancelled bool) (context.Context, func()) {
+	if cancelled {
+		return context.WithCancel(context.Background())
+	}
+
+	ctx := lifecycleDeadline{Context: context.Background(), passed: make(chan struct{})}
+	return ctx, sync.OnceFunc(func() { close(ctx.passed) })
+}
+
 // lifecycleHeldOpen holds every request the function picks until release is closed and
 // passes it on then. The other requests are not held up by it.
 func lifecycleHeldOpen(next http.Handler, held func(route string) bool, release <-chan struct{}) http.Handler {
@@ -1348,26 +1378,29 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 		}
 	})
 
-	// The requests a write sends while it holds the lock end with the context too. One that
-	// is still open when the context ends is given up and the lock is free for the next write.
+	// A read a write needs while it holds the lock ends with the context. One that is still
+	// open then is given up, nothing is written and the lock is free for the next write. The
+	// context ends when the read has arrived.
 	for name, tc := range map[string]struct {
-		sort   any
-		update bool
+		update    bool
+		cancelled bool
 	}{
-		"the read of the siblings":         {},
-		"the create":                       {sort: 7},
-		"the read of the value of the API": {update: true},
-		"the update":                       {sort: 7, update: true},
+		"the read of the siblings at the timeout":             {},
+		"the read of the siblings in a cancelled run":         {cancelled: true},
+		"the read of the value of the API at the timeout":     {update: true},
+		"the read of the value of the API in a cancelled run": {update: true, cancelled: true},
 	} {
-		t.Run("a request that is open when the context ends is given up/"+name, func(t *testing.T) {
+		t.Run("a read that is open when the context ends is given up/"+name, func(t *testing.T) {
 			t.Parallel()
 			f := fixture(lifecycleSortScope())
 			run := f.start(t, []int{3}, nil)
 
-			target := map[bool]map[bool]string{
-				false: {false: f.list, true: f.create},
-				true:  {false: f.currentRoute(1), true: "PUT " + fmt.Sprintf(f.item, 1)},
-			}[tc.update][tc.sort != nil]
+			target, write, summary := f.list, f.create, "Error placing the new "+f.what+" behind the existing ones"
+			if tc.update {
+				target, write, summary = f.currentRoute(1), "PUT "+fmt.Sprintf(f.item, 1), "Error reading the sort value of the "+f.what
+			}
+			ctx, end := lifecycleEnding(tc.cancelled)
+			defer end()
 			var holding atomic.Bool
 			release := make(chan struct{})
 			free := sync.OnceFunc(func() { close(release) })
@@ -1378,7 +1411,80 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 				if f.route != nil {
 					route = f.route(route)
 				}
-				return holding.Load() && route == target
+				if !holding.Load() || route != target {
+					return false
+				}
+				end()
+				return true
+			}, release))
+
+			o := run.object(1)
+			if tc.update {
+				o.apply(o.config(nil, false))
+			}
+			sent := len(run.routes())
+			holding.Store(true)
+
+			started := time.Now()
+			resp := o.answer(ctx, o.config(nil, tc.update))
+			if tc.cancelled {
+				o.refused(resp, summary, context.Canceled.Error())
+			} else {
+				o.refused(resp, summary, context.DeadlineExceeded.Error())
+			}
+			if waited := time.Since(started); waited > 5*time.Second {
+				t.Errorf("the write returned after %s, want it to end with its context", waited)
+			}
+			if !run.unlocked() {
+				t.Error("the lock of the context is still held")
+			}
+			free()
+			if routes := run.routes()[sent:]; slices.Contains(routes, write) {
+				t.Errorf("requests = %v, want no write after the read that was given up", routes)
+			}
+		})
+	}
+
+	// A write that is sent is finished, whatever happens to the context. Its timeout also
+	// covers the wait for the lock. A request the client gave up could still be stored by the
+	// API: the object would then exist without a state and the next apply would create it a
+	// second time. The context ends when the write has arrived and the stand-in answers it
+	// a moment later, when a client that follows the context would be gone.
+	for name, tc := range map[string]struct {
+		sort      any
+		update    bool
+		cancelled bool
+	}{
+		"a create without a sort at the timeout":             {},
+		"a create with a configured sort in a cancelled run": {sort: 7, cancelled: true},
+		"an update without a sort in a cancelled run":        {update: true, cancelled: true},
+		"an update with a configured sort at the timeout":    {sort: 7, update: true},
+	} {
+		t.Run("a write that is open when the context ends is finished/"+name, func(t *testing.T) {
+			t.Parallel()
+			f := fixture(lifecycleSortScope())
+			run := f.start(t, []int{3}, nil)
+
+			target := f.create
+			if tc.update {
+				target = "PUT " + fmt.Sprintf(f.item, 1)
+			}
+			ctx, end := lifecycleEnding(tc.cancelled)
+			defer end()
+			var holding atomic.Bool
+			release := make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			defer free()
+			run.client = domainTestClient(t, lifecycleHeldOpen(run.api, func(route string) bool {
+				if f.route != nil {
+					route = f.route(route)
+				}
+				if !holding.Load() || route != target {
+					return false
+				}
+				end()
+				time.AfterFunc(300*time.Millisecond, free)
+				return true
 			}, release))
 
 			o := run.object(1)
@@ -1387,24 +1493,26 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 			}
 			holding.Store(true)
 
-			started := time.Now()
-			ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-			defer cancel()
 			resp := o.answer(ctx, o.config(tc.sort, tc.update))
-			if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Severity != tfprotov5.DiagnosticSeverityError || !strings.Contains(resp.Diagnostics[0].Detail, context.DeadlineExceeded.Error()) {
-				t.Errorf("diagnostics = %v, want the error of the ended context", resp.Diagnostics)
+			if ctx.Err() == nil {
+				t.Fatal("the write was answered before its context ended")
 			}
-			if waited := time.Since(started); waited > 5*time.Second {
-				t.Errorf("the write returned after %s, want it to end with its context", waited)
+			if len(resp.Diagnostics) != 0 {
+				t.Fatalf("diagnostics = %v, want the write finished", resp.Diagnostics)
+			}
+			o.state, o.changed = o.p.decode("apply", resp.NewState, resp.Diagnostics), tc.update
+			if o.state.IsNull() || o.id() != 1 {
+				t.Fatalf("state = %v, want the object 1", o.state)
+			}
+			if !run.unlocked() {
+				t.Error("the lock of the context is still held after the write")
 			}
 
-			next, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			unlock, waited := lockSortContext(next, f.context, f.what)
-			if waited != nil {
-				t.Fatalf("the lock of the context is still held: %v", waited)
+			want := 4
+			if tc.sort != nil {
+				want = tc.sort.(int)
 			}
-			unlock()
+			run.settled([]*lifecycleSortObject{o}, []any{tc.sort}, []int{want})
 		})
 	}
 }

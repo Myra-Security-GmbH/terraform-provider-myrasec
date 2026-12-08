@@ -109,7 +109,8 @@ func resourceMyrasecCacheSetting() *schema.Resource {
 			},
 		},
 		// A create and an update wait for the other writes to their sort context, see
-		// lockSortContext. The timeout covers that wait and every request after it.
+		// lockSortContext. The timeout covers that wait and the reads the write needs. A
+		// write that is sent is finished.
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(5 * time.Minute),
 			Update: schema.DefaultTimeout(5 * time.Minute),
@@ -142,7 +143,10 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 	}
 
 	// The lock is held from the read of the siblings to the answer to the create, see
-	// lockSortContext.
+	// lockSortContext. The create itself is not tied to the context. Its timeout also covers
+	// the wait for the lock. A request the client gives up can still be stored by the API,
+	// which would leave an object that is in no state. The request timeout of the client
+	// bounds it.
 	unlock, waited := lockSortContext(ctx, subdomainSortContext("cache_setting", domainID, subDomainName), "cache setting")
 	if waited != nil {
 		return waited
@@ -158,7 +162,7 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 		}
 		setting.Sort = sort
 	}
-	resp, err := client.CreateCacheSettingContext(ctx, setting, domainID, subDomainName)
+	resp, err := client.CreateCacheSettingContext(context.WithoutCancel(ctx), setting, domainID, subDomainName)
 	unlock()
 
 	if err == nil {
@@ -289,7 +293,8 @@ func resourceMyrasecCacheSettingUpdate(ctx context.Context, d *schema.ResourceDa
 		setting.Sort = current.Sort
 	}
 
-	setting, err = client.UpdateCacheSettingContext(ctx, setting, domainID, subDomainName)
+	// Like the create the update is not tied to the context, see there.
+	setting, err = client.UpdateCacheSettingContext(context.WithoutCancel(ctx), setting, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

@@ -254,7 +254,8 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			return refuseMoveWithoutConditions(rd)
 		},
 		// A create and an update wait for the other writes to their sort context, see
-		// lockSortContext. The timeout covers that wait and every request after it.
+		// lockSortContext. The timeout covers that wait and the reads the write needs. A
+		// write that is sent is finished.
 		Timeouts: &schema.ResourceTimeout{
 			Create: schema.DefaultTimeout(5 * time.Minute),
 			Update: schema.DefaultTimeout(5 * time.Minute),
@@ -463,7 +464,10 @@ func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, m
 	}
 
 	// The lock is held from the read of the siblings to the answer to the create, see
-	// lockSortContext.
+	// lockSortContext. The create itself is not tied to the context. Its timeout also covers
+	// the wait for the lock. A request the client gives up can still be stored by the API,
+	// which would leave an object that is in no state. The request timeout of the client
+	// bounds it.
 	unlock, waited := lockSortContext(ctx, subdomainSortContext("waf_rule", domainID, subDomainName), "WAF rule")
 	if waited != nil {
 		return waited
@@ -483,7 +487,7 @@ func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, m
 		}
 		rule.Sort = sort
 	}
-	resp, err := client.CreateWAFRuleContext(ctx, rule, domainID, subDomainName)
+	resp, err := client.CreateWAFRuleContext(context.WithoutCancel(ctx), rule, domainID, subDomainName)
 	unlock()
 
 	if err != nil {
@@ -597,7 +601,8 @@ func resourceMyrasecWAFRuleUpdate(ctx context.Context, d *schema.ResourceData, m
 		rule.Sort = current.Sort
 	}
 
-	rule, err = client.UpdateWAFRuleContext(ctx, rule, domainID, subDomainName)
+	// Like the create the update is not tied to the context, see there.
+	rule, err = client.UpdateWAFRuleContext(context.WithoutCancel(ctx), rule, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
