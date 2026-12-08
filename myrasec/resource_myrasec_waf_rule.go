@@ -263,24 +263,35 @@ func resourceMyrasecWAFRule() *schema.Resource {
 	}
 }
 
+// validateActions checks the actions before the apply. A value that comes from a resource of
+// the same run is not known in the plan: the plugin SDK reads it as an empty string. A check
+// that needs such a value is skipped and left to the API.
 func validateActions(rd *schema.ResourceDiff) error {
 	actions := rd.Get("actions").([]any)
-	for _, v := range actions {
+	for i, v := range actions {
 		a := v.(map[string]any)
-		direction := rd.Get("direction").(string)
-		if direction == "out" {
+		known := func(attribute string) bool { return rd.NewValueKnown(fmt.Sprintf("actions.%d.%s", i, attribute)) }
+		if !known("type") {
+			continue
+		}
+		switch direction := rd.Get("direction").(string); {
+		case !rd.NewValueKnown("direction"):
+		case direction == "out":
 			for _, r := range notAllowedResponseActions {
 				if r == a["type"] {
 					return fmt.Errorf("action type `%s` is not allowed on direction `out`", a["type"])
 				}
 			}
-		} else {
+		case rd.NewValueKnown("process_next"):
 			processNext := rd.Get("process_next").(bool)
 			for _, r := range processNextForbiddenActions {
 				if r == a["type"] && processNext {
 					return fmt.Errorf("action type `%s` is not allowed when process_next is true", a["type"])
 				}
 			}
+		}
+		if !known("value") || !known("custom_key") {
+			continue
 		}
 		for _, r := range requiredActionValue {
 			if r == a["type"] && a["value"] == "" {
@@ -332,10 +343,16 @@ func validateActions(rd *schema.ResourceDiff) error {
 	return nil
 }
 
+// validateConditions checks the conditions before the apply. Like validateActions it skips a
+// check that needs a value that is not known in the plan.
 func validateConditions(rd *schema.ResourceDiff) error {
 	conditions := rd.Get("conditions").([]any)
-	for _, v := range conditions {
+	for i, v := range conditions {
 		c := v.(map[string]any)
+		known := func(attribute string) bool { return rd.NewValueKnown(fmt.Sprintf("conditions.%d.%s", i, attribute)) }
+		if !known("name") || !known("key") || !known("value") {
+			continue
+		}
 		for _, r := range requiredConditionKey {
 			if r == c["name"] && c["key"] == "" {
 				return fmt.Errorf("key is required for condition %s", c["name"])

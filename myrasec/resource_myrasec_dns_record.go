@@ -363,7 +363,13 @@ func nameChanged(ctx context.Context, d *schema.ResourceDiff, meta any) bool {
 	return !dnsRecordNamesEqual(oldName.(string), newName.(string), d.Get("domain_name").(string))
 }
 
+// checkRecordTypeAndReversedDomain checks the value and the type of a record before the
+// apply. A value that comes from a resource of the same run is not known in the plan and is
+// left to the API, so are a type and a domain that are not known yet.
 func checkRecordTypeAndReversedDomain(ctx context.Context, d *schema.ResourceDiff, meta any) error {
+	if !d.NewValueKnown("domain_name") || !d.NewValueKnown("record_type") {
+		return nil
+	}
 
 	domainName := d.Get("domain_name").(string)
 	recordType := d.Get("record_type").(string)
@@ -373,18 +379,17 @@ func checkRecordTypeAndReversedDomain(ctx context.Context, d *schema.ResourceDif
 		return nil
 	}
 
-	value := d.Get("value").(string)
-	err := validateIpAddress(recordType, value)
-	if err != nil {
-		return err
-	}
-	err = validateNonIpAddress(recordType, value)
-	if err != nil {
-		return err
-	}
-	err = validateMxValue(recordType, value)
-	if err != nil {
-		return err
+	if d.NewValueKnown("value") {
+		value := d.Get("value").(string)
+		if err := validateIpAddress(recordType, value); err != nil {
+			return err
+		}
+		if err := validateNonIpAddress(recordType, value); err != nil {
+			return err
+		}
+		if err := validateMxValue(recordType, value); err != nil {
+			return err
+		}
 	}
 
 	if (!domain.Reversed && recordType == "PTR") || (domain.Reversed && recordType != "PTR") {
