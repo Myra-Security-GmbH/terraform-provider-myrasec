@@ -101,7 +101,12 @@ type protocolResource struct {
 func newProtocolResource(t *testing.T, name string, client *myrasec.API) *protocolResource {
 	t.Helper()
 
-	provider := Provider()
+	// The stand-in APIs of the tests that use this helper do not know the request for the
+	// user of the credentials, which the guard against an unknown API base URL sends before
+	// a destroy and after a read that drops the resource. The guard has tests of its own:
+	// here the base URL of the client counts as known, like after a probe the API answered.
+	provider, guard := newProvider()
+	guard.know(client)
 	provider.SetMeta(client)
 	server := schema.NewGRPCProviderServer(provider)
 
