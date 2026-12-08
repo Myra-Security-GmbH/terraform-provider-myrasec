@@ -50,13 +50,20 @@ func listBlockValue(p *protocolResource, block string, elements ...map[string]an
 }
 
 // TestPlanWithValuesNotKnownYet plans objects whose values come from a resource of the same
-// run, which are not known in the plan. The checks of such a value are left to the API, the
-// plan must not fail. A value that is known is still checked.
+// run, which are not known in the plan. A check that needs such a value waits for the apply,
+// which plans the object again once the value is known: the plan must not fail. A check of
+// values that are known still fails the plan.
 func TestPlanWithValuesNotKnownYet(t *testing.T) {
 	t.Parallel()
 
 	unknown := tftypes.UnknownValue
+	// The domains of the reverse zone 192.0.2.0/24 are reversed, every other one is not.
 	client := domainTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		search := r.URL.Query().Get("search")
+		if strings.Contains(search, "in-addr.arpa") {
+			accessResponse(w, []any{map[string]any{"id": 2, "name": "2.0.192.in-addr.arpa", "reversed": true}})
+			return
+		}
 		accessResponse(w, []any{map[string]any{"id": 1, "name": "example.com", "reversed": false}})
 	}))
 
@@ -81,8 +88,19 @@ func TestPlanWithValuesNotKnownYet(t *testing.T) {
 				t.Errorf("%s with the known value %q: %v, want one error", recordType, value, errs)
 			}
 		}
-		if errs := planErrors(t, p, p.object(map[string]any{"domain_name": "example.com", "name": "www", "record_type": unknown, "value": "192.0.2.1", "ttl": 300})); len(errs) != 0 {
-			t.Errorf("a type not known yet: %v", errs)
+		for name, values := range map[string]map[string]any{
+			// Read as an empty type it would be refused in a reversed domain.
+			"a type": {"domain_name": "2.0.192.in-addr.arpa", "name": "10", "record_type": unknown, "value": "www.example.com.", "ttl": 300},
+			// Read as an empty name the lookup finds a domain that is not reversed.
+			"a domain": {"domain_name": unknown, "name": "10", "record_type": "PTR", "value": "www.example.com.", "ttl": 300},
+		} {
+			if errs := planErrors(t, p, p.object(values)); len(errs) != 0 {
+				t.Errorf("%s not known yet: %v", name, errs)
+			}
+		}
+		// A known value is checked without the domain.
+		if errs := planErrors(t, p, p.object(map[string]any{"domain_name": unknown, "name": "www", "record_type": "A", "value": "not-an-address", "ttl": 300})); len(errs) != 1 {
+			t.Errorf("a known address with a domain not known yet: %v, want one error", errs)
 		}
 	})
 
@@ -109,13 +127,15 @@ func TestPlanWithValuesNotKnownYet(t *testing.T) {
 			url := []map[string]any{{"matching_type": "PREFIX", "name": "url", "value": "/path"}}
 
 			for name, config := range map[string]tftypes.Value{
-				"a condition key and value":    rule(header, []map[string]any{{"type": "log"}}, nil),
-				"the value of an action":       rule(url, []map[string]any{{"type": "remove_header", "value": unknown}}, nil),
-				"the score of an action":       rule(url, []map[string]any{{"type": "score", "custom_key": "+", "value": unknown}}, nil),
-				"the key of an action":         rule(url, []map[string]any{{"type": "origin_rate_limit", "custom_key": unknown, "value": "10"}}, nil),
-				"the type of an action":        rule(url, []map[string]any{{"type": unknown, "value": "x"}}, nil),
-				"the direction of the rule":    rule(url, []map[string]any{{"type": "set_http_status", "custom_key": "404", "value": "/moved"}}, map[string]any{"direction": unknown}),
-				"the process_next of the rule": rule(url, []map[string]any{{"type": "block"}}, map[string]any{"process_next": unknown}),
+				"a condition key and value": rule(header, []map[string]any{{"type": "log"}}, nil),
+				"the value of an action":    rule(url, []map[string]any{{"type": "remove_header", "value": unknown}}, nil),
+				"the score of an action":    rule(url, []map[string]any{{"type": "score", "custom_key": "+", "value": unknown}}, nil),
+				"the key of an action":      rule(url, []map[string]any{{"type": "origin_rate_limit", "custom_key": unknown, "value": "10"}}, nil),
+				"the type of an action":     rule(url, []map[string]any{{"type": unknown, "value": "x"}}, nil),
+				"the direction of the rule": rule(url, []map[string]any{{"type": "block"}}, map[string]any{"direction": unknown, "process_next": true}),
+				"a condition key":           rule([]map[string]any{{"matching_type": "EXACT", "name": "header", "key": unknown, "value": "x"}}, []map[string]any{{"type": "log"}}, nil),
+				"a score condition":         rule([]map[string]any{{"matching_type": "EXACT", "name": "score", "value": unknown}}, []map[string]any{{"type": "log"}}, nil),
+				"a condition value":         rule([]map[string]any{{"matching_type": "EXACT", "name": "header", "key": "X-Test", "value": unknown}}, []map[string]any{{"type": "log"}}, nil),
 			} {
 				if errs := planErrors(t, p, config); len(errs) != 0 {
 					t.Errorf("%s not known yet: %v", name, errs)
@@ -126,9 +146,13 @@ func TestPlanWithValuesNotKnownYet(t *testing.T) {
 				config tftypes.Value
 				want   string
 			}{
-				"an empty action value":     {rule(url, []map[string]any{{"type": "remove_header", "value": ""}}, nil), "value is required for action remove_header"},
-				"an empty condition key":    {rule([]map[string]any{{"matching_type": "EXACT", "name": "header", "key": "", "value": "x"}}, []map[string]any{{"type": "log"}}, nil), "key is required for condition header"},
-				"a score that is no number": {rule(url, []map[string]any{{"type": "score", "custom_key": "+", "value": "many"}}, nil), "score values has to be a number"},
+				"an empty action value":                      {rule(url, []map[string]any{{"type": "remove_header", "value": ""}}, nil), "value is required for action remove_header"},
+				"an empty condition key":                     {rule([]map[string]any{{"matching_type": "EXACT", "name": "header", "key": "", "value": "x"}}, []map[string]any{{"type": "log"}}, nil), "key is required for condition header"},
+				"a score that is no number":                  {rule(url, []map[string]any{{"type": "score", "custom_key": "+", "value": "many"}}, nil), "score values has to be a number"},
+				"an empty score condition":                   {rule([]map[string]any{{"matching_type": "EXACT", "name": "score", "value": ""}}, []map[string]any{{"type": "log"}}, nil), "value is required for condition score"},
+				"a forbidden action":                         {rule(url, []map[string]any{{"type": "block"}}, map[string]any{"process_next": true}), "is not allowed when process_next is true"},
+				"an empty value next to a key not known yet": {rule(url, []map[string]any{{"type": "origin_rate_limit", "custom_key": unknown, "value": ""}}, nil), "custom_key and value are required"},
+				"an empty key next to a value not known yet": {rule([]map[string]any{{"matching_type": "EXACT", "name": "header", "key": "", "value": unknown}}, []map[string]any{{"type": "log"}}, nil), "key is required for condition header"},
 			} {
 				if errs := planErrors(t, p, tc.config); len(errs) != 1 || !strings.Contains(errs[0], tc.want) {
 					t.Errorf("%s: %v, want %q", name, errs, tc.want)

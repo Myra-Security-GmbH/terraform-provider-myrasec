@@ -263,111 +263,101 @@ func resourceMyrasecWAFRule() *schema.Resource {
 	}
 }
 
-// validateActions checks the actions before the apply. A value that comes from a resource of
-// the same run is not known in the plan: the plugin SDK reads it as an empty string. A check
-// that needs such a value is skipped and left to the API.
+// validateActions checks the actions in the plan. A value that comes from a resource of the
+// same run is not known in the plan and the plugin SDK reads it as an empty string: a check
+// that needs such a value waits for the apply, which plans the object again once the value is
+// known and runs the checks then. An unknown type or name reads as an empty string as well and
+// matches no check.
 func validateActions(rd *schema.ResourceDiff) error {
 	actions := rd.Get("actions").([]any)
 	for i, v := range actions {
 		a := v.(map[string]any)
 		known := func(attribute string) bool { return rd.NewValueKnown(fmt.Sprintf("actions.%d.%s", i, attribute)) }
-		if !known("type") {
-			continue
-		}
-		switch direction := rd.Get("direction").(string); {
-		case !rd.NewValueKnown("direction"):
-		case direction == "out":
-			for _, r := range notAllowedResponseActions {
-				if r == a["type"] {
-					return fmt.Errorf("action type `%s` is not allowed on direction `out`", a["type"])
+		keyKnown, valueKnown := known("custom_key"), known("value")
+		key, value := a["custom_key"].(string), a["value"].(string)
+
+		if rd.NewValueKnown("direction") {
+			if rd.Get("direction").(string) == "out" {
+				for _, r := range notAllowedResponseActions {
+					if r == a["type"] {
+						return fmt.Errorf("action type `%s` is not allowed on direction `out`", a["type"])
+					}
+				}
+			} else if rd.Get("process_next").(bool) {
+				for _, r := range processNextForbiddenActions {
+					if r == a["type"] {
+						return fmt.Errorf("action type `%s` is not allowed when process_next is true", a["type"])
+					}
 				}
 			}
-		case rd.NewValueKnown("process_next"):
-			processNext := rd.Get("process_next").(bool)
-			for _, r := range processNextForbiddenActions {
-				if r == a["type"] && processNext {
-					return fmt.Errorf("action type `%s` is not allowed when process_next is true", a["type"])
-				}
-			}
-		}
-		if !known("value") || !known("custom_key") {
-			continue
 		}
 		for _, r := range requiredActionValue {
-			if r == a["type"] && a["value"] == "" {
+			if r == a["type"] && valueKnown && value == "" {
 				return fmt.Errorf("value is required for action %s", a["type"])
 			}
 		}
 		for _, r := range requiredActionKeyValue {
-			if r == a["type"] && (a["custom_key"] == "" || a["value"] == "") {
+			if r == a["type"] && ((keyKnown && key == "") || (valueKnown && value == "")) {
 				return fmt.Errorf("custom_key and value are required for action %s", a["type"])
 			}
 		}
-		if a["type"] == "score" {
-			keys := []string{"+", "-", "*"}
-			if !StringInSlice(a["custom_key"].(string), keys) {
+		switch a["type"] {
+		case "score":
+			if keyKnown && !StringInSlice(key, []string{"+", "-", "*"}) {
 				return fmt.Errorf("score key has to one of '+', '-', '*'")
 			}
-			_, err := strconv.Atoi(a["value"].(string))
-			if err != nil {
+			if _, err := strconv.Atoi(value); valueKnown && err != nil {
 				return fmt.Errorf("score values has to be a number")
 			}
-		}
-		if a["type"] == "origin_rate_limit" {
+		case "origin_rate_limit":
 			values := []int{1, 2, 5, 10, 15, 30, 45, 60, 120, 180, 300, 600, 1200, 3600, 10800, 21600, 43200, 64800, 86400}
-			key, err := strconv.Atoi(a["custom_key"].(string))
-			if err != nil {
-				return fmt.Errorf("origin_rate_limit custom_key must be a number")
+			if keyKnown {
+				number, err := strconv.Atoi(key)
+				if err != nil {
+					return fmt.Errorf("origin_rate_limit custom_key must be a number")
+				}
+				if !IntInSlice(number, values) {
+					return fmt.Errorf("origin_rate_limit customKey must be one of %s", strings.Join(strings.Fields(fmt.Sprint(values)), ", "))
+				}
 			}
-			valid := IntInSlice(key, values)
-			if !valid {
-				return fmt.Errorf("origin_rate_limit customKey must be one of %s", strings.Join(strings.Fields(fmt.Sprint(values)), ", "))
-			}
-			_, err = strconv.Atoi(a["value"].(string))
-			if err != nil {
+			if _, err := strconv.Atoi(value); valueKnown && err != nil {
 				return fmt.Errorf("origin_rate_limit value must be a number")
 			}
-		}
-		if a["type"] == "set_http_status" {
+		case "set_http_status":
 			values := []int{301, 302, 404}
-			key, err := strconv.Atoi(a["custom_key"].(string))
-			if err != nil {
-				return fmt.Errorf("set_http_status custom_key must be a number")
-			}
-			valid := IntInSlice(key, values)
-			if !valid {
-				return fmt.Errorf("set_http_status customKey must be one of %s", strings.Join(strings.Fields(fmt.Sprint(values)), ", "))
+			if keyKnown {
+				number, err := strconv.Atoi(key)
+				if err != nil {
+					return fmt.Errorf("set_http_status custom_key must be a number")
+				}
+				if !IntInSlice(number, values) {
+					return fmt.Errorf("set_http_status customKey must be one of %s", strings.Join(strings.Fields(fmt.Sprint(values)), ", "))
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// validateConditions checks the conditions before the apply. Like validateActions it skips a
-// check that needs a value that is not known in the plan.
+// validateConditions checks the conditions in the plan. Like validateActions it leaves a
+// check that needs a value that is not known yet to the plan of the apply.
 func validateConditions(rd *schema.ResourceDiff) error {
 	conditions := rd.Get("conditions").([]any)
 	for i, v := range conditions {
 		c := v.(map[string]any)
 		known := func(attribute string) bool { return rd.NewValueKnown(fmt.Sprintf("conditions.%d.%s", i, attribute)) }
-		if !known("name") || !known("key") || !known("value") {
-			continue
-		}
 		for _, r := range requiredConditionKey {
-			if r == c["name"] && c["key"] == "" {
+			if r == c["name"] && known("key") && c["key"] == "" {
 				return fmt.Errorf("key is required for condition %s", c["name"])
 			}
 		}
 		for _, r := range requiredConditionValue {
-			if r == c["name"] && c["value"] == "" {
+			if r == c["name"] && known("value") && c["value"] == "" {
 				return fmt.Errorf("value is required for condition %s", c["name"])
 			}
 		}
-		if c["name"] == "score" {
-			_, err := strconv.Atoi(c["value"].(string))
-			if err != nil {
-				return fmt.Errorf("score value has to be a number")
-			}
+		if _, err := strconv.Atoi(c["value"].(string)); c["name"] == "score" && known("value") && err != nil {
+			return fmt.Errorf("score value has to be a number")
 		}
 	}
 	return nil

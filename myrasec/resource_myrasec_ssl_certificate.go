@@ -752,10 +752,11 @@ func resourceMyrasecSSLCertificateDelete(ctx context.Context, d *schema.Resource
 		return diags
 	}
 
-	// The resource data of a destroy holds the state only. A destroy keeps no subdomain, so
-	// the guard of the retry plans none.
+	// The guard compares with what the state holds. A destroy keeps no subdomain, so the guard
+	// of the retry plans none. The subdomains are read from the stored state, see storedString:
+	// in a replacement d.Get answers with the subdomains of the new certificate.
 	guard := sslStaleRetryGuard{
-		stateSubdomains:        setToStrings(d.Get("subdomains")),
+		stateSubdomains:        storedStrings(d, "subdomains"),
 		stateFingerprint:       stringOrEmpty(d.Get("fingerprint")),
 		stateConfigurationName: stringOrEmpty(d.Get("configuration_name")),
 	}

@@ -8,8 +8,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 // replaceDestroyAPI answers every request of a destroy with an empty success and records the
@@ -21,6 +24,16 @@ type replaceDestroyAPI struct {
 
 func (a *replaceDestroyAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	// The lookup of a domain by its name: the old domain has the ID 1, the new one 2.
+	if r.Method == http.MethodGet && r.URL.Path == "/domains" {
+		search := r.URL.Query().Get("search")
+		id := 1
+		if strings.Contains(search, "example.net") {
+			id = 2
+		}
+		accessResponse(w, []any{map[string]any{"id": id, "name": strings.TrimSuffix(search, ".")}})
+		return
+	}
 	if r.Method != http.MethodGet {
 		a.mu.Lock()
 		a.writes = append(a.writes, r.Method+" "+r.URL.Path+" "+string(body))
@@ -41,10 +54,12 @@ func (a *replaceDestroyAPI) sent() []string {
 	return append([]string(nil), a.writes...)
 }
 
-// TestReplaceDestroysTheOldObject runs the destroy of a replacement over the plugin protocol
-// the way Terraform does: it plans the move of the object to another subdomain or domain, then
-// destroys the old object with the prior state and the private data of that plan. For an
-// attribute with a state function the plugin SDK reads the new value from the private data.
+// TestReplaceDestroysTheOldObject runs the destroy of a replacement over the plugin protocol.
+// Like Terraform it plans the new object on the other subdomain or domain with a null prior
+// state, then destroys the old object with the prior state and the private data of that plan.
+// For an attribute with a state function the plugin SDK reads the new value from the private
+// data. The states of the domain level objects hold no domain ID, so their domain is looked up
+// by its name.
 // The destroy must still reach the old subdomain or domain: a destroy that reached the new one
 // would leave the old object in place. For the settings it would reset the new subdomain.
 func TestReplaceDestroysTheOldObject(t *testing.T) {
@@ -76,7 +91,10 @@ func TestReplaceDestroysTheOldObject(t *testing.T) {
 				values[name] = value
 			}
 			config := p.object(values)
-			stateValues := map[string]any{"id": "7", "domain_id": 1}
+			stateValues := map[string]any{"id": "7"}
+			if strings.Contains(tc.key, "subdomain") {
+				stateValues["domain_id"] = 1
+			}
 			for name, value := range values {
 				stateValues[name] = value
 			}
@@ -84,17 +102,23 @@ func TestReplaceDestroysTheOldObject(t *testing.T) {
 
 			values[tc.key] = tc.new
 			moved := p.object(values)
-			plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+			replace, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
 				TypeName: p.name, PriorState: p.encode(prior), ProposedNewState: p.encode(p.proposed(prior, moved)), Config: p.encode(moved),
 			})
-			if err != nil || len(plan.Diagnostics) != 0 {
-				t.Fatalf("plan: %v %v", err, plan.Diagnostics)
+			if err != nil || len(replace.Diagnostics) != 0 {
+				t.Fatalf("plan: %v %v", err, replace.Diagnostics)
 			}
-			if !requiresReplaceOf(plan.RequiresReplace, tc.key) {
-				t.Fatalf("the move of %s does not replace the resource: %v", tc.key, plan.RequiresReplace)
+			if !requiresReplaceOf(replace.RequiresReplace, tc.key) {
+				t.Fatalf("the move of %s does not replace the resource: %v", tc.key, replace.RequiresReplace)
+			}
+			none := tftypes.NewValue(p.schema.ValueType(), nil)
+			plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+				TypeName: p.name, PriorState: p.encode(none), ProposedNewState: p.encode(moved), Config: p.encode(moved),
+			})
+			if err != nil || len(plan.Diagnostics) != 0 {
+				t.Fatalf("plan of the new object: %v %v", err, plan.Diagnostics)
 			}
 
-			none := tftypes.NewValue(p.schema.ValueType(), nil)
 			resp, err := p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
 				TypeName: p.name, PriorState: p.encode(prior), PlannedState: p.encode(none), Config: p.encode(none), PlannedPrivate: plan.PlannedPrivate,
 			})
@@ -112,11 +136,46 @@ func TestReplaceDestroysTheOldObject(t *testing.T) {
 				t.Fatal("the destroy sent no request")
 			}
 			for _, write := range writes {
-				if strings.Contains(write, tc.new) || (strings.Contains(tc.key, "subdomain") && !strings.Contains(write, tc.old) && !strings.Contains(write, "/domain/1/")) {
+				if strings.Contains(write, tc.new) || strings.Contains(write, "/2/") || (strings.Contains(tc.key, "subdomain") && !strings.Contains(write, tc.old) && !strings.Contains(write, "/domain/1/")) {
 					t.Errorf("request %q, want the old %s %s", write, tc.key, tc.old)
 				}
 			}
 		})
+	}
+}
+
+// TestStoredValues pins that the stored values come from the prior state and that a resource
+// data without one falls back to d.Get.
+func TestStoredValues(t *testing.T) {
+	t.Parallel()
+
+	r := resourceMyrasecSSLCertificate()
+	state := &terraform.InstanceState{ID: "7", Attributes: map[string]string{"id": "7", "domain_name": "example.com", "subdomains.#": "1", "subdomains.0": "www.example.com"}}
+	state.RawState = cty.ObjectVal(map[string]cty.Value{"id": cty.StringVal("7"), "domain_name": cty.StringVal("example.com"), "subdomains": cty.SetVal([]cty.Value{cty.StringVal("www.example.com")})})
+	diff := &terraform.InstanceDiff{Destroy: true, Attributes: map[string]*terraform.ResourceAttrDiff{
+		"domain_name":        {NewExtra: "example.net"},
+		"subdomains.#":       {NewExtra: 1},
+		"subdomains.1234567": {New: "shop.example.net", NewExtra: "SHOP.example.net"},
+	}}
+	d, err := schema.InternalMap(r.SchemaMap()).Data(state, diff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := storedString(d, "domain_name"); got != "example.com" {
+		t.Errorf("storedString = %q, want example.com", got)
+	}
+	if got := storedStrings(d, "subdomains"); len(got) != 1 || got[0] != "www.example.com" {
+		t.Errorf("storedStrings = %v, want [www.example.com]", got)
+	}
+
+	plain := r.TestResourceData()
+	_ = plain.Set("domain_name", "example.org")
+	_ = plain.Set("subdomains", []any{"api.example.org"})
+	if got := storedString(plain, "domain_name"); got != "example.org" {
+		t.Errorf("storedString without a state = %q, want example.org", got)
+	}
+	if got := storedStrings(plain, "subdomains"); len(got) != 1 || got[0] != "api.example.org" {
+		t.Errorf("storedStrings without a state = %v, want [api.example.org]", got)
 	}
 }
 

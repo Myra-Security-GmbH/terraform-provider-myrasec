@@ -121,6 +121,25 @@ func storedString(d *schema.ResourceData, key string) string {
 	return value
 }
 
+// storedStrings is storedString for a set or a list of strings
+func storedStrings(d *schema.ResourceData, key string) []string {
+	state := d.GetRawState()
+	if !state.IsNull() && state.IsKnown() && state.Type().IsObjectType() && state.Type().HasAttribute(key) {
+		if value := state.GetAttr(key); value.IsKnown() && !value.IsNull() && (value.Type().IsSetType() || value.Type().IsListType()) {
+			values := []string{}
+			for it := value.ElementIterator(); it.Next(); {
+				_, element := it.Element()
+				if element.IsKnown() && !element.IsNull() && element.Type() == cty.String {
+					values = append(values, element.AsString())
+				}
+			}
+			return values
+		}
+	}
+
+	return setToStrings(d.Get(key))
+}
+
 // findSubdomainNameAndDomainID returns the subdomain name of the configuration and the ID of
 // its domain
 func findSubdomainNameAndDomainID(d *schema.ResourceData, meta any) (domainID int, subDomainName string, diags diag.Diagnostics) {
