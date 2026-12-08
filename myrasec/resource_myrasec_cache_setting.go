@@ -81,8 +81,8 @@ func resourceMyrasecCacheSetting() *schema.Resource {
 			"sort": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Default:     0,
-				Description: "The order in which the cache rules take action as long as the cache sorting is activated.",
+				Computed:    true,
+				Description: "The order in which the cache rules take action as long as the cache sorting is activated. Without it a new cache setting is placed behind the existing ones of the subdomain.",
 			},
 			"enabled": {
 				Type:        schema.TypeBool,
@@ -108,12 +108,18 @@ func resourceMyrasecCacheSetting() *schema.Resource {
 				Description: "Stores domain ID of the subdomain.",
 			},
 		},
+		// A create and an update wait for the other writes to their sort context, see
+		// lockSortContext. The timeout covers that wait and the reads the write needs. A
+		// write that is sent is finished.
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(5 * time.Minute),
+			Update: schema.DefaultTimeout(5 * time.Minute),
 		},
 	}
 }
+
+func idOfCacheSetting(setting myrasec.CacheSetting) int   { return setting.ID }
+func sortOfCacheSetting(setting myrasec.CacheSetting) int { return setting.Sort }
 
 // resourceMyrasecCacheSettingCreate ...
 func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -136,7 +142,29 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 		return diags
 	}
 
-	resp, err := client.CreateCacheSetting(setting, domainID, subDomainName)
+	// The lock is held from the read of the siblings to the answer to the create, see
+	// lockSortContext. The create itself is not tied to the context. Its timeout also covers
+	// the wait for the lock. A request the client gives up can still be stored by the API,
+	// which would leave an object that is in no state. The request timeout of the client
+	// bounds it.
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("cache_setting", domainID, subDomainName), "cache setting")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	if !sortConfigured(d) {
+		sort, err := sortBehindSiblings(map[string]string{}, idOfCacheSetting, sortOfCacheSetting, 0, func(params map[string]string) ([]myrasec.CacheSetting, error) {
+			return client.ListCacheSettingsContext(ctx, domainID, subDomainName, params)
+		})
+		if err != nil {
+			return sortPlacementError(ctx, "cache setting", err)
+		}
+		setting.Sort = sort
+	}
+	resp, err := client.CreateCacheSettingContext(context.WithoutCancel(ctx), setting, domainID, subDomainName)
+	unlock()
+
 	if err == nil {
 		if resp.ID <= 0 {
 			return diag.Errorf("API returned a cache setting without a positive ID")
@@ -242,7 +270,31 @@ func resourceMyrasecCacheSettingUpdate(ctx context.Context, d *schema.ResourceDa
 		return diags
 	}
 
-	setting, err = client.UpdateCacheSetting(setting, domainID, subDomainName)
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("cache_setting", domainID, subDomainName), "cache setting")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	// Without a configured sort the update sends the value the API holds now. The one of the
+	// state can be older: the API moves a cache setting when another one asks for its value.
+	if !sortConfigured(d) {
+		current, err := findInPages(map[string]string{"sort": sortedByID}, idOfCacheSetting, func(params map[string]string) ([]myrasec.CacheSetting, error) {
+			return client.ListCacheSettingsContext(ctx, domainID, subDomainName, params)
+		}, func(row myrasec.CacheSetting) bool { return row.ID == settingID })
+		// A list the API answers with "does not exist" holds no cache setting: the subdomain
+		// or its domain is gone and the cache setting with it.
+		if isNotFoundError(err) || (err == nil && current == nil) {
+			return diag.Errorf("cache setting %d no longer exists, run terraform plan again", settingID)
+		}
+		if err != nil {
+			return sortReadError(ctx, "cache setting", settingID, err)
+		}
+		setting.Sort = current.Sort
+	}
+
+	// Like the create the update is not tied to the context, see there.
+	setting, err = client.UpdateCacheSettingContext(context.WithoutCancel(ctx), setting, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

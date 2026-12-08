@@ -94,8 +94,8 @@ func resourceMyrasecRedirect() *schema.Resource {
 			"sort": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Default:     0,
-				Description: "The ascending order for the redirect rules.",
+				Computed:    true,
+				Description: "The ascending order for the redirect rules. Without it a new redirect is placed behind the existing ones of the subdomain.",
 			},
 			"expert_mode": {
 				Type:        schema.TypeBool,
@@ -109,9 +109,12 @@ func resourceMyrasecRedirect() *schema.Resource {
 				Description: "Stores domain Id for subdomain.",
 			},
 		},
+		// A create and an update wait for the other writes to their sort context, see
+		// lockSortContext. The timeout covers that wait and the reads the write needs. A
+		// write that is sent is finished.
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(5 * time.Minute),
+			Update: schema.DefaultTimeout(5 * time.Minute),
 		},
 	}
 }
@@ -131,6 +134,9 @@ func sameRedirectSubdomain(a, b string) bool {
 
 	return strings.EqualFold(a, b)
 }
+
+func idOfRedirect(redirect myrasec.Redirect) int   { return redirect.ID }
+func sortOfRedirect(redirect myrasec.Redirect) int { return redirect.Sort }
 
 // resourceMyrasecRedirectCreate ...
 func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -153,7 +159,29 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
-	resp, err := client.CreateRedirect(redirect, domainID, subDomainName)
+	// The lock is held from the read of the siblings to the answer to the create, see
+	// lockSortContext. The create itself is not tied to the context. Its timeout also covers
+	// the wait for the lock. A request the client gives up can still be stored by the API,
+	// which would leave an object that is in no state. The request timeout of the client
+	// bounds it.
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("redirect", domainID, subDomainName), "redirect")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	if !sortConfigured(d) {
+		sort, err := sortBehindSiblings(map[string]string{}, idOfRedirect, sortOfRedirect, 0, func(params map[string]string) ([]myrasec.Redirect, error) {
+			return client.ListRedirectsContext(ctx, domainID, subDomainName, params)
+		})
+		if err != nil {
+			return sortPlacementError(ctx, "redirect", err)
+		}
+		redirect.Sort = sort
+	}
+	resp, err := client.CreateRedirectContext(context.WithoutCancel(ctx), redirect, domainID, subDomainName)
+	unlock()
+
 	if err == nil {
 		if resp.ID <= 0 {
 			return diag.Errorf("API returned a redirect without a positive ID")
@@ -266,7 +294,27 @@ func resourceMyrasecRedirectUpdate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
-	redirect, err = client.UpdateRedirect(redirect, domainID, subDomainName)
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("redirect", domainID, subDomainName), "redirect")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	// Without a configured sort the update sends the value the API holds now. The one of the
+	// state can be older: the API moves a redirect when another one asks for its value.
+	if !sortConfigured(d) {
+		current, err := client.GetRedirectContext(ctx, domainID, subDomainName, redirectID)
+		if isNotFoundError(err) {
+			return diag.Errorf("redirect %d no longer exists, run terraform plan again", redirectID)
+		}
+		if err != nil {
+			return sortReadError(ctx, "redirect", redirectID, err)
+		}
+		redirect.Sort = current.Sort
+	}
+
+	// Like the create the update is not tied to the context, see there.
+	redirect, err = client.UpdateRedirectContext(context.WithoutCancel(ctx), redirect, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

@@ -13,6 +13,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 // TestCreateFallback covers the create of the resources that look for an equal object after a
@@ -45,7 +46,9 @@ func TestCreateFallback(t *testing.T) {
 		resource func() *schema.Resource
 		// path is the route of the create and of the list
 		path string
-		// config is the configuration of the resource
+		// config is the configuration of the resource. The cache setting and the redirect get
+		// a sort: without a configured one they read their siblings before the create, see
+		// lifecycleSortCases.
 		config map[string]any
 		// equal is the object on the server that equals the configuration. Every one of
 		// others differs from it in one of the compared attributes and must not be taken over.
@@ -58,7 +61,7 @@ func TestCreateFallback(t *testing.T) {
 			name:     "myrasec_cache_setting",
 			resource: resourceMyrasecCacheSetting,
 			path:     "/domain/1/www.example.com/cache-settings",
-			config:   map[string]any{"subdomain_name": "www.example.com", "domain_id": 1, "type": "exact", "path": "/index.html", "ttl": 60, "not_found_ttl": 10},
+			config:   map[string]any{"subdomain_name": "www.example.com", "domain_id": 1, "type": "exact", "path": "/index.html", "ttl": 60, "not_found_ttl": 10, "sort": 5},
 			equal:    cacheSetting(7, "exact", "/index.html"),
 			others:   []map[string]any{cacheSetting(8, "prefix", "/index.html"), cacheSetting(9, "exact", "/index.html.gz")},
 			summary:  "Error creating cache setting",
@@ -78,7 +81,7 @@ func TestCreateFallback(t *testing.T) {
 			path:     "/domain/1/redirects/www.example.com",
 			config: map[string]any{
 				"subdomain_name": "www.example.com", "domain_id": 1, "type": "permanent", "matching_type": "exact",
-				"source": "/old", "destination": "/new",
+				"source": "/old", "destination": "/new", "sort": 5,
 			},
 			equal:   redirect(7, "/old", "/new"),
 			others:  []map[string]any{redirect(8, "/old", "/newer"), redirect(9, "/older", "/new")},
@@ -143,6 +146,13 @@ func TestCreateFallback(t *testing.T) {
 
 			r := res.resource()
 			d = r.TestResourceData()
+			// The create tells a configured sort from none by the configuration as it is
+			// written. The ID of the domain is no part of it, the state knows it from a read.
+			if _, sorted := res.config["sort"]; sorted {
+				written := maps.Clone(res.config)
+				delete(written, "domain_id")
+				d = r.Data(&terraform.InstanceState{RawConfig: lifecycleRawConfig(t, r, written)})
+			}
 			for k, v := range res.config {
 				if err := d.Set(k, v); err != nil {
 					t.Fatal(err)

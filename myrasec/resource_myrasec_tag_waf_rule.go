@@ -93,8 +93,8 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 			"sort": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Default:     1,
-				Description: "The order in which the rules take action.",
+				Computed:    true,
+				Description: "The order in which the rules take action. Without it a new rule is placed behind the existing ones of the tag.",
 			},
 			"sync": {
 				Type:        schema.TypeBool,
@@ -206,12 +206,18 @@ func resourceMyrasecTagWAFRule() *schema.Resource {
 			}
 			return nil
 		},
+		// A create and an update wait for the other writes to their sort context, see
+		// lockSortContext. The timeout covers that wait and the reads the write needs. A
+		// write that is sent is finished.
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(5 * time.Minute),
+			Update: schema.DefaultTimeout(5 * time.Minute),
 		},
 	}
 }
+
+func idOfTagWAFRule(rule myrasec.TagWAFRule) int   { return rule.ID }
+func sortOfTagWAFRule(rule myrasec.TagWAFRule) int { return rule.Sort }
 
 // resourceMyrasecTagWAFRuleCreate ...
 func resourceMyrasecTagWAFRuleCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -244,7 +250,29 @@ func resourceMyrasecTagWAFRuleCreate(ctx context.Context, d *schema.ResourceData
 	// NOTE: This is a temporary "fix"
 	time.Sleep(200 * time.Millisecond)
 
-	resp, err := client.CreateTagWAFRule(rule, tag.ID)
+	// The lock is held from the read of the siblings to the answer to the create, see
+	// lockSortContext. The create itself is not tied to the context. Its timeout also covers
+	// the wait for the lock. A request the client gives up can still be stored by the API,
+	// which would leave an object that is in no state. The request timeout of the client
+	// bounds it.
+	unlock, waited := lockSortContext(ctx, tagSortContext("tag_waf_rule", tag.ID), "tag WAF rule")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	if !sortConfigured(d) {
+		sort, err := sortBehindSiblings(map[string]string{}, idOfTagWAFRule, sortOfTagWAFRule, 1, func(params map[string]string) ([]myrasec.TagWAFRule, error) {
+			return client.ListTagWAFRulesContext(ctx, tag.ID, params)
+		})
+		if err != nil {
+			return sortPlacementError(ctx, "tag WAF rule", err)
+		}
+		rule.Sort = sort
+	}
+	resp, err := client.CreateTagWAFRuleContext(context.WithoutCancel(ctx), rule, tag.ID)
+	unlock()
+
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -341,7 +369,27 @@ func resourceMyrasecTagWAFRuleUpdate(ctx context.Context, d *schema.ResourceData
 	// NOTE: This is a temporary "fix"
 	time.Sleep(200 * time.Millisecond)
 
-	rule, err = client.UpdateTagWAFRule(rule)
+	unlock, waited := lockSortContext(ctx, tagSortContext("tag_waf_rule", rule.TagId), "tag WAF rule")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	// Without a configured sort the update sends the value the API holds now. The one of the
+	// state can be older: the API moves a rule when another one asks for its value.
+	if !sortConfigured(d) {
+		current, err := client.GetTagWAFRuleContext(ctx, rule.TagId, ruleID)
+		if isNotFoundError(err) {
+			return diag.Errorf("tag WAF rule %d no longer exists, run terraform plan again", ruleID)
+		}
+		if err != nil {
+			return sortReadError(ctx, "tag WAF rule", ruleID, err)
+		}
+		rule.Sort = current.Sort
+	}
+
+	// Like the create the update is not tied to the context, see there.
+	rule, err = client.UpdateTagWAFRuleContext(context.WithoutCancel(ctx), rule)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

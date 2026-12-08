@@ -26,7 +26,19 @@ resource "myrasec_tag_waf_rule" "tag_waf" {
 }
 ```
 
-**NOTE** The `sort` parameter has to be different for every WAF rule belonging to a specific subdomain - two of the WAF rules cannot share the same sort value.
+**NOTE** The API keeps `sort` unique among the WAF rules of one tag. A write that asks for a value another WAF rule has moves that one and every one above it up by one (nothing moves at 2147483647). Leave `sort` out or give every WAF rule of the tag its own value.
+
+A WAF rule without `sort` is created behind the highest value in use, so it takes effect after all existing WAF rules of the tag. It then follows the value the API gives it and moves no other WAF rule. Configure `sort` for a rule that has to win over existing ones, for example to allow or to block a request.
+
+A configured value can land on a WAF rule without `sort` that holds it at that moment, for example when both are created in one apply. The API then moves that WAF rule and every one above it, configured ones included. The next apply sets the configured ones back, which can move others again: it may take more than one apply. Two equal configured values never settle.
+
+Limits:
+
+* New WAF rules without `sort` are placed one after the other within one provider configuration only. An alias, a parallel run or a change in the dashboard can take the same value.
+* The create of a WAF rule without `sort` fails when the highest value in use is 2147483646 or more.
+* An API key or token that sees only some of the WAF rules of a tag cannot place a new one reliably, because the API orders all of them.
+* A configured `sort` that Terraform is told to ignore (`ignore_changes`) is sent with the value of the state.
+* Changed in version 1.88.0: earlier versions created a WAF rule without `sort` with the value `1`, which put it in front of the others. They also reset `sort` to `1` when it was removed from the configuration. Now a new WAF rule comes last and an existing one keeps the value it has.
 
 ## Import example
 Importing an existing tag WAF rule requires the tag ID and the ID of the WAF rule you want to import.
@@ -48,7 +60,7 @@ The following arguments are supported:
 * `description` (Optional) Your notes on this rule. Default `""`.
 * `log_identifier` (Optional) A comment to identify the matching rule in the access log. Default `""`.
 * `expire_date` (Optional) Expire date schedules the deactivation of the WAF rule. If none is set, the rule will be active until manual deactivation. The value is an RFC3339 date (`2027-01-01T12:00:00+01:00`), the offset may also be written without the colon as the API returns it (`2027-01-01T12:00:00+0100`). It is compared as a point in time, so the same instant written with another time zone offset causes no diff. A fraction of a second is dropped. An unset date is read back as an empty string.
-* `sort` (Optional) The order in which the rules take action. Default `1`.
+* `sort` (Optional) The order in which the rules take action. Without it a new rule is placed behind the existing ones of the tag and takes over the value the API holds for it from then on. A rule that is replaced is placed behind the others again. See the note above.
 * `sync` (Optional) Whether the rule is synchronized to the edge nodes. Default `false`.
 * `template` (Optional) Whether the rule is a template that is not applied to traffic. Not sent to the API for tag WAF rules. Default `false`.
 * `process_next` (Optional) After a rule has been applied, the rule chain will be executed as determined. Default `false`.
@@ -178,3 +190,7 @@ type = "set_http_status"
 custom_key = "301|302|404"
 value = "SOME VALUE"
 ```
+
+## Timeouts
+
+The `create` and `update` operations default to 5 minutes. The limit covers the wait for other writes of this provider configuration to the WAF rules of the same tag and the read of their `sort` values. A write that was sent is finished. Override the limits with a `timeouts` block when needed for larger configurations or slower API responses.

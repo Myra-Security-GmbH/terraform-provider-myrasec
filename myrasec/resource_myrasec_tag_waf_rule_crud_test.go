@@ -2,6 +2,7 @@ package myrasec
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -157,8 +159,9 @@ func TestTagWAFRuleCreate(t *testing.T) {
 			state:  tagWAFRuleState(nil, nil),
 		},
 		{
+			// The sort has no default, a rule without one is placed behind the others.
 			name:   "sends the defaults for the attributes the configuration leaves out",
-			config: map[string]any{"tag_id": 3, "name": "log all", "direction": "in", "actions": []any{map[string]any{"type": "log"}}},
+			config: map[string]any{"tag_id": 3, "name": "log all", "direction": "in", "sort": 1, "actions": []any{map[string]any{"type": "log"}}},
 			body: map[string]any{
 				"tagId": 3, "name": "log all", "description": "", "logIdentifier": "", "direction": "in",
 				"sort": 1, "sync": false, "processNext": false, "enabled": true,
@@ -234,7 +237,7 @@ func TestTagWAFRuleCreate(t *testing.T) {
 				tagWAFRuleList:   lifecycleData(other, tc.answer),
 			}))
 
-			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, nil, tc.config)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, nil, tc.config)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -273,7 +276,7 @@ func TestTagWAFRuleCreate(t *testing.T) {
 			t.Parallel()
 			_, client := lifecycleClient(t, tagWAFRuleAnswers(map[string]lifecycleAnswer{tagWAFRuleCreate: lifecycleRefusal(tc.status, tc.message)}))
 
-			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
 			lifecycleWantError(t, diags, "Error creating WAF rule", wantErrorDetail(tc.status, tc.message))
 			if state != nil {
 				t.Errorf("state = %v after a refused create, want none", state)
@@ -285,7 +288,7 @@ func TestTagWAFRuleCreate(t *testing.T) {
 		t.Parallel()
 		_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagWAFRuleTag: lifecycleRefusal(http.StatusForbidden, "read denied")})
 
-		state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
 		lifecycleWantError(t, diags, "Error fetching tag for given ID", "read denied")
 		if state != nil {
 			t.Errorf("state = %v, want none", state)
@@ -301,7 +304,7 @@ func TestTagWAFRuleCreate(t *testing.T) {
 			tagWAFRuleList:   lifecycleRefusal(http.StatusInternalServerError, "server error"),
 		}))
 
-		state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
 		lifecycleWantError(t, diags, "Error loading tag WAF rules", "server error")
 		if state == nil || state.ID != "7" {
 			t.Errorf("state = %v, want the rule 7", state)
@@ -314,7 +317,7 @@ func TestTagWAFRuleCreate(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, tagWAFRuleAnswers(map[string]lifecycleAnswer{tagWAFRuleCreate: lifecycleData(tagWAFRuleJSON(map[string]any{"id": id}))}))
 
-			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
 			lifecycleWantError(t, diags, "API returned a WAF rule without a positive ID", "")
 			if state != nil {
 				t.Errorf("state = %v, want none", state)
@@ -339,7 +342,7 @@ func TestTagWAFRuleCreate(t *testing.T) {
 			answers[tagWAFRuleCreate] = lifecycleData(tagWAFRuleJSON(nil))
 			_, client := lifecycleClient(t, tagWAFRuleAnswers(answers))
 
-			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, nil, tagWAFRuleConfig(nil))
 			lifecycleWantError(t, diags, "created tag WAF rule 7 could not be found during read-back", "")
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v, want the rule 7 kept for the next run", state)
@@ -509,24 +512,26 @@ func TestTagWAFRuleUpdate(t *testing.T) {
 			}),
 		},
 		{
+			// The sort has no default. Without a configured one the update reads the value the
+			// API holds first, see lifecycleSortCases.
 			name:   "sends the defaults for the attributes the configuration leaves out",
 			prior:  map[string]string{"expire_date": "", "process_next": "true", "enabled": "false"},
-			config: map[string]any{"tag_id": 3, "name": "block admin", "direction": "in", "actions": []any{map[string]any{"type": "block"}}},
+			config: map[string]any{"tag_id": 3, "name": "block admin", "direction": "in", "sort": 3, "actions": []any{map[string]any{"type": "block"}}},
 			body: map[string]any{
 				"id": 7, "modified": "2026-10-02T11:30:00+0200", "tagId": 3,
 				"name": "block admin", "description": "", "logIdentifier": "",
-				"sort": 1, "sync": false, "processNext": false, "enabled": true,
+				"sort": 3, "sync": false, "processNext": false, "enabled": true,
 				"conditions": []any{}, "actions": []any{map[string]any{"type": "block"}},
 			},
 			answer: map[string]any{
 				"id": 7, "uuid": "0b5a3c1e-6d2f-4a8b-9c7d-1e2f3a4b5c6d", "ruleType": "tag", "template": false, "tagId": 3,
 				"name": "block admin", "description": "", "logIdentifier": "", "direction": "in",
-				"sort": 1, "sync": false, "processNext": false, "enabled": true,
+				"sort": 3, "sync": false, "processNext": false, "enabled": true,
 				"created": "2026-10-01T10:00:00+0200", "modified": "2026-10-03T09:00:00+0200",
 				"conditions": []any{}, "actions": []any{map[string]any{"name": "Block", "type": "block", "availablePhases": 1}},
 			},
 			state: tagWAFRuleState(map[string]string{
-				"description": "", "log_identifier": "", "sort": "1", "sync": "false", "expire_date": "",
+				"description": "", "log_identifier": "", "sync": "false", "expire_date": "",
 				"modified": "2026-10-03T09:00:00+02:00",
 			}, map[string][]map[string]string{"actions": {{"available_phases": "1", "name": "Block", "type": "block", "custom_key": "", "value": ""}}}),
 		},
@@ -535,7 +540,7 @@ func TestTagWAFRuleUpdate(t *testing.T) {
 			t.Parallel()
 			api, client := lifecycleClient(t, stored("2026-10-02T11:30:00+0200", tc.answer))
 
-			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(tc.prior, nil), tc.config)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(tc.prior, nil), tc.config)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -562,7 +567,7 @@ func TestTagWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, stored("2026-10-02T12:00:00+0200", tagWAFRuleJSON(nil)))
 
-		state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(nil, nil), renamed)
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(nil, nil), renamed)
 		lifecycleWantError(t, diags, "Error updating WAF rule", staleMessage)
 		if modified := api.last(tagWAFRuleWrite).body["modified"]; modified != "2026-10-02T11:30:00+0200" {
 			t.Errorf("update body: modified = %v, want the one of the state", modified)
@@ -582,7 +587,7 @@ func TestTagWAFRuleUpdate(t *testing.T) {
 			t.Parallel()
 			_, client := lifecycleClient(t, map[string]lifecycleAnswer{tagWAFRuleWrite: lifecycleRefusal(tc.status, tc.message)})
 
-			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(nil, nil), renamed)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(nil, nil), renamed)
 			lifecycleWantError(t, diags, "Error updating WAF rule", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused update, want the rule 7", state)
@@ -594,7 +599,7 @@ func TestTagWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(map[string]string{"modified": "yesterday"}, nil), renamed)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(map[string]string{"modified": "yesterday"}, nil), renamed)
 		lifecycleWantError(t, diags, "Error building WAF rule", "yesterday")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -605,7 +610,7 @@ func TestTagWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(map[string]string{"id": "seven"}, nil), renamed)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(map[string]string{"id": "seven"}, nil), renamed)
 		lifecycleWantError(t, diags, "Error parsing WAF rule ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -691,7 +696,7 @@ func TestTagWAFRuleDelete(t *testing.T) {
 
 			prior := tagWAFRuleState(tc.state, nil)
 			delete(prior.Attributes, tc.without)
-			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, prior, nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, prior, nil)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -715,7 +720,7 @@ func TestTagWAFRuleDelete(t *testing.T) {
 				tagWAFRuleList:   lifecycleData(),
 			}))
 
-			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(nil, nil), nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(nil, nil), nil)
 			if len(diags) != 0 || state != nil {
 				t.Fatalf("the destroy of a missing rule failed: state=%v diags=%v", state, diags)
 			}
@@ -735,7 +740,7 @@ func TestTagWAFRuleDelete(t *testing.T) {
 				tagWAFRuleList:   lifecycleData(tagWAFRuleJSON(nil)),
 			}))
 
-			state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(nil, nil), nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(nil, nil), nil)
 			lifecycleWantError(t, diags, "Error deleting WAF rule", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused delete, want the rule 7", state)
@@ -750,7 +755,7 @@ func TestTagWAFRuleDelete(t *testing.T) {
 		t.Parallel()
 		api, client := lifecycleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(map[string]string{"id": "seven"}, nil), nil)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, tagWAFRuleState(map[string]string{"id": "seven"}, nil), nil)
 		lifecycleWantError(t, diags, "Error parsing WAF rule ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -764,7 +769,7 @@ func TestTagWAFRuleDelete(t *testing.T) {
 
 		prior := tagWAFRuleState(nil, nil)
 		delete(prior.Attributes, "tag_id")
-		state, diags := lifecycleApply(t, resourceMyrasecTagWAFRule(), client, prior, nil)
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecTagWAFRule(), client, prior, nil)
 		lifecycleWantError(t, diags, "Error parsing resource information", "[tag_id] is not set")
 		if state == nil || state.ID != "7" {
 			t.Errorf("state = %v, want the rule 7", state)
@@ -913,4 +918,45 @@ func TestTagWAFRulePlanValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTagWAFRuleSort pins the sort of a rule among the rules of its tag, see
+// lifecycleSortCases. The client always sends the sort of a rule, the API refuses a rule
+// without one. The API answers every rule with the conditions and the actions of
+// tagWAFRuleJSON, which are the ones of the configuration.
+func TestTagWAFRuleSort(t *testing.T) {
+	t.Parallel()
+
+	lifecycleSortCases(t, func(tag int) lifecycleSortFixture {
+		path := fmt.Sprintf("/tag/%d/waf-rules", tag)
+		return lifecycleSortFixture{
+			resource: "myrasec_tag_waf_rule", what: "tag WAF rule", first: 1, absent: -1,
+			list: "GET " + path, create: "POST " + path, item: path + "/%d", removal: path + "/%d", current: path + "/%d",
+			context:   tagSortContext("tag_waf_rule", tag),
+			readsBack: true,
+			client: func(t *testing.T, answers map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API) {
+				answers[fmt.Sprintf("GET /tags/%d", tag)] = lifecycleData(map[string]any{
+					"id": tag, "name": "edge", "type": "WAF", "sort": 10, "global": false, "assignments": []any{},
+					"created": "2026-09-01T00:00:00+0200", "modified": "2026-09-01T00:00:00+0200",
+				})
+				return lifecycleClient(t, answers)
+			},
+			config: func(n int) map[string]any {
+				config := tagWAFRuleConfig(map[string]any{"tag_id": tag, "name": fmt.Sprintf("rule %d", n)})
+				delete(config, "sort")
+				return config
+			},
+			stored: func(id int, body map[string]any) map[string]any {
+				rule := tagWAFRuleJSON(map[string]any{"tagId": tag, "name": fmt.Sprintf("other %d", id)})
+				for _, name := range []string{"name", "description", "logIdentifier", "direction", "sync", "processNext", "enabled"} {
+					if value, sent := body[name]; sent {
+						rule[name] = value
+					}
+				}
+				delete(rule, "sort")
+				return rule
+			},
+			change: "description", value: "changed",
+		}
+	})
 }

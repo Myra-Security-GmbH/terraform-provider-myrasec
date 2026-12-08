@@ -144,8 +144,8 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			"sort": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Default:     1,
-				Description: "The order in which the rules take action.",
+				Computed:    true,
+				Description: "The order in which the rules take action. Without it a new rule is placed behind the existing ones of the subdomain.",
 			},
 			"sync": {
 				Type:        schema.TypeBool,
@@ -253,9 +253,12 @@ func resourceMyrasecWAFRule() *schema.Resource {
 			}
 			return refuseMoveWithoutConditions(rd)
 		},
+		// A create and an update wait for the other writes to their sort context, see
+		// lockSortContext. The timeout covers that wait and the reads the write needs. A
+		// write that is sent is finished.
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(5 * time.Minute),
+			Update: schema.DefaultTimeout(5 * time.Minute),
 		},
 	}
 }
@@ -436,6 +439,9 @@ func suppressStoredConditionForm(k, oldValue, newValue string, d *schema.Resourc
 	return false
 }
 
+func idOfWAFRule(rule myrasec.WAFRule) int   { return rule.ID }
+func sortOfWAFRule(rule myrasec.WAFRule) int { return rule.Sort }
+
 // resourceMyrasecWAFRuleCreate ...
 func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
@@ -457,7 +463,33 @@ func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, m
 		return diags
 	}
 
-	resp, err := client.CreateWAFRule(rule, domainID, subDomainName)
+	// The lock is held from the read of the siblings to the answer to the create, see
+	// lockSortContext. The create itself is not tied to the context. Its timeout also covers
+	// the wait for the lock. A request the client gives up can still be stored by the API,
+	// which would leave an object that is in no state. The request timeout of the client
+	// bounds it.
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("waf_rule", domainID, subDomainName), "WAF rule")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	if !sortConfigured(d) {
+		// The rules are listed on the route of the domain. With subDomain the API lists the
+		// rules of that subdomain and no others, which are the siblings. Without a parameter
+		// it lists the rules of the general level of the domain only.
+		params := map[string]string{"subDomain": myrasec.EnsureTrailingDot(subDomainName)}
+		sort, err := sortBehindSiblings(params, idOfWAFRule, sortOfWAFRule, 1, func(params map[string]string) ([]myrasec.WAFRule, error) {
+			return client.ListWAFRulesContext(ctx, domainID, params)
+		})
+		if err != nil {
+			return sortPlacementError(ctx, "WAF rule", err)
+		}
+		rule.Sort = sort
+	}
+	resp, err := client.CreateWAFRuleContext(context.WithoutCancel(ctx), rule, domainID, subDomainName)
+	unlock()
+
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -550,7 +582,27 @@ func resourceMyrasecWAFRuleUpdate(ctx context.Context, d *schema.ResourceData, m
 		return diags
 	}
 
-	rule, err = client.UpdateWAFRule(rule, domainID, subDomainName)
+	unlock, waited := lockSortContext(ctx, subdomainSortContext("waf_rule", domainID, subDomainName), "WAF rule")
+	if waited != nil {
+		return waited
+	}
+	defer unlock()
+
+	// Without a configured sort the update sends the value the API holds now. The one of the
+	// state can be older: the API moves a rule when another one asks for its value.
+	if !sortConfigured(d) {
+		current, err := client.FetchWAFRuleContext(ctx, ruleID, nil)
+		if isNotFoundError(err) {
+			return diag.Errorf("WAF rule %d no longer exists, run terraform plan again", ruleID)
+		}
+		if err != nil {
+			return sortReadError(ctx, "WAF rule", ruleID, err)
+		}
+		rule.Sort = current.Sort
+	}
+
+	// Like the create the update is not tied to the context, see there.
+	rule, err = client.UpdateWAFRuleContext(context.WithoutCancel(ctx), rule, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

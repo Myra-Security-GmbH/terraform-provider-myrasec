@@ -372,8 +372,9 @@ func TestWAFRuleCreate(t *testing.T) {
 			state:  wafRuleState(nil, nil),
 		},
 		{
+			// The sort has no default, a rule without one is placed behind the others.
 			name:   "sends the defaults for the attributes the configuration leaves out",
-			config: map[string]any{"subdomain_name": wafRuleSubdomain, "name": "log all", "direction": "in", "actions": []any{map[string]any{"type": "log"}}},
+			config: map[string]any{"subdomain_name": wafRuleSubdomain, "name": "log all", "direction": "in", "sort": 1, "actions": []any{map[string]any{"type": "log"}}},
 			body: map[string]any{
 				"name": "log all", "description": "", "logIdentifier": "", "direction": "in",
 				"sort": 1, "sync": false, "processNext": false, "enabled": true,
@@ -450,7 +451,7 @@ func TestWAFRuleCreate(t *testing.T) {
 				wafRuleList:   lifecycleData(other, tc.answer),
 			}))
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, tc.config)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, nil, tc.config)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -487,7 +488,7 @@ func TestWAFRuleCreate(t *testing.T) {
 		answer := wafRuleJSON(map[string]any{"subDomainName": "ALL-1."})
 		api, client := wafRuleClient(t, map[string]lifecycleAnswer{create: lifecycleData(answer), wafRuleList: lifecycleData(answer)})
 
-		state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
 		if len(diags) != 0 {
 			t.Fatalf("diagnostics = %v, want none", diags)
 		}
@@ -508,7 +509,7 @@ func TestWAFRuleCreate(t *testing.T) {
 			t.Parallel()
 			_, client := wafRuleClient(t, wafRuleDomainLookup(map[string]lifecycleAnswer{wafRuleCreate: lifecycleRefusal(tc.status, tc.message)}))
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(nil))
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(nil))
 			lifecycleWantError(t, diags, "Error creating WAF rule", wantErrorDetail(tc.status, tc.message))
 			if state != nil {
 				t.Errorf("state = %v after a refused create, want none", state)
@@ -520,7 +521,7 @@ func TestWAFRuleCreate(t *testing.T) {
 		t.Parallel()
 		_, client := wafRuleClient(t, map[string]lifecycleAnswer{"GET /subdomains": lifecycleRefusal(http.StatusForbidden, "list denied")})
 
-		state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(nil))
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(nil))
 		lifecycleWantError(t, diags, "Error fetching domain for given subdomain name", "list denied")
 		if state != nil {
 			t.Errorf("state = %v, want none", state)
@@ -536,7 +537,7 @@ func TestWAFRuleCreate(t *testing.T) {
 			wafRuleList:                      lifecycleRefusal(http.StatusInternalServerError, "server error"),
 		})
 
-		state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
 		lifecycleWantError(t, diags, "Error loading WAF rules", "server error")
 		if state == nil || state.ID != "7" {
 			t.Errorf("state = %v, want the rule 7", state)
@@ -550,7 +551,7 @@ func TestWAFRuleCreate(t *testing.T) {
 			answer := wafRuleJSON(map[string]any{"subDomainName": "ALL-1.", "id": id})
 			api, client := wafRuleClient(t, map[string]lifecycleAnswer{"POST /domain/1/ALL-1/waf-rules": lifecycleData(answer)})
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
 			lifecycleWantError(t, diags, "API returned a WAF rule without a positive ID", "")
 			if state != nil {
 				t.Errorf("state = %v, want none", state)
@@ -572,7 +573,7 @@ func TestWAFRuleCreate(t *testing.T) {
 				wafRuleList:                      listed,
 			})
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, nil, wafRuleConfig(map[string]any{"subdomain_name": "ALL-1"}))
 			lifecycleWantError(t, diags, "created WAF rule 7 could not be found during read-back", "")
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v, want the rule 7 kept for the next run", state)
@@ -968,14 +969,15 @@ func TestWAFRuleUpdate(t *testing.T) {
 		{
 			// A configuration without a conditions block keeps the conditions of the rule: the
 			// update sends the ones of the state. The API builds them anew and gives them new
-			// IDs.
+			// IDs. The sort has no default. Without a configured one the update reads the value
+			// the API holds first, see lifecycleSortCases.
 			name:   "sends the defaults for the attributes the configuration leaves out",
 			prior:  map[string]string{"expire_date": "", "process_next": "true", "enabled": "false"},
-			config: map[string]any{"subdomain_name": wafRuleSubdomain, "name": "block admin", "direction": "in", "actions": []any{map[string]any{"type": "block"}}},
+			config: map[string]any{"subdomain_name": wafRuleSubdomain, "name": "block admin", "direction": "in", "sort": 3, "actions": []any{map[string]any{"type": "block"}}},
 			body: map[string]any{
 				"id": 7, "modified": "2026-10-02T11:30:00+0200",
 				"name": "block admin", "description": "", "logIdentifier": "",
-				"sort": 1, "sync": false, "processNext": false, "enabled": true,
+				"sort": 3, "sync": false, "processNext": false, "enabled": true,
 				"conditions": []any{
 					map[string]any{"name": "url", "matchingType": "PREFIX", "value": "/admin"},
 					map[string]any{"name": "custom_header", "matchingType": "EXACT", "key": "X-Token", "value": "placeholder"},
@@ -986,7 +988,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 				"id": 7, "uuid": "0b5a3c1e-6d2f-4a8b-9c7d-1e2f3a4b5c6d", "ruleType": "domain", "template": false,
 				"subDomainName": wafRuleSubdomain + ".", "vhostId": 42,
 				"name": "block admin", "description": "", "logIdentifier": "", "direction": "in",
-				"sort": 1, "sync": false, "processNext": false, "enabled": true,
+				"sort": 3, "sync": false, "processNext": false, "enabled": true,
 				"created": "2026-10-01T10:00:00+0200", "modified": "2026-10-03T09:00:00+0200",
 				"conditions": []any{
 					map[string]any{"id": 73, "name": "url", "matchingType": "PREFIX", "value": "/admin", "alias": "Url", "category": "URL", "availablePhases": 1},
@@ -995,7 +997,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 				"actions": []any{map[string]any{"name": "Block", "type": "block", "availablePhases": 1}},
 			},
 			state: wafRuleState(map[string]string{
-				"description": "", "log_identifier": "", "sort": "1", "sync": "false", "expire_date": "",
+				"description": "", "log_identifier": "", "sync": "false", "expire_date": "",
 				"modified": "2026-10-03T09:00:00+02:00",
 			}, map[string][]map[string]string{
 				"conditions": {
@@ -1010,7 +1012,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 			t.Parallel()
 			api, client := wafRuleClient(t, stored("2026-10-02T11:30:00+0200", tc.answer))
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(tc.prior, nil), tc.config)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, wafRuleState(tc.prior, nil), tc.config)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -1037,7 +1039,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := wafRuleClient(t, stored("2026-10-02T12:00:00+0200", wafRuleJSON(nil)))
 
-		state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), renamed)
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), renamed)
 		lifecycleWantError(t, diags, "Error updating WAF rule", staleMessage)
 		if modified := wafRuleSent(t, api, wafRuleWrite).body["modified"]; modified != "2026-10-02T11:30:00+0200" {
 			t.Errorf("update body: modified = %v, want the one of the state", modified)
@@ -1057,7 +1059,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 			t.Parallel()
 			_, client := wafRuleClient(t, map[string]lifecycleAnswer{wafRuleWrite: lifecycleRefusal(tc.status, tc.message)})
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), renamed)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), renamed)
 			lifecycleWantError(t, diags, "Error updating WAF rule", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused update, want the rule 7", state)
@@ -1069,7 +1071,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := wafRuleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"modified": "yesterday"}, nil), renamed)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"modified": "yesterday"}, nil), renamed)
 		lifecycleWantError(t, diags, "Error building WAF rule", "yesterday")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -1080,7 +1082,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 		t.Parallel()
 		api, client := wafRuleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"id": "seven"}, nil), renamed)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"id": "seven"}, nil), renamed)
 		lifecycleWantError(t, diags, "Error parsing WAF rule ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -1094,7 +1096,7 @@ func TestWAFRuleUpdate(t *testing.T) {
 
 		prior := wafRuleState(nil, nil)
 		delete(prior.Attributes, "domain_id")
-		state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, prior, renamed)
+		state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, prior, renamed)
 		lifecycleWantError(t, diags, "Error fetching domain for given subdomain name", "list denied")
 		if state == nil || state.ID != "7" {
 			t.Errorf("state = %v, want the rule 7", state)
@@ -1265,7 +1267,7 @@ func TestWAFRuleDelete(t *testing.T) {
 
 			prior := wafRuleState(tc.state, nil)
 			delete(prior.Attributes, tc.without)
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, prior, nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, prior, nil)
 			if len(diags) != 0 {
 				t.Fatalf("diagnostics = %v, want none", diags)
 			}
@@ -1289,7 +1291,7 @@ func TestWAFRuleDelete(t *testing.T) {
 				wafRuleList:   lifecycleData(),
 			})
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), nil)
 			if len(diags) != 0 || state != nil {
 				t.Fatalf("the destroy of a missing rule failed: state=%v diags=%v", state, diags)
 			}
@@ -1309,7 +1311,7 @@ func TestWAFRuleDelete(t *testing.T) {
 				wafRuleList:   lifecycleData(wafRuleJSON(nil)),
 			})
 
-			state, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), nil)
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, wafRuleState(nil, nil), nil)
 			lifecycleWantError(t, diags, "Error deleting WAF rule", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "7" {
 				t.Errorf("state = %v after a refused delete, want the rule 7", state)
@@ -1324,7 +1326,7 @@ func TestWAFRuleDelete(t *testing.T) {
 		t.Parallel()
 		api, client := wafRuleClient(t, nil)
 
-		_, diags := lifecycleApply(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"id": "seven"}, nil), nil)
+		_, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, wafRuleState(map[string]string{"id": "seven"}, nil), nil)
 		lifecycleWantError(t, diags, "Error parsing WAF rule ID", "seven")
 		if got := api.routes(); len(got) != 0 {
 			t.Errorf("requests = %v, want none", got)
@@ -1562,4 +1564,55 @@ func TestWAFRulePlanValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// wafRuleSortFixture describes the rules of a subdomain of a domain for the sort cases.
+// The client always sends the sort of a rule, the API refuses a rule without one. The API
+// answers every rule with the conditions and the actions of wafRuleJSON, which are the ones
+// of the configuration.
+//
+// The rules are listed on the route of the domain. With the parameter subDomain the API
+// lists the rules of that subdomain and no others, which are the siblings. Without a
+// parameter it lists the rules of the general level of the domain only.
+func wafRuleSortFixture(domain int, subdomain string, client func(*testing.T, map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API)) lifecycleSortFixture {
+	path := fmt.Sprintf("/domain/%d/%s/waf-rules", domain, subdomain)
+	return lifecycleSortFixture{
+		resource: "myrasec_waf_rule", what: "WAF rule", first: 1, absent: -1,
+		list: fmt.Sprintf("GET /domain/%d/waf-rules", domain), create: "POST " + path, item: path + "/%d", removal: "/domain/waf-rules/%d", current: "/domain/waf-rules/%d",
+		filter:    map[string]string{"subDomain": subdomain + "."},
+		context:   subdomainSortContext("waf_rule", domain, subdomain),
+		client:    client,
+		readsBack: true,
+		route:     func(route string) string { return wafRuleRoute.ReplaceAllString(route, "$1$2") },
+		config: func(n int) map[string]any {
+			config := wafRuleConfig(map[string]any{"subdomain_name": subdomain, "name": fmt.Sprintf("rule %d", n)})
+			delete(config, "sort")
+			return config
+		},
+		stored: func(id int, body map[string]any) map[string]any {
+			rule := wafRuleJSON(map[string]any{"subDomainName": subdomain + ".", "name": fmt.Sprintf("other %d", id)})
+			for _, name := range []string{"name", "description", "logIdentifier", "direction", "sync", "processNext", "enabled"} {
+				if value, sent := body[name]; sent {
+					rule[name] = value
+				}
+			}
+			delete(rule, "sort")
+			return rule
+		},
+		change: "description", value: "changed",
+	}
+}
+
+// TestWAFRuleSort pins the sort of a rule among the rules of its subdomain, see
+// lifecycleSortCases. A general domain name stands for all subdomains of its domain and
+// holds the ID of the domain, so no domain is looked up for it.
+func TestWAFRuleSort(t *testing.T) {
+	t.Parallel()
+
+	lifecycleSortCases(t, func(domain int) lifecycleSortFixture {
+		return wafRuleSortFixture(domain, fmt.Sprintf("ALL-%d", domain), wafRuleClient)
+	})
+	lifecycleSortSubdomainCases(t, wafRuleSortFixture(1, wafRuleSubdomain, func(t *testing.T, answers map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API) {
+		return wafRuleClient(t, wafRuleDomainLookup(answers))
+	}))
 }
