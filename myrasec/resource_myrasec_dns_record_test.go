@@ -20,6 +20,44 @@ func TestDNSRecordSchemaInternalValidate(t *testing.T) {
 	}
 }
 
+// TestDNSRecordValuesEqual pins which values of a record are the same value for the API: the
+// trailing dot of a host name makes no difference for the record types the API stores with
+// one. The API turns several trailing dots into one. An empty value is equal to itself only.
+func TestDNSRecordValuesEqual(t *testing.T) {
+	tests := []struct {
+		recordType string
+		old, new   string
+		want       bool
+	}{
+		{recordType: "CNAME", old: "origin.example.net.", new: "origin.example.net", want: true},
+		{recordType: "CNAME", old: "origin.example.net", new: "origin.example.net.", want: true},
+		{recordType: "MX", old: "mail.example.com.", new: "mail.example.com", want: true},
+		{recordType: "NS", old: "ns1.example.net.", new: "ns1.example.net", want: true},
+		{recordType: "SRV", old: "sip.example.com.", new: "sip.example.com", want: true},
+		{recordType: "PTR", old: "www.example.com", new: "www.example.com.", want: true},
+		{recordType: "CNAME", old: "origin.example.net.", new: "other.example.net", want: false},
+		{recordType: "CNAME", old: "origin.example.net.", new: "ORIGIN.example.net", want: false},
+		{recordType: "CNAME", old: "origin.example.net.", new: "origin.example.net..", want: true},
+		{recordType: "SRV", old: ".", new: ".", want: true},
+		{recordType: "SRV", old: ".", new: "..", want: true},
+		{recordType: "SRV", old: "", new: ".", want: false},
+		{recordType: "SRV", old: ".", new: "", want: false},
+		{recordType: "TXT", old: "v=spf1 -all", new: "v=spf1 -all", want: true},
+		{recordType: "TXT", old: "v=spf1 -all.", new: "v=spf1 -all", want: false},
+		{recordType: "A", old: "192.0.2.10.", new: "192.0.2.10", want: false},
+		{recordType: "AAAA", old: "2001:db8::10.", new: "2001:db8::10", want: false},
+		{recordType: "CAA", old: "ca.example.net.", new: "ca.example.net", want: false},
+		{recordType: "DS", old: "0123456789abcdef.", new: "0123456789abcdef", want: false},
+		{recordType: "", old: "", new: "", want: true},
+	}
+
+	for _, tt := range tests {
+		if got := dnsRecordValuesEqual(tt.recordType, tt.old, tt.new); got != tt.want {
+			t.Errorf("dnsRecordValuesEqual(%q, %q, %q) = %t, want %t", tt.recordType, tt.old, tt.new, got, tt.want)
+		}
+	}
+}
+
 func TestDNSRecordNamesEqual(t *testing.T) {
 	tests := []struct {
 		old, new string
