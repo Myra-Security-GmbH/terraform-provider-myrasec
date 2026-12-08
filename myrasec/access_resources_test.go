@@ -488,33 +488,34 @@ func TestAccessPaginationAndUnpagedPermissions(t *testing.T) {
 			calls := 0
 			client := domainTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
-				if calls > 3 {
+				if calls > 5 {
 					t.Error("pagination did not stop")
 					accessResponse(w, []any{})
 					return
 				}
-				if r.URL.Query().Get("all") != "true" || r.URL.Query().Get("pageSize") != "250" {
+				// A list of more than one page is walked a second time with smaller pages.
+				size := "250"
+				if !unpaged && calls > 2 {
+					size = "199"
+				}
+				if r.URL.Query().Get("all") != "true" || r.URL.Query().Get("pageSize") != size {
 					t.Errorf("query %v", r.URL.Query())
 				}
-				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-				rows := []any{}
-				count := 250
-				start := 1
-				if !unpaged && page == 2 {
-					count = 1
-					start = 251
+				rows := []map[string]any{}
+				for id := 1; id <= 250; id++ {
+					rows = append(rows, map[string]any{"id": id, "objectPermissionType": "GROUP"})
 				}
-				for i := 0; i < count; i++ {
-					rows = append(rows, map[string]any{"id": start + i, "objectPermissionType": "GROUP"})
+				if !unpaged {
+					rows = dataSourceReadPage(append(rows, map[string]any{"id": 251, "objectPermissionType": "GROUP"}), r.URL.Query())
 				}
 				accessResponse(w, rows)
 			}))
 			rows, err := listPermissions(context.Background(), client, "group_id", 7)
-			want := 251
+			want, wantCalls := 251, 4
 			if unpaged {
-				want = 250
+				want, wantCalls = 250, 2
 			}
-			if err != nil || len(rows) != want || calls != 2 {
+			if err != nil || len(rows) != want || calls != wantCalls {
 				t.Fatalf("rows=%d calls=%d err=%v", len(rows), calls, err)
 			}
 		})
@@ -527,35 +528,33 @@ func TestUsersAndGroupTreeDataSources(t *testing.T) {
 			calls := 0
 			client := domainTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
-				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-				if r.URL.Query().Get("pageSize") != "250" {
-					t.Error("missing page size")
+				// A list of more than one page is walked a second time with smaller pages.
+				size := "250"
+				if calls > 2 {
+					size = "199"
 				}
-				rows := []any{}
+				if r.URL.Query().Get("pageSize") != size {
+					t.Errorf("query %v, want the page size %s", r.URL.Query(), size)
+				}
+				rows := []map[string]any{}
 				if testGroups {
 					if r.URL.Path != "/user/groups" || r.URL.Query().Get("role") != "ADMINISTRATOR" {
 						t.Errorf("request %v", r.URL)
 					}
-					if page == 1 {
-						for i := 1; i <= 250; i++ {
-							rows = append(rows, map[string]any{"id": i, "name": "root"})
-						}
-					} else {
-						rows = append(rows, map[string]any{"id": 251, "name": "parent", "children": []any{map[string]any{"id": 252, "name": "child", "parent": 251, "children": []any{map[string]any{"id": 253, "name": "match", "parent": 252}}}}})
+					for i := 1; i <= 250; i++ {
+						rows = append(rows, map[string]any{"id": i, "name": "root"})
 					}
+					rows = append(rows, map[string]any{"id": 251, "name": "parent", "children": []any{map[string]any{"id": 252, "name": "child", "parent": 251, "children": []any{map[string]any{"id": 253, "name": "match", "parent": 252}}}}})
 				} else {
 					if r.URL.Path != "/users" || r.URL.Query().Get("search") != "operator" {
 						t.Errorf("request %v", r.URL)
 					}
-					if page == 1 {
-						for i := 1; i <= 250; i++ {
-							rows = append(rows, map[string]any{"id": i})
-						}
-					} else {
-						rows = append(rows, map[string]any{"id": 251, "login": "operator", "tfaEnabled": true})
+					for i := 1; i <= 250; i++ {
+						rows = append(rows, map[string]any{"id": i})
 					}
+					rows = append(rows, map[string]any{"id": 251, "login": "operator", "tfaEnabled": true})
 				}
-				accessResponse(w, rows)
+				accessResponse(w, dataSourceReadPage(rows, r.URL.Query()))
 			}))
 			r := dataSourceMyrasecUsers()
 			filter := map[string]any{"search": "operator"}
@@ -567,7 +566,7 @@ func TestUsersAndGroupTreeDataSources(t *testing.T) {
 			if diags := r.ReadContext(context.Background(), d, client); diags.HasError() {
 				t.Fatal(diags)
 			}
-			if calls != 2 {
+			if calls != 4 {
 				t.Fatalf("calls=%d", calls)
 			}
 			if testGroups {

@@ -281,7 +281,9 @@ func TestTagInformationOfSubdomainAllPages(t *testing.T) {
 	if len(listed) != listPageSize+2 || listed[0] != "21 0 Owner-Backup team-b" || listed[len(listed)-1] != fmt.Sprintf("%d 0 key %d", 1000+listPageSize-1, listPageSize-1) {
 		t.Errorf("%d information, first %q, last %q", len(listed), listed[0], listed[len(listed)-1])
 	}
-	want := []string{"/tags/ALL-7/information?page=1&pageSize=250&sort=id%3Aasc", "/tags/ALL-7/information?page=2&pageSize=250&sort=id%3Aasc"}
+	want := []string{"/tags/ALL-7/information?page=1&pageSize=250&sort=id%3Aasc", "/tags/ALL-7/information?page=2&pageSize=250&sort=id%3Aasc",
+		// A list of more than one page is walked a second time with smaller pages.
+		"/tags/ALL-7/information?page=1&pageSize=199&sort=id%3Aasc", "/tags/ALL-7/information?page=2&pageSize=199&sort=id%3Aasc"}
 	if !reflect.DeepEqual(api.requests, want) {
 		t.Errorf("requests %q", api.requests)
 	}
@@ -310,8 +312,8 @@ func TestTagInformationOfSubdomainOverlappingPages(t *testing.T) {
 	if len(listed) != listPageSize+52 {
 		t.Errorf("%d information", len(listed))
 	}
-	if len(api.requests) != 2 {
-		t.Errorf("requests %q", api.requests)
+	if len(api.requests) != 4 {
+		t.Errorf("requests %q, want two pages in each of two walks", api.requests)
 	}
 }
 

@@ -1280,7 +1280,8 @@ func TestReplicationDNSZonesDataSourcePages(t *testing.T) {
 	if diags := ds.ReadContext(context.Background(), d, client); diags.HasError() {
 		t.Fatal(diags)
 	}
-	if d.Get("zones.#") != listPageSize+1 || api.count("GET "+replicationZonesPath) != 2 {
+	// Two pages in each of the two walks a list of more than one page gets.
+	if d.Get("zones.#") != listPageSize+1 || api.count("GET "+replicationZonesPath) != 4 {
 		t.Fatalf("%v zones in %d requests", d.Get("zones.#"), api.count("GET "+replicationZonesPath))
 	}
 }

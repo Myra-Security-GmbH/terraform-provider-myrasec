@@ -398,17 +398,14 @@ func listReplicationDNSZones(ctx context.Context, client *myrasec.API, params ma
 func findReplicationDNSZoneByName(ctx context.Context, client *myrasec.API, name string) (*myrasec.ReplicationDNSZone, error) {
 	wanted := normalizeDomainName(name)
 
-	zones, err := listReplicationDNSZones(ctx, client, map[string]string{})
+	zone, err := findAccessRow(ctx, map[string]string{}, client.ListReplicationDNSZonesContext, func(zone myrasec.ReplicationDNSZone) int { return zone.ID }, func(zone myrasec.ReplicationDNSZone) bool {
+		return normalizeDomainName(zone.ZoneName) == wanted
+	})
 	if err != nil {
-		return nil, err
-	}
-	for _, zone := range zones {
-		if normalizeDomainName(zone.ZoneName) == wanted {
-			return &zone, nil
-		}
+		return nil, fmt.Errorf("loading replication DNS zones: %w", err)
 	}
 
-	return nil, nil
+	return zone, nil
 }
 
 // setReplicationDNSZoneData writes the zone to the state. The API never returns the TSIG

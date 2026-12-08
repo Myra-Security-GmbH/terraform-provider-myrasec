@@ -299,16 +299,11 @@ func listApiTokens(ctx context.Context, client *myrasec.API, params map[string]s
 
 // findApiToken returns the API token with the passed ID, nil when the user has none.
 func findApiToken(ctx context.Context, client *myrasec.API, id int) (*myrasec.APIToken, error) {
-	tokens, err := listApiTokens(ctx, client, map[string]string{})
+	token, err := findAccessRow(ctx, map[string]string{}, client.ListApiTokensContext, func(t myrasec.APIToken) int { return t.ID }, func(t myrasec.APIToken) bool { return t.ID == id })
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("loading API tokens: %w", err)
 	}
-	for _, token := range tokens {
-		if token.ID == id {
-			return &token, nil
-		}
-	}
-	return nil, nil
+	return token, nil
 }
 
 // currentUserID returns the ID of the user the provider is authenticated as.

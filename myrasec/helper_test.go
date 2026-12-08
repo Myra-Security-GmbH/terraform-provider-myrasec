@@ -33,6 +33,114 @@ func pageOfInts(first, count int) []int {
 	return rows
 }
 
+// pageOfList returns the rows of the page the parameters ask for
+func pageOfList(rows []int, params map[string]string) []int {
+	page, _ := strconv.Atoi(params["page"])
+	size, _ := strconv.Atoi(params["pageSize"])
+	from := min((page-1)*size, len(rows))
+
+	return rows[from:min(from+size, len(rows))]
+}
+
+// TestListPagesPicksUpRowsTheFirstWalkMissed pins the second walk of a list of more than one
+// page: a row the first walk missed is added, no row is listed twice. An ordered list is put
+// in the order of the ids, a list in the order of its endpoint gets such a row at its end.
+func TestListPagesPicksUpRowsTheFirstWalkMissed(t *testing.T) {
+	id := func(row int) int { return row }
+	all := pageOfInts(1, listPageSize+50)
+	without := func(row int) []int { return slices.DeleteFunc(slices.Clone(all), func(r int) bool { return r == row }) }
+	moved := append(without(listPageSize+1), listPageSize+1)
+	reversed := slices.Clone(all)
+	slices.Reverse(reversed)
+
+	// serve answers the first walk with one list and the second one with another.
+	serve := func(requests *int, first, second func(page int) []int) func(map[string]string) ([]int, error) {
+		return func(params map[string]string) ([]int, error) {
+			*requests++
+			page, _ := strconv.Atoi(params["page"])
+			if params["pageSize"] == strconv.Itoa(secondWalkPageSize) {
+				return pageOfList(second(page), params), nil
+			}
+			return pageOfList(first(page), params), nil
+		}
+	}
+	always := func(rows []int) func(int) []int { return func(int) []int { return rows } }
+	// A row of the first page is deleted before the second page is read: row 251 moves up.
+	shifted := func(page int) []int {
+		if page == 1 {
+			return all
+		}
+		return without(3)
+	}
+	// An endpoint without an order: the second page repeats rows of the first one.
+	shuffled := func(page int) []int {
+		if page == 1 {
+			return all
+		}
+		return reversed
+	}
+
+	for _, tc := range []struct {
+		name          string
+		list          func(map[string]string, func(int) int, func(map[string]string) ([]int, error)) ([]int, error)
+		params        map[string]string
+		first, second func(page int) []int
+		want          []int
+		requests      int
+	}{
+		{name: "a row is deleted during the walk", list: listPages[int], first: shifted, second: always(without(3)), want: all, requests: 4},
+		{name: "the endpoint has no order", list: listPages[int], first: shuffled, second: always(all), want: all, requests: 4},
+		{name: "the last page is empty by then", list: listPages[int], first: func(page int) []int {
+			if page == 1 {
+				return all[:listPageSize+1]
+			}
+			return without(3)[:listPageSize]
+		}, second: always(without(3)[:listPageSize]), want: all[:listPageSize+1], requests: 4},
+		{name: "the order of the endpoint", list: listPagesInEndpointOrder[int], first: always(without(listPageSize + 1)), second: always(all), want: moved, requests: 4},
+		{name: "an order of the caller", list: listPages[int], params: map[string]string{"sort": "name:asc"}, first: always(without(listPageSize + 1)), second: always(all), want: moved, requests: 4},
+		{name: "nothing was missed", list: listPages[int], first: always(reversed), second: always(all), want: all, requests: 4},
+		{name: "nothing was missed in the order of the endpoint", list: listPagesInEndpointOrder[int], first: always(reversed), second: always(all), want: reversed, requests: 4},
+		{name: "a row without an id in the second walk only", list: listPages[int], first: always(all), second: always(append([]int{0, 0}, all...)), want: all, requests: 4},
+		{name: "a list of one page", list: listPages[int], first: always(all[:7]), second: always(all), want: all[:7], requests: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := 0
+			got, err := tc.list(tc.params, id, serve(&requests, tc.first, tc.second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("%d rows, want %d, first difference in %v and %v", len(got), len(tc.want), got, tc.want)
+			}
+			if requests != tc.requests {
+				t.Errorf("requests = %d, want %d", requests, tc.requests)
+			}
+		})
+	}
+
+	t.Run("rows without an id are not added again", func(t *testing.T) {
+		got, err := listPages(nil, func(int) int { return 0 }, func(params map[string]string) ([]int, error) {
+			return pageOfList(all, params), nil
+		})
+		if err != nil || !slices.Equal(got, all) {
+			t.Errorf("%d rows, error = %v, want %d", len(got), err, len(all))
+		}
+	})
+
+	t.Run("an error of the second walk is reported", func(t *testing.T) {
+		failure := errors.New("listing failed")
+		_, err := listPages(nil, id, func(params map[string]string) ([]int, error) {
+			if params["pageSize"] == strconv.Itoa(secondWalkPageSize) {
+				return nil, failure
+			}
+			return pageOfList(all, params), nil
+		})
+		if !errors.Is(err, failure) {
+			t.Errorf("error = %v, want %v", err, failure)
+		}
+	})
+}
+
 // TestListPagesStopsWhenPageIsIgnored covers an endpoint that returns the same full page for
 // every page number: the walk must end instead of looping forever.
 func TestListPagesStopsWhenPageIsIgnored(t *testing.T) {
@@ -156,8 +264,9 @@ func TestListPagesDropsRowsSeenBefore(t *testing.T) {
 	calls := 0
 	got, err := listPages(nil, func(row int) int { return row }, func(map[string]string) ([]int, error) {
 		calls++
+		// The second walk finds nothing new.
 		if calls > len(pages) {
-			return nil, errors.New("page beyond the last one requested")
+			return nil, nil
 		}
 		return pages[calls-1], nil
 	})
@@ -165,8 +274,8 @@ func TestListPagesDropsRowsSeenBefore(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := 2*listPageSize - 50
-	if calls != 3 || len(got) != want || got[len(got)-1] != want {
-		t.Errorf("calls=%d rows=%d last=%d, want 3 calls and %d rows", calls, len(got), got[len(got)-1], want)
+	if calls != 4 || len(got) != want || got[len(got)-1] != want {
+		t.Errorf("calls=%d rows=%d last=%d, want 4 calls and %d rows", calls, len(got), got[len(got)-1], want)
 	}
 	seen := map[int]bool{}
 	for _, row := range got {
@@ -178,22 +287,20 @@ func TestListPagesDropsRowsSeenBefore(t *testing.T) {
 }
 
 func TestListPagesCollectsAllPages(t *testing.T) {
-	pages := [][]int{pageOfInts(1, listPageSize), pageOfInts(listPageSize+1, 10)}
+	all := pageOfInts(1, listPageSize+10)
 	calls := 0
 	got, err := listPages(map[string]string{"search": "x"}, func(row int) int { return row }, func(params map[string]string) ([]int, error) {
 		calls++
 		if params["search"] != "x" {
 			t.Errorf("call %d: search parameter was lost: %v", calls, params)
 		}
-		if calls > len(pages) {
-			return nil, errors.New("page beyond the last one requested")
-		}
-		return pages[calls-1], nil
+		return pageOfList(all, params), nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 || len(got) != listPageSize+10 || got[len(got)-1] != listPageSize+10 {
+	// Two pages of each of the two walks.
+	if calls != 4 || len(got) != listPageSize+10 || got[len(got)-1] != listPageSize+10 {
 		t.Errorf("calls=%d rows=%d last=%d", calls, len(got), got[len(got)-1])
 	}
 }
@@ -235,7 +342,7 @@ func TestPageWalkOrder(t *testing.T) {
 			}()
 			// Two walks with the same map: the second one must ask like the first.
 			for walk := 1; walk <= 2; walk++ {
-				pages := [][]int{pageOfInts(1, listPageSize), pageOfInts(listPageSize+1, listPageSize), pageOfInts(2*listPageSize+1, 3)}
+				all := pageOfInts(1, 2*listPageSize+3)
 				calls := 0
 				rows, err := tc.list(tc.params, func(params map[string]string) ([]int, error) {
 					calls++
@@ -243,13 +350,14 @@ func TestPageWalkOrder(t *testing.T) {
 					if set == tc.absent || order != tc.want {
 						t.Errorf("walk %d, page %d: sort = %q (set %v), want %q (absent %v)", walk, calls, order, set, tc.want, tc.absent)
 					}
-					return pages[calls-1], nil
+					return pageOfList(all, params), nil
 				})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if calls != len(pages) || len(rows) != 2*listPageSize+3 {
-					t.Errorf("walk %d: calls = %d, rows = %d, want %d and %d", walk, calls, len(rows), len(pages), 2*listPageSize+3)
+				// Three pages, read in two passes.
+				if calls != 6 || len(rows) != len(all) {
+					t.Errorf("walk %d: calls = %d, rows = %d, want 6 and %d", walk, calls, len(rows), len(all))
 				}
 			}
 		})

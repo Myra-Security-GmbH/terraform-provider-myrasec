@@ -1,6 +1,7 @@
 package myrasec
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -175,19 +176,19 @@ func dataSourceReadPage(rows []map[string]any, query url.Values) []map[string]an
 // dataSourceReadListRequest returns the request for a list as the stand-in records it. A
 // page above 0 adds the paging parameters.
 func dataSourceReadListRequest(path string, query map[string]string, page int) string {
-	return dataSourceReadOrderedListRequest(path, query, page, false)
+	return dataSourceReadOrderedListRequest(path, query, page, listPageSize, false)
 }
 
 // dataSourceReadOrderedListRequest is dataSourceReadListRequest for a list that can be read
 // in the order of the endpoint itself, without the sort parameter
-func dataSourceReadOrderedListRequest(path string, query map[string]string, page int, endpointOrder bool) string {
+func dataSourceReadOrderedListRequest(path string, query map[string]string, page, pageSize int, endpointOrder bool) string {
 	values := url.Values{}
 	for name, value := range query {
 		values.Set(name, value)
 	}
 	if page > 0 {
 		values.Set("page", strconv.Itoa(page))
-		values.Set("pageSize", strconv.Itoa(listPageSize))
+		values.Set("pageSize", strconv.Itoa(pageSize))
 		// A page walk asks for the rows in the order of their ID, see listPageOrder.
 		if !endpointOrder {
 			values.Set("sort", listPageOrder)
@@ -406,12 +407,21 @@ func (tc dataSourceReadCase) hasLookup() bool {
 // of pages
 func (tc dataSourceReadCase) listRequests(query map[string]string, pages int) []string {
 	if !tc.paged {
-		return []string{dataSourceReadOrderedListRequest(tc.path, query, 0, tc.endpointOrder)}
+		return []string{dataSourceReadOrderedListRequest(tc.path, query, 0, 0, tc.endpointOrder)}
 	}
 
-	requests := make([]string, 0, pages)
-	for page := 1; page <= pages; page++ {
-		requests = append(requests, dataSourceReadOrderedListRequest(tc.path, query, page, tc.endpointOrder))
+	// A list of more than one page is walked a second time with smaller pages. The lists of
+	// the cases are short enough to take as many of those.
+	sizes := []int{listPageSize}
+	if pages > 1 {
+		sizes = append(sizes, secondWalkPageSize)
+	}
+
+	var requests []string
+	for _, size := range sizes {
+		for page := 1; page <= pages; page++ {
+			requests = append(requests, dataSourceReadOrderedListRequest(tc.path, query, page, size, tc.endpointOrder))
+		}
 	}
 
 	return requests
@@ -1204,6 +1214,10 @@ func TestDataSourceRead(t *testing.T) {
 					}
 					rows = append(rows, tc.rows...)
 					want = append(want, tc.want...)
+					// A list of more than one page ends up in the order of the IDs.
+					if !tc.endpointOrder {
+						slices.SortStableFunc(want, func(a, b map[string]any) int { return cmp.Compare(a[idAttribute].(int), b[idAttribute].(int)) })
+					}
 
 					d, diags, requests := dataSourceReadRun(t, tc.resource(), tc.config, tc.api(t, rows))
 					dataSourceReadCheckRead(t, d, diags, tc.attribute, want)

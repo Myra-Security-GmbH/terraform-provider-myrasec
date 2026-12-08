@@ -311,7 +311,9 @@ func TestSubdomainsOfOneDomainAllPages(t *testing.T) {
 	if len(listed) != listPageSize+1 || listed[0] != "1000 host-000.example.com example.com false" || listed[listPageSize] != fmt.Sprintf("%d host-%03d.example.com example.com false", 1000+listPageSize, listPageSize) {
 		t.Errorf("%d subdomains, first %q, last %q", len(listed), listed[0], listed[len(listed)-1])
 	}
-	want := []string{"/domains?page=1&pageSize=250&search=example.com&sort=id%3Aasc", "/domain/1/subdomains?page=1&pageSize=250&sort=id%3Aasc", "/domain/1/subdomains?page=2&pageSize=250&sort=id%3Aasc"}
+	want := []string{"/domains?page=1&pageSize=250&search=example.com&sort=id%3Aasc", "/domain/1/subdomains?page=1&pageSize=250&sort=id%3Aasc", "/domain/1/subdomains?page=2&pageSize=250&sort=id%3Aasc",
+		// A list of more than one page is walked a second time with smaller pages.
+		"/domain/1/subdomains?page=1&pageSize=199&sort=id%3Aasc", "/domain/1/subdomains?page=2&pageSize=199&sort=id%3Aasc"}
 	if !reflect.DeepEqual(api.requests, want) {
 		t.Errorf("requests %q", api.requests)
 	}

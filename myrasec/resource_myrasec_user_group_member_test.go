@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -100,4 +101,75 @@ func TestConcurrentDuplicateMembershipCreates(t *testing.T) {
 	if failures != 1 || owners != 1 || posts != 1 {
 		t.Fatalf("failures=%d owners=%d posts=%d", failures, owners, posts)
 	}
+}
+
+// TestMembershipOfALargeGroup pins how much of a member list of more than one page is read:
+// the refresh of a membership stops at the member, the check of a create for an existing
+// membership walks the list once. Either of them reading a large group to its end twice would
+// run into the timeout of the resource.
+func TestMembershipOfALargeGroup(t *testing.T) {
+	members := func() []map[string]any {
+		rows := []map[string]any{}
+		for id := 1; id <= listPageSize+50; id++ {
+			rows = append(rows, map[string]any{"id": id, "roles": []any{map[string]any{"id": 5000 + id, "groupId": 1, "role": "USER"}}})
+		}
+		return rows
+	}
+	start := func(t *testing.T) (*myrasec.API, *[]string) {
+		rows, requests := members(), &[]string{}
+		return domainTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*requests = append(*requests, r.Method+" page "+r.URL.Query().Get("page")+" of "+r.URL.Query().Get("pageSize"))
+			if r.Method != http.MethodGet {
+				accessError(w, http.StatusBadRequest, "refused")
+				return
+			}
+			accessResponse(w, dataSourceReadPage(rows, r.URL.Query()))
+		})), requests
+	}
+	want := func(t *testing.T, got []string, want ...string) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Errorf("requests = %q, want %q", got, want)
+		}
+	}
+
+	t.Run("the refresh stops at the member", func(t *testing.T) {
+		client, requests := start(t)
+		d := resourceMyrasecUserGroupMember().TestResourceData()
+		d.SetId("1:7")
+		if diags := resourceMyrasecUserGroupMemberRead(context.Background(), d, client); diags.HasError() || d.Get("assignment_id") != 5007 {
+			t.Fatalf("state = %v, diagnostics = %v", d.State(), diags)
+		}
+		want(t, *requests, "GET page 1 of 250")
+	})
+
+	t.Run("the refresh of a member that is gone walks twice", func(t *testing.T) {
+		client, requests := start(t)
+		d := resourceMyrasecUserGroupMember().TestResourceData()
+		d.SetId("1:9999")
+		if diags := resourceMyrasecUserGroupMemberRead(context.Background(), d, client); diags.HasError() || d.Id() != "" {
+			t.Fatalf("state = %v, diagnostics = %v", d.State(), diags)
+		}
+		want(t, *requests, "GET page 1 of 250", "GET page 2 of 250", "GET page 1 of 199", "GET page 2 of 199")
+	})
+
+	t.Run("the check of a create walks once", func(t *testing.T) {
+		client, requests := start(t)
+		r := resourceMyrasecUserGroupMember()
+		d := schema.TestResourceDataRaw(t, r.Schema, map[string]any{"group_id": 1, "user_id": 9999, "role": "USER"})
+		if diags := r.CreateContext(context.Background(), d, client); !diags.HasError() {
+			t.Fatal("the refused create reported no error")
+		}
+		want(t, *requests, "GET page 1 of 250", "GET page 2 of 250", "POST page  of ")
+	})
+
+	t.Run("a create finds a membership on the last page", func(t *testing.T) {
+		client, requests := start(t)
+		r := resourceMyrasecUserGroupMember()
+		d := schema.TestResourceDataRaw(t, r.Schema, map[string]any{"group_id": 1, "user_id": listPageSize + 50, "role": "USER"})
+		if diags := r.CreateContext(context.Background(), d, client); !strings.Contains(fmt.Sprint(diags), "membership already exists") {
+			t.Fatalf("diagnostics = %v", diags)
+		}
+		want(t, *requests, "GET page 1 of 250", "GET page 2 of 250")
+	})
 }
