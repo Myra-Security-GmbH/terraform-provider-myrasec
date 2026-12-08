@@ -257,7 +257,7 @@ func resourceMyrasecMaintenanceTemplateDelete(ctx context.Context, d *schema.Res
 
 	log.Printf("[INFO] Deleting maintenance template: %v", maintenanceTemplateID)
 
-	domainName := d.Get("domain_name").(string)
+	domainName := storedString(d, "domain_name")
 
 	domainID, domainDiag := findDomainIDByDomainName(d, meta, domainName)
 	if domainDiag.HasError() {

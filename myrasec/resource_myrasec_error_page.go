@@ -219,14 +219,14 @@ func resourceMyrasecErrorPageDelete(ctx context.Context, d *schema.ResourceData,
 	errorPage := &myrasec.ErrorPage{
 		ID:            pageId,
 		ErrorCode:     d.Get("error_code").(int),
-		SubDomainName: d.Get("subdomain_name").(string),
+		SubDomainName: storedString(d, "subdomain_name"),
 	}
 
 	if errorPage.ID == 0 {
 		return diags
 	}
 
-	domainID, diags := findDomainID(d, meta)
+	domainID, diags := findStoredDomainID(d, meta)
 	if diags.HasError() {
 		return diags
 	}

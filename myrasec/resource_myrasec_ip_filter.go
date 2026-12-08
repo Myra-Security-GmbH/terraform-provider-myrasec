@@ -253,7 +253,7 @@ func resourceMyrasecIPFilterDelete(ctx context.Context, d *schema.ResourceData, 
 
 	log.Printf("[INFO] Deleting IP filter: %v", filterID)
 
-	domainID, subDomainName, diags := findSubdomainNameAndDomainID(d, meta)
+	domainID, subDomainName, diags := findStoredSubdomainNameAndDomainID(d, meta)
 	if diags.HasError() {
 		return diags
 	}

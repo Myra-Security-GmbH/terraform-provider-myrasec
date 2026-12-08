@@ -776,7 +776,7 @@ func resourceMyrasecSettingsDelete(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
-	domainID, subDomainName, diags := findSubdomainNameAndDomainID(d, meta)
+	domainID, subDomainName, diags := findStoredSubdomainNameAndDomainID(d, meta)
 	if diags.HasError() {
 		return diags
 	}

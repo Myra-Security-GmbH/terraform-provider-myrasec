@@ -617,8 +617,8 @@ func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData,
 
 	log.Printf("[INFO] Deleting DNS record: %v", recordID)
 
-	name, ok := d.GetOk("domain_name")
-	if !ok {
+	domainName := storedString(d, "domain_name")
+	if domainName == "" {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error parsing resource information",
@@ -626,8 +626,6 @@ func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData,
 		})
 		return diags
 	}
-
-	domainName := name.(string)
 
 	domainID, domainDiag := findDomainIDByDomainName(d, meta, domainName)
 	if domainDiag.HasError() {
