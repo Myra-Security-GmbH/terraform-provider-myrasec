@@ -59,12 +59,21 @@ func findDomainIDByDomainName(d *schema.ResourceData, meta any, domainName strin
 
 // findDomainID ...
 func findDomainID(d *schema.ResourceData, meta any) (domainID int, diags diag.Diagnostics) {
+	name, _ := d.Get("subdomain_name").(string)
 
+	return domainIDOf(d, meta, name)
+}
+
+// findStoredDomainID is findDomainID for a destroy, see storedString
+func findStoredDomainID(d *schema.ResourceData, meta any) (domainID int, diags diag.Diagnostics) {
+	return domainIDOf(d, meta, storedString(d, "subdomain_name"))
+}
+
+func domainIDOf(d *schema.ResourceData, meta any, name string) (domainID int, diags diag.Diagnostics) {
 	stateDomainID, ok := d.GetOk("domain_id")
 
 	if !ok {
-		name, ok := d.GetOk("subdomain_name")
-		if !ok {
+		if name == "" {
 			diags = append(diags, diag.Diagnostic{
 				Severity: diag.Error,
 				Summary:  "Error parsing resource information",
@@ -73,7 +82,7 @@ func findDomainID(d *schema.ResourceData, meta any) (domainID int, diags diag.Di
 			return 0, diags
 		}
 
-		subDomainName := name.(string)
+		subDomainName := name
 
 		if myrasec.IsGeneralDomainName(subDomainName) && strings.HasPrefix(subDomainName, "ALL-") {
 			var err error
@@ -95,11 +104,58 @@ func findDomainID(d *schema.ResourceData, meta any) (domainID int, diags diag.Di
 	return domainID, diags
 }
 
-// findSubdomainNameAndDomainID ...
-func findSubdomainNameAndDomainID(d *schema.ResourceData, meta any) (domainID int, subDomainName string, diags diag.Diagnostics) {
+// storedString returns the value of an attribute as the state holds it. The destroy of an
+// object that is replaced also gets the private data of the plan of the new object. For an
+// attribute with a state function the plugin SDK takes the configured new value from there,
+// so d.Get answers with the value of the object that is created next: a destroy that went by
+// it would reach the new subdomain or domain instead of the old one.
+func storedString(d *schema.ResourceData, key string) string {
+	state := d.GetRawState()
+	if !state.IsNull() && state.IsKnown() && state.Type().IsObjectType() && state.Type().HasAttribute(key) {
+		if value := state.GetAttr(key); value.IsKnown() && !value.IsNull() && value.Type() == cty.String {
+			return value.AsString()
+		}
+	}
 
-	name, ok := d.GetOk("subdomain_name")
-	if !ok {
+	value, _ := d.Get(key).(string)
+	return value
+}
+
+// storedStrings is storedString for a set or a list of strings
+func storedStrings(d *schema.ResourceData, key string) []string {
+	state := d.GetRawState()
+	if !state.IsNull() && state.IsKnown() && state.Type().IsObjectType() && state.Type().HasAttribute(key) {
+		if value := state.GetAttr(key); value.IsKnown() && !value.IsNull() && (value.Type().IsSetType() || value.Type().IsListType()) {
+			values := []string{}
+			for it := value.ElementIterator(); it.Next(); {
+				_, element := it.Element()
+				if element.IsKnown() && !element.IsNull() && element.Type() == cty.String {
+					values = append(values, element.AsString())
+				}
+			}
+			return values
+		}
+	}
+
+	return setToStrings(d.Get(key))
+}
+
+// findSubdomainNameAndDomainID returns the subdomain name of the configuration and the ID of
+// its domain
+func findSubdomainNameAndDomainID(d *schema.ResourceData, meta any) (domainID int, subDomainName string, diags diag.Diagnostics) {
+	name, _ := d.Get("subdomain_name").(string)
+
+	return subdomainNameAndDomainID(d, meta, name)
+}
+
+// findStoredSubdomainNameAndDomainID is findSubdomainNameAndDomainID for a destroy: the name
+// is the one the state holds, see storedString
+func findStoredSubdomainNameAndDomainID(d *schema.ResourceData, meta any) (domainID int, subDomainName string, diags diag.Diagnostics) {
+	return subdomainNameAndDomainID(d, meta, storedString(d, "subdomain_name"))
+}
+
+func subdomainNameAndDomainID(d *schema.ResourceData, meta any, subDomainName string) (domainID int, _ string, diags diag.Diagnostics) {
+	if subDomainName == "" {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error parsing resource information",
@@ -107,8 +163,6 @@ func findSubdomainNameAndDomainID(d *schema.ResourceData, meta any) (domainID in
 		})
 		return 0, "", diags
 	}
-
-	subDomainName = name.(string)
 
 	stateDomainID, ok := d.GetOk("domain_id")
 	if ok {

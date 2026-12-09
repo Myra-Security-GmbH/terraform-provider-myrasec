@@ -327,7 +327,7 @@ func resourceMyrasecCacheSettingDelete(ctx context.Context, d *schema.ResourceDa
 
 	log.Printf("[INFO] Deleting cache setting: %v", settingID)
 
-	domainID, subDomainName, diags := findSubdomainNameAndDomainID(d, meta)
+	domainID, subDomainName, diags := findStoredSubdomainNameAndDomainID(d, meta)
 	if diags.HasError() {
 		return diags
 	}

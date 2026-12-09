@@ -335,7 +335,7 @@ func resourceMyrasecMaintenanceDelete(ctx context.Context, d *schema.ResourceDat
 
 	log.Printf("[INFO] Deleting maintenance: %v", maintenanceID)
 
-	domainID, subDomainName, diags := findSubdomainNameAndDomainID(d, meta)
+	domainID, subDomainName, diags := findStoredSubdomainNameAndDomainID(d, meta)
 	if diags.HasError() {
 		return diags
 	}

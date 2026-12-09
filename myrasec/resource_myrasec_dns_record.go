@@ -363,28 +363,35 @@ func nameChanged(ctx context.Context, d *schema.ResourceDiff, meta any) bool {
 	return !dnsRecordNamesEqual(oldName.(string), newName.(string), d.Get("domain_name").(string))
 }
 
+// checkRecordTypeAndReversedDomain checks the value and the type of a record in the plan. A
+// value that comes from a resource of the same run is not known in the plan and the plugin SDK
+// reads it as an empty string: a check that needs such a value waits for the apply, which
+// plans the record again once the value is known and runs the checks then.
 func checkRecordTypeAndReversedDomain(ctx context.Context, d *schema.ResourceDiff, meta any) error {
-
-	domainName := d.Get("domain_name").(string)
-	recordType := d.Get("record_type").(string)
-
-	domain, _ := findDomainByDomainName(meta, domainName)
-	if domain == nil {
+	if !d.NewValueKnown("record_type") {
 		return nil
 	}
+	recordType := d.Get("record_type").(string)
 
-	value := d.Get("value").(string)
-	err := validateIpAddress(recordType, value)
-	if err != nil {
-		return err
+	if d.NewValueKnown("value") {
+		value := d.Get("value").(string)
+		if err := validateIpAddress(recordType, value); err != nil {
+			return err
+		}
+		if err := validateNonIpAddress(recordType, value); err != nil {
+			return err
+		}
+		if err := validateMxValue(recordType, value); err != nil {
+			return err
+		}
 	}
-	err = validateNonIpAddress(recordType, value)
-	if err != nil {
-		return err
+
+	if !d.NewValueKnown("domain_name") {
+		return nil
 	}
-	err = validateMxValue(recordType, value)
-	if err != nil {
-		return err
+	domain, _ := findDomainByDomainName(meta, d.Get("domain_name").(string))
+	if domain == nil {
+		return nil
 	}
 
 	if (!domain.Reversed && recordType == "PTR") || (domain.Reversed && recordType != "PTR") {
@@ -617,8 +624,8 @@ func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData,
 
 	log.Printf("[INFO] Deleting DNS record: %v", recordID)
 
-	name, ok := d.GetOk("domain_name")
-	if !ok {
+	domainName := storedString(d, "domain_name")
+	if domainName == "" {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error parsing resource information",
@@ -626,8 +633,6 @@ func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData,
 		})
 		return diags
 	}
-
-	domainName := name.(string)
 
 	domainID, domainDiag := findDomainIDByDomainName(d, meta, domainName)
 	if domainDiag.HasError() {
