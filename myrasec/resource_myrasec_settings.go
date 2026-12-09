@@ -203,19 +203,9 @@ func resourceMyrasecSettings() *schema.Resource {
 				Description: "Enforce using given cache TTL settings instead of origin cache information. This will set the Cache-Control header max-age to the given TTL.",
 			},
 			"forwarded_for_replacement": {
-				Type:     schema.TypeString,
-				Required: false,
-				Optional: true,
-				DiffSuppressFunc: func(k, oldValue, newValue string, d *schema.ResourceData) bool {
-					disable, ok := d.GetOk("disable_forwarded_for")
-					if !ok {
-						return false
-					}
-					if disable.(bool) {
-						return true
-					}
-					return false
-				},
+				Type:        schema.TypeString,
+				Required:    false,
+				Optional:    true,
 				Description: "Set your own X-Forwarded-For header.",
 			},
 			"host_header": {
@@ -927,6 +917,7 @@ func hostHeaderValue(d *schema.ResourceData, clean bool) any {
 // setSettingsData ...
 func setSettingsData(d *schema.ResourceData, settingsData any, subDomainName string, domainID int) {
 	trackCertificate := certificatePairInState(d)
+	replacement := d.Get("forwarded_for_replacement")
 	d.Set("subdomain_name", subDomainName)
 	d.Set("domain_id", domainID)
 
@@ -975,10 +966,27 @@ func setSettingsData(d *schema.ResourceData, settingsData any, subDomainName str
 		}
 	}
 	d.Set("available_attributes", availableAttributes)
+	keepForwardedForReplacement(d, replacement)
 
 	method := d.Get("balancing_method")
 	if method != "cookie_based" {
 		d.Set("cookie_name", "")
+	}
+}
+
+// keepForwardedForReplacement keeps the forwarded_for_replacement of the state while the level
+// disables the header and stores no replacement. The write resets the replacement then, so the
+// API returns none and the configured one would be planned as a change forever. A replacement
+// the level does store is read like every other value. A diff suppression hid that before, but
+// it decided on disable_forwarded_for, which is unknown in the plan when it comes from another
+// resource: the plan of the apply then differed from the first one, which Terraform refuses as
+// an inconsistent final plan. Keeping the value plans the configured one in both.
+func keepForwardedForReplacement(d *schema.ResourceData, replacement any) {
+	if !d.Get("disable_forwarded_for").(bool) || d.Get("forwarded_for_replacement").(string) != "" {
+		return
+	}
+	if err := d.Set("forwarded_for_replacement", replacement); err != nil {
+		log.Printf("[WARN] Keeping forwarded_for_replacement failed: %v", err)
 	}
 }
 
