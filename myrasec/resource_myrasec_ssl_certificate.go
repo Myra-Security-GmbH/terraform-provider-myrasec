@@ -175,6 +175,14 @@ func resourceMyrasecSSLCertificate() *schema.Resource {
 			Update: schema.DefaultTimeout(30 * time.Second),
 		},
 		CustomizeDiff: func(ctx context.Context, rd *schema.ResourceDiff, i any) error {
+			// A certificate or key interpolated from another resource or data source of the
+			// same run (e.g. a secret store or an ACME certificate) is unknown in the plan and
+			// reads as an empty string here. The check runs again in the apply-time plan,
+			// when both values are known.
+			if !rd.NewValueKnown("certificate") || !rd.NewValueKnown("key") {
+				return nil
+			}
+
 			certificate := rd.Get("certificate")
 			privateKey := rd.Get("key")
 
