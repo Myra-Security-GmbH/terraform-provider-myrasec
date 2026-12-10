@@ -174,19 +174,9 @@ func resourceMyrasecTagSettings() *schema.Resource {
 				Description: "Enforce using given cache TTL settings instead of origin cache information. This will set the Cache-Control header max-age to the given TTL.",
 			},
 			"forwarded_for_replacement": {
-				Type:     schema.TypeString,
-				Required: false,
-				Optional: true,
-				DiffSuppressFunc: func(k, oldValue, newValue string, d *schema.ResourceData) bool {
-					disable, ok := d.GetOk("disable_forwarded_for")
-					if !ok {
-						return false
-					}
-					if disable.(bool) {
-						return true
-					}
-					return false
-				},
+				Type:        schema.TypeString,
+				Required:    false,
+				Optional:    true,
 				Description: "Set your own X-Forwarded-For header.",
 			},
 			"host_header": {
@@ -811,6 +801,7 @@ func buildTagSettings(d *schema.ResourceData, clean bool) (map[string]any, error
 // setTagSettingsData ...
 func setTagSettingsData(d *schema.ResourceData, settingsData any, tagId int) {
 	trackCertificate := certificatePairInState(d)
+	replacement := d.Get("forwarded_for_replacement")
 	d.Set("tag_id", tagId)
 
 	settings, _ := settingsData.(*map[string]any)
@@ -854,6 +845,7 @@ func setTagSettingsData(d *schema.ResourceData, settingsData any, tagId int) {
 		}
 	}
 	d.Set("available_attributes", availableAttributes)
+	keepForwardedForReplacement(d, replacement)
 
 	method := d.Get("balancing_method")
 	if method != "cookie_based" {
