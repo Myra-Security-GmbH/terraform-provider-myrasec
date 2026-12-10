@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -227,6 +228,8 @@ func TestWaitingRoomCreate(t *testing.T) {
 			"GET /subdomains":     lifecycleData(vhost),
 			"POST /waiting-room":  lifecycleData(waitingroomWritten(nil)),
 			"GET /waiting-room/7": lifecycleRefusal(http.StatusInternalServerError, "server error"),
+			// The domain exists, so the server error is no sign of a deleted domain
+			"GET /domains": lifecycleData(map[string]any{"id": 1, "name": "example.com"}),
 		})
 
 		// The waiting room exists, so it stays in the state with its ID.
@@ -313,10 +316,13 @@ func TestWaitingRoomRead(t *testing.T) {
 		}
 	})
 
+	// The domain of the subdomain in the state (old.example.com) still exists, so a server error
+	// is no sign of a deleted domain
+	domainListed := lifecycleData(map[string]any{"id": 1, "name": "example.com"})
 	for _, tc := range readErrorCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, client := lifecycleClient(t, map[string]lifecycleAnswer{"GET /waiting-room/7": lifecycleRefusal(tc.status, tc.message)})
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{"GET /waiting-room/7": lifecycleRefusal(tc.status, tc.message), "GET /domains": domainListed})
 
 			state, diags := resourceMyrasecWaitingRoom().RefreshWithoutUpgrade(context.Background(), stale(), client)
 			if tc.removed {
@@ -328,6 +334,59 @@ func TestWaitingRoomRead(t *testing.T) {
 			lifecycleWantError(t, diags, "Error fetching waiting room", wantErrorDetail(tc.status, tc.message))
 			if want := stale(); state == nil || !maps.Equal(state.Attributes, want.Attributes) {
 				t.Errorf("state after the API error = %v, want the unchanged %v", state, want.Attributes)
+			}
+			// Only a server error makes the read look for the domain
+			if looked := slices.Contains(api.routes(), "GET /domains"); looked != (tc.status >= http.StatusInternalServerError) {
+				t.Errorf("requests = %v: the domain lookup after HTTP %d is %v", api.routes(), tc.status, looked)
+			}
+		})
+	}
+
+	// The API answers the read of a waiting room whose domain was deleted with a server error.
+	// Only when no domain covers the subdomain of the state (old.example.com) any more the
+	// waiting room counts as gone. The search of the domain list also finds names that only
+	// contain the searched one, those do not count.
+	for _, tc := range []struct {
+		name    string
+		domains lifecycleAnswer
+		state   map[string]string
+		removed bool
+	}{
+		{name: "server error and the domain is gone", domains: lifecycleData(), removed: true},
+		{name: "server error and only similar domains are listed", domains: lifecycleData(map[string]any{"id": 2, "name": "myexample.com"}, map[string]any{"id": 3, "name": "example.com.au"}), removed: true},
+		{name: "server error and the domain is listed in another case", domains: lifecycleData(map[string]any{"id": 1, "name": "EXAMPLE.COM"})},
+		{name: "server error and the subdomain itself is a domain", domains: lifecycleData(map[string]any{"id": 1, "name": "old.example.com"})},
+		{name: "server error and the domain list fails", domains: lifecycleRefusal(http.StatusForbidden, "list denied")},
+		{name: "server error on a general domain", state: map[string]string{"subdomain_name": "ALL-1."}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			answers := map[string]lifecycleAnswer{"GET /waiting-room/7": lifecycleRefusal(http.StatusInternalServerError, "An internal error occurred.")}
+			if tc.domains != nil {
+				answers["GET /domains"] = tc.domains
+			}
+			api, client := lifecycleClient(t, answers)
+			prior := stale()
+			for key, value := range tc.state {
+				prior.Attributes[key] = value
+			}
+
+			state, diags := resourceMyrasecWaitingRoom().RefreshWithoutUpgrade(context.Background(), prior, client)
+			if tc.removed {
+				if diags.HasError() || state != nil {
+					t.Fatalf("the waiting room of a deleted domain was not dropped: state=%v diags=%v", state, diags)
+				}
+				if len(diags) != 1 || diags[0].Severity != diag.Warning || !strings.Contains(diags[0].Summary, "Unable to find waiting room") {
+					t.Errorf("diagnostics = %v, want one warning about the dropped waiting room", diags)
+				}
+				return
+			}
+			lifecycleWantError(t, diags, "Error fetching waiting room", "500")
+			if state == nil || !maps.Equal(state.Attributes, prior.Attributes) {
+				t.Errorf("state after the API error = %v, want the unchanged %v", state, prior.Attributes)
+			}
+			if tc.domains == nil && slices.Contains(api.routes(), "GET /domains") {
+				t.Errorf("requests = %v, want no domain lookup", api.routes())
 			}
 		})
 	}
@@ -715,6 +774,8 @@ func TestWaitingRoomImport(t *testing.T) {
 			answers: map[string]lifecycleAnswer{
 				list:   lifecycleData(waitingroomWritten(nil)),
 				single: lifecycleRefusal(http.StatusInternalServerError, "server error"),
+				// The domain exists, so the server error is no sign of a deleted domain
+				"GET /domains": lifecycleData(map[string]any{"id": 1, "name": "example.com"}),
 			},
 			want: "server error",
 		},
