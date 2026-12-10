@@ -493,6 +493,12 @@ func resourceMyrasecTagSettings() *schema.Resource {
 func resourceCustomizeDiffTagSettings(ctx context.Context, d *schema.ResourceDiff, m any) error {
 	availableAttributes := []string{}
 	resource := resourceMyrasecTagSettings()
+	if configuredValueUnknown(d, resource.Schema, "tag_id") {
+		if err := d.SetNewComputed("available_attributes"); err != nil {
+			return err
+		}
+		return validateCookieBasedName(d)
+	}
 	for name, attr := range resource.Schema {
 		if name == "tag_id" || name == "available_attributes" {
 			continue

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -531,6 +532,12 @@ func resourceMyrasecSettings() *schema.Resource {
 func resourceCustomizeDiffSettings(ctx context.Context, d *schema.ResourceDiff, m any) error {
 	availableAttributes := []string{}
 	resource := resourceMyrasecSettings()
+	if configuredValueUnknown(d, resource.Schema, "domain_id", "subdomain_name") {
+		if err := d.SetNewComputed("available_attributes"); err != nil {
+			return err
+		}
+		return validateCookieBasedName(d)
+	}
 	for name, attr := range resource.Schema {
 		if name == "domain_id" || name == "subdomain_name" || name == "available_attributes" {
 			continue
@@ -553,6 +560,30 @@ func resourceCustomizeDiffSettings(ctx context.Context, d *schema.ResourceDiff, 
 	d.SetNew("available_attributes", availableAttributes)
 
 	return validateCookieBasedName(d)
+}
+
+// configuredValueUnknown reports whether the configuration sets a setting to a value that is
+// known only after apply, for example an attribute of a resource created in the same run. The
+// plan reads such a value as empty, so it cannot tell yet whether the setting is in
+// available_attributes. A set fixed now would differ from the one the apply plans once the
+// value is known, which Terraform refuses as an inconsistent final plan: the set is left to
+// the apply then.
+//
+// The attributes in identity name the level, not a setting: they are never in the set.
+func configuredValueUnknown(d *schema.ResourceDiff, attributes map[string]*schema.Schema, identity ...string) bool {
+	config := d.GetRawConfig()
+	if config.IsNull() || !config.IsKnown() {
+		return false
+	}
+	for name := range attributes {
+		if name == "available_attributes" || slices.Contains(identity, name) || !config.Type().HasAttribute(name) {
+			continue
+		}
+		if !config.GetAttr(name).IsWhollyKnown() {
+			return true
+		}
+	}
+	return false
 }
 
 func isNullValue(t *schema.Schema, d *schema.ResourceDiff, name string) bool {
@@ -982,6 +1013,10 @@ func appendAvailableAttributes(v any, k string, resource map[string]*schema.Sche
 }
 
 func validateCookieBasedName(d *schema.ResourceDiff) error {
+	// A value known only after apply reads as empty here. The apply plans again with it.
+	if !d.GetRawConfig().GetAttr("balancing_method").IsWhollyKnown() || !d.GetRawConfig().GetAttr("cookie_name").IsWhollyKnown() {
+		return nil
+	}
 	method := d.Get("balancing_method")
 	cookie := d.Get("cookie_name")
 	if method == "cookie_based" {
