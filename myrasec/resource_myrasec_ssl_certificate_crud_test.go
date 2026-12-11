@@ -565,8 +565,10 @@ func TestSSLCertificateImport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(states) != 1 || !maps.Equal(lifecycleAttributes(states[0]), tc.want) {
-				t.Errorf("imported = %v, want %v", states, tc.want)
+			want := maps.Clone(tc.want)
+			want["cert_refresh_forced"], want["cert_to_refresh"] = "true", "0"
+			if len(states) != 1 || !maps.Equal(lifecycleAttributes(states[0]), want) {
+				t.Errorf("imported = %v, want %v", states, want)
 			}
 			if got := lifecycleRoutesWithoutLookups(api); slices.ContainsFunc(got, func(route string) bool { return route != sslCertificateCrudSingle }) {
 				t.Errorf("requests = %v, want nothing but the lookups of the domain and the reads of the certificate", got)

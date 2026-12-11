@@ -2,6 +2,7 @@ package myrasec
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -143,4 +144,54 @@ func TestSSLCertificatePlanWithValuesKnownAfterApply(t *testing.T) {
 			t.Fatalf("the plan failed: %v", errs)
 		}
 	})
+}
+
+// TestSSLCertificatePlanAfterImport imports a certificate over the plugin protocol, refreshes
+// it and plans the configuration that wrote it. The state of an import holds neither the
+// certificate nor the key. With ignore_changes on both the plan must be empty. Without it the
+// plan updates the certificate and key only: the update uploads the configured certificate.
+func TestSSLCertificatePlanAfterImport(t *testing.T) {
+	t.Parallel()
+
+	fixtures := sslCertificateCrudGenerated()
+	_, client := lifecycleLookupClient(t, map[string]lifecycleAnswer{sslCertificateCrudSingle: lifecycleData(sslCertificateCrudJSON(nil))})
+	p := newProtocolResource(t, "myrasec_ssl_certificate", client)
+
+	resp, err := p.server.ImportResourceState(context.Background(), &tfprotov5.ImportResourceStateRequest{TypeName: p.name, ID: "example.com:7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.ImportedResources) != 1 {
+		t.Fatalf("imported = %v with %v, want one resource", resp.ImportedResources, resp.Diagnostics)
+	}
+	imported := p.decode("import", resp.ImportedResources[0].State, resp.Diagnostics)
+	// A state imported by an earlier version holds neither of the two values
+	earlier := p.attributes(imported)
+	earlier["cert_refresh_forced"] = tftypes.NewValue(tftypes.Bool, nil)
+	earlier["cert_to_refresh"] = tftypes.NewValue(tftypes.Number, nil)
+	states := map[string]tftypes.Value{
+		"imported":                       p.read(imported),
+		"imported by an earlier version": p.read(tftypes.NewValue(p.schema.ValueType(), earlier)),
+	}
+	config := p.object(map[string]any{"domain_name": "example.com", "certificate": fixtures.certificate, "key": fixtures.ecKey})
+
+	for _, tc := range []struct {
+		name    string
+		state   string
+		ignored []string
+		want    []string
+	}{
+		{name: "with ignore_changes on certificate and key", state: "imported", ignored: []string{"certificate", "key"}},
+		{name: "without ignore_changes", state: "imported", want: []string{"certificate", "key"}},
+		{name: "imported by an earlier version, with ignore_changes", state: "imported by an earlier version", ignored: []string{"certificate", "key"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imported := states[tc.state]
+			configured := p.ignoring(config, imported, tc.ignored)
+			planned := p.plan(imported, configured)
+			if got := p.changed(imported, planned); !slices.Equal(got, tc.want) {
+				t.Errorf("the plan after the import changes %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

@@ -345,6 +345,21 @@ func resourceMyrasecSSLCertificateRead(ctx context.Context, d *schema.ResourceDa
 
 	setSSLCertificateData(d, cert, domainName, domainID)
 
+	// The API knows neither value: they only tell an update how to replace the certificate.
+	// An import sets no schema default, without them the plan after the import would set the
+	// defaults and with that update the certificate. Filled here and not in the importer, so a
+	// state imported by an earlier version is filled by its next refresh.
+	if _, ok := d.GetOkExists("cert_refresh_forced"); !ok { //nolint:staticcheck // false is a value of its own
+		if err := d.Set("cert_refresh_forced", true); err != nil {
+			return append(diags, diag.FromErr(err)...)
+		}
+	}
+	if _, ok := d.GetOkExists("cert_to_refresh"); !ok { //nolint:staticcheck // 0 is a value of its own
+		if err := d.Set("cert_to_refresh", 0); err != nil {
+			return append(diags, diag.FromErr(err)...)
+		}
+	}
+
 	return diags
 }
 
