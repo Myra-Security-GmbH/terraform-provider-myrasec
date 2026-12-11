@@ -30,6 +30,30 @@ func validateNotBlank(val any, key string) (ws []string, errors []error) {
 	return
 }
 
+// plannedCertificateAndKey returns the certificate and the key the plan time check works on:
+// the planned values, which are what an apply sends. A value that is not known yet, because it
+// comes from another resource of the same run, skips the check: the plan of the apply runs it
+// again with the known value. Both planned values empty skip it as well. Only ignore_changes on
+// both plans that, on a state that holds neither, as after an import: the apply then sends no
+// certificate material. One of them empty would let an apply upload the other one with an
+// empty partner, which is refused.
+func plannedCertificateAndKey(rd *schema.ResourceDiff) (certificate string, key string, check bool, err error) {
+	if !rd.NewValueKnown("certificate") || !rd.NewValueKnown("key") {
+		return "", "", false, nil
+	}
+	certificate, _ = rd.Get("certificate").(string)
+	key, _ = rd.Get("key").(string)
+	switch {
+	case certificate == "" && key == "":
+		return "", "", false, nil
+	case certificate == "":
+		return "", "", false, errors.New("the state holds no certificate and ignore_changes keeps it out of the plan, so the key would be uploaded without it: list both certificate and key in ignore_changes or none of them")
+	case key == "":
+		return "", "", false, errors.New("the state holds no key and ignore_changes keeps it out of the plan, so the certificate would be uploaded without it: list both certificate and key in ignore_changes or none of them")
+	}
+	return certificate, key, true, nil
+}
+
 func resourceMyrasecSSLCertificate() *schema.Resource {
 	return &schema.Resource{
 		CreateContext: resourceMyrasecSSLCertificateCreate,
@@ -175,8 +199,11 @@ func resourceMyrasecSSLCertificate() *schema.Resource {
 			Update: schema.DefaultTimeout(30 * time.Second),
 		},
 		CustomizeDiff: func(ctx context.Context, rd *schema.ResourceDiff, i any) error {
-			certificate := rd.Get("certificate")
-			privateKey := rd.Get("key")
+			plannedCertificate, plannedKey, check, err := plannedCertificateAndKey(rd)
+			if err != nil || !check {
+				return err
+			}
+			var certificate, privateKey any = plannedCertificate, plannedKey
 
 			certBlock, _ := pem.Decode([]byte(certificate.(string)))
 			if certBlock == nil {
