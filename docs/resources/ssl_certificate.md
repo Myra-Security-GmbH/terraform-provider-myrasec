@@ -64,6 +64,8 @@ Importing an existing SSL certificate requires the domain name and the ID of the
 terraform import myrasec_ssl_certificate.cert example.com:0000000
 ```
 
+The provider reads back neither the certificate nor the private key, so the imported state holds neither. The first plan after the import updates both and the apply uploads the configured certificate as a new certificate that replaces the imported one (the resource gets the ID of the new certificate). To keep the imported certificate as it is, add `ignore_changes = [certificate, key]` to the `lifecycle` block of the resource. The plan after the import then changes nothing as long as the other arguments match the certificate and `cert_refresh_forced` and `cert_to_refresh` keep their defaults.
+
 ## Argument Reference
 
 The following arguments are supported:
