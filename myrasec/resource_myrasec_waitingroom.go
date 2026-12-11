@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -177,18 +179,30 @@ func resourceMyrasecWaitingRoomRead(ctx context.Context, d *schema.ResourceData,
 		return diags
 	}
 
-	waitingRoom, err := client.GetWaitingRoom(waitingRoomID)
+	waitingRoom, err := client.GetWaitingRoomContext(ctx, waitingRoomID)
 	if err != nil {
 		if isNotFoundError(err) {
 			d.SetId("")
 			return nil
 		}
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error fetching waiting room",
-			Detail:   formatError(err),
+		var apiErr *myrasec.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode < http.StatusInternalServerError {
+			return append(diags, waitingRoomReadError(err))
+		}
+		// The API answers the read of a waiting room whose domain was deleted with a server
+		// error instead of the answer for an object that is gone. The waiting room counts as
+		// gone only when no domain covers its subdomain any more: any other server error
+		// stays an error and keeps the state.
+		gone, lookupErr := domainOfSubdomainGone(ctx, client, storedString(d, "subdomain_name"))
+		if lookupErr != nil || !gone {
+			return append(diags, waitingRoomReadError(err))
+		}
+		d.SetId("")
+		return append(diags, diag.Diagnostic{
+			Severity: diag.Warning,
+			Summary:  "Unable to find waiting room",
+			Detail:   fmt.Sprintf("Unable to find waiting room with ID = [%d]: the domain of its subdomain no longer exists", waitingRoomID),
 		})
-		return diags
 	}
 
 	setWaitingRoomData(d, waitingRoom)
@@ -434,4 +448,35 @@ func setWaitingRoomData(d *schema.ResourceData, waitingRoom *myrasec.WaitingRoom
 	d.Set("paths", waitingRoom.Paths)
 	d.Set("content", "")
 	d.Set("content_hash", createContentHash(waitingRoom.Content))
+}
+
+func waitingRoomReadError(err error) diag.Diagnostic {
+	return diag.Diagnostic{
+		Severity: diag.Error,
+		Summary:  "Error fetching waiting room",
+		Detail:   formatError(err),
+	}
+}
+
+// domainOfSubdomainGone reports whether no domain of the credentials covers the passed
+// subdomain any more: neither the name itself nor one of its parent names is a domain. The
+// domain list leaves deleted domains out. It does not depend on the DNS records of the
+// subdomain, unlike the subdomain list, which only holds subdomains with an address record.
+// A general domain name or an empty name never counts as gone.
+func domainOfSubdomainGone(ctx context.Context, client *myrasec.API, subDomainName string) (bool, error) {
+	name := myrasec.RemoveTrailingDot(subDomainName)
+	if name == "" || myrasec.IsGeneralDomainName(subDomainName) {
+		return false, nil
+	}
+	labels := strings.Split(name, ".")
+	for i := 0; i < len(labels)-1; i++ {
+		domain, err := findDomainByExactName(ctx, client, strings.Join(labels[i:], "."))
+		if err != nil {
+			return false, err
+		}
+		if domain != nil {
+			return false, nil
+		}
+	}
+	return true, nil
 }
