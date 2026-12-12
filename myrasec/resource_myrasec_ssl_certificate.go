@@ -289,17 +289,13 @@ func resourceMyrasecSSLCertificateCreate(ctx context.Context, d *schema.Resource
 		diags = append(diags, warnIfIPLockEnabled(meta, domainID)...)
 	}
 
-	resp, err := client.CreateSSLCertificate(cert, domainID)
+	resp, warnings, err := client.CreateSSLCertificateWithWarningsContext(ctx, cert, domainID)
 	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error creating SSL certificate",
-			Detail:   formatError(err),
-		})
-		return diags
+		return append(diags, sslCertificateSaveErrorDiagnostics("Error creating SSL certificate", err, cert.Intermediates)...)
 	}
 
 	d.SetId(fmt.Sprintf("%d", resp.ID))
+	diags = append(diags, sslCertificateWarningDiagnostics("SSL certificate saved with a warning", warnings, cert.Intermediates)...)
 	diags = append(diags, resourceMyrasecSSLCertificateRead(ctx, d, meta)...)
 	return diags
 }
@@ -365,6 +361,10 @@ func resourceMyrasecSSLCertificateRead(ctx context.Context, d *schema.ResourceDa
 
 // resourceMyrasecSSLCertificateUpdate ...
 func resourceMyrasecSSLCertificateUpdate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	// Keep partial mode on until the save succeeded. On an error SDK v2 writes the proposed
+	// configuration into the state unless partial mode is on, and Read never reads certificate or
+	// key back, so a rejected certificate would stay in the state and the next plan shows no diff.
+	d.Partial(true)
 	client := meta.(*myrasec.API)
 
 	var diags diag.Diagnostics
@@ -401,33 +401,34 @@ func resourceMyrasecSSLCertificateUpdate(ctx context.Context, d *schema.Resource
 	oldCert, newCert := d.GetChange("certificate")
 	oldKey, newKey := d.GetChange("key")
 
+	var warnings []*myrasec.Warning
+	sent := cert.Intermediates
+
 	if oldCert == newCert && oldKey == newKey {
 		log.Println("[INFO] Update certificate")
-		cert, err = updateSSLCertificateRetryingStale(client, cert, domainID, sslStaleRetryGuardFromState(d))
+		cert, warnings, err = updateSSLCertificateRetryingStale(ctx, client, cert, domainID, sslStaleRetryGuardFromState(d))
 	} else if cert.ID > 0 {
 		log.Println("[INFO] Replace certificate")
 		diags = append(diags, warnIfIPLockEnabled(meta, domainID)...)
 		cert.CertToRefresh = cert.ID
 		cert.ID = 0
-		cert, err = client.CreateSSLCertificate(cert, domainID)
+		cert, warnings, err = client.CreateSSLCertificateWithWarningsContext(ctx, cert, domainID)
 	} else {
 		log.Println("[INFO] Create certificate")
 		cert.ID = 0
-		cert, err = client.CreateSSLCertificate(cert, domainID)
+		cert, warnings, err = client.CreateSSLCertificateWithWarningsContext(ctx, cert, domainID)
 	}
 
 	if err != nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Error updating SSL certificate",
-			Detail:   formatError(err),
-		})
-		return diags
+		return append(diags, sslCertificateSaveErrorDiagnostics("Error updating SSL certificate", err, sent)...)
 	}
 
+	// Only after the error check: leaving partial mode lets SDK v2 store the new configuration,
+	// which is right once the API accepted it.
+	d.Partial(false)
 	setSSLCertificateData(d, cert, domainName, domainID)
 
-	return diags
+	return append(diags, sslCertificateWarningDiagnostics("SSL certificate saved with a warning", warnings, sent)...)
 }
 
 // sslStaleRetryGuard is the state of the certificate the plan was made against and the
@@ -576,38 +577,38 @@ func serverChangeMatchesPlannedSubdomains(current *myrasec.SSLCertificate, certI
 // the first error unchanged: any other status, a failed re-read, an unchanged timestamp (a
 // genuine validation error) and any server-side change the plan did not make itself. A refused
 // retry is reported as the API answered it; there is never a third attempt.
-func updateSSLCertificateRetryingStale(client *myrasec.API, cert *myrasec.SSLCertificate, domainID int, guard sslStaleRetryGuard) (*myrasec.SSLCertificate, error) {
-	updated, err := client.UpdateSSLCertificate(cert, domainID)
+func updateSSLCertificateRetryingStale(ctx context.Context, client *myrasec.API, cert *myrasec.SSLCertificate, domainID int, guard sslStaleRetryGuard) (*myrasec.SSLCertificate, []*myrasec.Warning, error) {
+	updated, warnings, err := client.UpdateSSLCertificateWithWarningsContext(ctx, cert, domainID)
 	if err == nil {
-		return updated, nil
+		return updated, warnings, nil
 	}
 
 	var apiErr *myrasec.APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if cert.Certificate == nil || cert.Modified == nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	current, readErr := client.GetSSLCertificate(domainID, cert.ID)
+	current, readErr := client.GetSSLCertificateContext(ctx, domainID, cert.ID)
 	if readErr != nil {
 		log.Printf("[WARN] Could not re-read SSL certificate %d after a refused update: %v", cert.ID, readErr)
-		return nil, err
+		return nil, nil, err
 	}
 
 	if current == nil || current.Certificate == nil || current.Modified == nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if current.Modified.Equal(cert.Modified.Time) {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if !serverChangeMatchesPlannedSubdomains(current, cert.ID, guard) {
 		log.Printf("[WARN] SSL certificate %d was changed on the server in a way this plan did not make, not retrying the refused update", cert.ID)
-		return nil, err
+		return nil, nil, err
 	}
 
 	log.Printf("[INFO] SSL certificate %d had its subdomains changed on the server as this plan changes them (%s -> %s), retrying the update once",
@@ -618,7 +619,7 @@ func updateSSLCertificateRetryingStale(client *myrasec.API, cert *myrasec.SSLCer
 	retryCertificate.Modified = current.Modified
 	retry.Certificate = &retryCertificate
 
-	return client.UpdateSSLCertificate(&retry, domainID)
+	return client.UpdateSSLCertificateWithWarningsContext(ctx, &retry, domainID)
 }
 
 func warnIfIPLockEnabled(meta any, domainID int) diag.Diagnostics {

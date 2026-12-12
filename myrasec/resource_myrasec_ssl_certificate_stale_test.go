@@ -1,6 +1,7 @@
 package myrasec
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -95,6 +96,8 @@ func (s *staleCertServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": false, "data": []any{
 			map[string]any{"id": 7, "created": plannedModified, "modified": "2026-10-01T08:00:00Z",
 				"fingerprint": stateFingerprint, "sslConfigurationName": stateConfiguration, "subdomains": body.Subdomains},
+		}, "warningList": []any{
+			map[string]any{"propertyPath": "intermediates", "message": "PUT #" + strconv.Itoa(n), "code": "CHAIN_INTERMEDIATE_MISSING"},
 		}})
 	case r.Method == http.MethodGet && r.URL.Path == staleCertReadPath:
 		s.gets++
@@ -310,7 +313,7 @@ func TestSSLCertificateUpdateRetriesStaleModified(t *testing.T) {
 			guard := tc.guard(deletedRecordGuard())
 			guard.plannedSubdomains = tc.planned
 
-			got, err := updateSSLCertificateRetryingStale(client, planned, 1, guard)
+			got, warnings, err := updateSSLCertificateRetryingStale(context.Background(), client, planned, 1, guard)
 
 			if tc.wantErr == "" {
 				if err != nil {
@@ -319,8 +322,17 @@ func TestSSLCertificateUpdateRetriesStaleModified(t *testing.T) {
 				if got == nil || got.ID != 7 {
 					t.Fatalf("updated certificate not returned: %+v", got)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+				wantWarning := "PUT #" + strconv.Itoa(len(tc.wantPuts))
+				if len(warnings) != 1 || warnings[0].Message != wantWarning || warnings[0].Code != "CHAIN_INTERMEDIATE_MISSING" {
+					t.Errorf("warnings = %v, want the one of the save that went through (%s)", warnings, wantWarning)
+				}
+			} else {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+				}
+				if warnings != nil {
+					t.Errorf("warnings = %v, want none for a refused update", warnings)
+				}
 			}
 
 			if !slices.Equal(srv.putModified, tc.wantPuts) {
