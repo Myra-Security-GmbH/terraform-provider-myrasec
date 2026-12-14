@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -185,8 +184,7 @@ func resourceMyrasecWaitingRoomRead(ctx context.Context, d *schema.ResourceData,
 			d.SetId("")
 			return nil
 		}
-		var apiErr *myrasec.APIError
-		if !errors.As(err, &apiErr) || apiErr.StatusCode < http.StatusInternalServerError {
+		if !isServerError(err) {
 			return append(diags, waitingRoomReadError(err))
 		}
 		// The API answers the read of a waiting room whose domain was deleted with a server
