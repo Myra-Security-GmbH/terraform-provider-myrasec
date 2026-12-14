@@ -236,6 +236,9 @@ func resourceMyrasecErrorPageDelete(ctx context.Context, d *schema.ResourceData,
 		if isNotFoundError(err) {
 			return diags
 		}
+		if isServerError(err) && errorPageGone(errorPage, meta, domainID) {
+			return append(diags, deletedDespiteServerError("error page", fmt.Sprintf("error page [%d] of subdomain [%s]", errorPage.ErrorCode, errorPage.SubDomainName), err))
+		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
 			Summary:  "Error deleting error page",
@@ -244,6 +247,17 @@ func resourceMyrasecErrorPageDelete(ctx context.Context, d *schema.ResourceData,
 		return diags
 	}
 	return diags
+}
+
+// errorPageGone reports whether the lookup of the read no longer finds a page for the error
+// code on the subdomain. The API answers the delete of a page that is gone with a server
+// error instead of the answer for an object that is gone, so after a server error the destroy
+// asks here before it fails. A lookup that fails proves nothing and leaves the error of the
+// delete standing.
+func errorPageGone(errorPage *myrasec.ErrorPage, meta any, domainID int) bool {
+	found, diags := findErrorPageByErrorCode(errorPage.SubDomainName, errorPage.ErrorCode, meta, domainID)
+
+	return found == nil && !diags.HasError()
 }
 
 // resourceMyrasecErrorPageImport ...

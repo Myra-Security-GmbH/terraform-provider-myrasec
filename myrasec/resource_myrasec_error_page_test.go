@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
@@ -478,7 +479,8 @@ func TestErrorPageUpdate(t *testing.T) {
 
 // TestErrorPageDelete pins the destroy: the page is deleted by its subdomain and error code
 // on the route of its domain. The destroy still needs the ID of the resource and the domain.
-// It does not need the stored content and dates, the request carries neither.
+// It does not need the stored content and dates, the request carries neither. A page that is
+// gone already is deleted, also when the API answers its delete with a server error.
 func TestErrorPageDelete(t *testing.T) {
 	t.Parallel()
 
@@ -533,15 +535,117 @@ func TestErrorPageDelete(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, client := lifecycleClient(t, map[string]lifecycleAnswer{errorPageDelete: lifecycleRefusal(tc.status, tc.message)})
+			// The page still exists: a lookup after the refusal finds it.
+			api, client := lifecycleClient(t, map[string]lifecycleAnswer{
+				errorPageDelete: lifecycleRefusal(tc.status, tc.message),
+				errorPageList:   lifecycleData(errorPageListed(nil)),
+				errorPageSingle: lifecycleData(errorPageJSON(nil)),
+			})
 
 			state, diags := lifecycleApply(t, resourceMyrasecErrorPage(), client, errorPageState(nil), nil)
 			lifecycleWantError(t, diags, "Error deleting error page", wantErrorDetail(tc.status, tc.message))
 			if state == nil || state.ID != "5" {
 				t.Errorf("state = %v after a refused delete, want the error page 5", state)
 			}
+			// Only a server error makes the destroy look for the page
+			if looked := slices.Contains(api.routes(), errorPageList); looked != (tc.status >= http.StatusInternalServerError) {
+				t.Errorf("requests = %v: the lookup of the page after HTTP %d is %v", api.routes(), tc.status, looked)
+			}
 		})
 	}
+
+	// The API answers the delete of a page that is gone with a server error. After a server
+	// error the destroy looks the page up like the read, by its subdomain and error code: a
+	// page the list no longer holds and a page of a domain that no longer exists are deleted.
+	// A page that was saved again has another ID and is still there. A lookup that fails
+	// proves nothing, the page stays in the state with the error of the delete.
+	for _, tc := range []struct {
+		name    string
+		list    lifecycleAnswer
+		single  map[string]lifecycleAnswer
+		deleted bool
+	}{
+		{name: "the list holds no page", list: lifecycleData(), deleted: true},
+		{name: "the domain is gone", list: lifecycleGone, deleted: true},
+		{
+			name:    "the list holds other pages only",
+			list:    lifecycleData(errorPageListed(map[string]any{"id": 6, "errorCode": 502}), errorPageListed(map[string]any{"id": 7, "subDomainName": "shop.example.com"})),
+			deleted: true,
+		},
+		{name: "the list holds the page", list: lifecycleData(errorPageListed(nil)), single: map[string]lifecycleAnswer{errorPageSingle: lifecycleData(errorPageJSON(nil))}},
+		{
+			name:   "the page was saved again under another ID",
+			list:   lifecycleData(errorPageListed(map[string]any{"id": 9})),
+			single: map[string]lifecycleAnswer{"GET /domain/1/errorpages/9": lifecycleData(errorPageJSON(map[string]any{"id": 9}))},
+		},
+		{name: "the list is denied", list: lifecycleRefusal(http.StatusForbidden, "list denied")},
+		{name: "the list fails as well", list: lifecycleRefusal(http.StatusInternalServerError, "list failed")},
+	} {
+		t.Run("server error on the delete/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			answers := map[string]lifecycleAnswer{
+				errorPageDelete: lifecycleRefusal(http.StatusInternalServerError, "An internal error occurred."),
+				errorPageList:   tc.list,
+			}
+			maps.Copy(answers, tc.single)
+			api, client := lifecycleClient(t, answers)
+
+			state, diags := lifecycleApply(t, resourceMyrasecErrorPage(), client, errorPageState(nil), nil)
+			if tc.deleted {
+				if state != nil || len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find error page" || !strings.Contains(diags[0].Detail, "An internal error occurred.") {
+					t.Fatalf("the destroy of a page the API no longer holds: state=%v diags=%v, want no state and one warning with the answer to the delete", state, diags)
+				}
+				if search := api.last(errorPageList).query.Get("search"); search != errorPageSubdomain {
+					t.Errorf("the lookup searched the pages of %q, want those of the subdomain in the state", search)
+				}
+				return
+			}
+			lifecycleWantError(t, diags, "Error deleting error page", "An internal error occurred.")
+			if state == nil || state.ID != "5" {
+				t.Errorf("state = %v after a failed delete, want the error page 5", state)
+			}
+		})
+	}
+
+	// The destroy of a replacement gets the private data of the plan of the new page, from
+	// which the SDK reads the new subdomain. The lookup after a server error still has to
+	// search the pages of the subdomain in the state: the new one has no page of the code yet.
+	t.Run("server error on the delete of a replaced page", func(t *testing.T) {
+		t.Parallel()
+		_, client := lifecycleClient(t, map[string]lifecycleAnswer{
+			errorPageDelete: lifecycleRefusal(http.StatusInternalServerError, "An internal error occurred."),
+			errorPageList: func(w http.ResponseWriter, r lifecycleRequest) {
+				if search := r.query.Get("search"); search != errorPageSubdomain {
+					t.Errorf("the list was searched for the pages of %q, want those of %s", search, errorPageSubdomain)
+					lifecycleData()(w, r)
+					return
+				}
+				lifecycleData(errorPageListed(nil))(w, r)
+			},
+			errorPageSingle: lifecycleData(errorPageJSON(nil)),
+		})
+		p := newProtocolResource(t, "myrasec_error_page", client)
+		none := tftypes.NewValue(p.schema.ValueType(), nil)
+		config := map[string]any{"subdomain_name": errorPageSubdomain, "error_code": 500, "content": errorPageContent}
+		state := p.read(p.object(map[string]any{"id": "5", "subdomain_name": errorPageSubdomain, "error_code": 500, "domain_id": 1}))
+
+		config["subdomain_name"] = "shop.example.com"
+		moved := p.object(config)
+		plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+			TypeName: p.name, PriorState: p.encode(none), ProposedNewState: p.encode(moved), Config: p.encode(moved),
+		})
+		if err != nil || len(plan.Diagnostics) != 0 {
+			t.Fatalf("plan of the new page: %v, diagnostics = %v", err, plan.Diagnostics)
+		}
+
+		destroy, err := p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+			TypeName: p.name, PriorState: p.encode(state), PlannedState: p.encode(none), Config: p.encode(none), PlannedPrivate: plan.PlannedPrivate,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lifecycleWantProtocolError(t, destroy.Diagnostics, "Error deleting error page")
+	})
 
 	t.Run("ID is not a number", func(t *testing.T) {
 		t.Parallel()

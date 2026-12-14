@@ -1246,8 +1246,10 @@ func TestWAFRuleReplace(t *testing.T) {
 }
 
 // TestWAFRuleDelete pins the destroy: the delete goes to the route of the rule, which names
-// nothing but its ID, so the destroy needs no other value of the state. A rule that is gone
-// already is deleted, every other refusal keeps the rule in the state.
+// nothing but its ID, so the delete needs no other value of the state. A rule that is gone
+// already is deleted, also when the API answers its delete with a server error: the lookup
+// after a server error reads the subdomain and the domain of the state. Every other refusal
+// keeps the rule in the state.
 func TestWAFRuleDelete(t *testing.T) {
 	t.Parallel()
 
@@ -1319,8 +1321,127 @@ func TestWAFRuleDelete(t *testing.T) {
 			if got := api.routes(); !slices.Contains(got, wafRuleDelete) {
 				t.Errorf("requests = %v, want the delete among them", got)
 			}
+			// Only a server error makes the destroy look for the rule
+			if looked := slices.Contains(api.routes(), wafRuleList); looked != (tc.status >= http.StatusInternalServerError) {
+				t.Errorf("requests = %v: the lookup of the rule after HTTP %d is %v", api.routes(), tc.status, looked)
+			}
 		})
 	}
+
+	// The API answers the delete of a rule whose domain was deleted with a server error. After
+	// a server error the destroy looks the rule up: a rule of a domain that no longer exists
+	// is deleted. So is a rule the list of its subdomain no longer holds, when the API does
+	// not know its ID either: a rule the list does not show can still exist on another
+	// subdomain. The destroy then says with a warning on which ground it counts as done. A
+	// lookup that fails proves nothing, the rule stays in the state with the error of the delete.
+	const single = "GET /domain/waf-rules/7"
+	for _, tc := range []struct {
+		name string
+		// state overwrites attributes of the state, an empty value removes one
+		state map[string]string
+		// list answers the list of the rules, single the read of the rule by its ID and
+		// lookup the search for the domain of a state without the ID of the domain
+		list, single, lookup lifecycleAnswer
+		// filter is the subdomain the list has to be asked for, without the trailing dot
+		filter  string
+		deleted bool
+	}{
+		{name: "the domain is gone", list: lifecycleGone, deleted: true},
+		{name: "a rule of the whole domain that is gone", state: map[string]string{"subdomain_name": "ALL-1."}, list: lifecycleGone, filter: "ALL-1", deleted: true},
+		{name: "neither the list nor the API holds the rule", list: lifecycleData(), single: lifecycleGone, deleted: true},
+		{name: "the list holds other rules only", list: lifecycleData(wafRuleJSON(map[string]any{"id": 6})), single: lifecycleRefusal(http.StatusNotFound, "not found"), deleted: true},
+		{
+			name: "a state without the ID of the domain", state: map[string]string{"domain_id": ""},
+			list: lifecycleData(), single: lifecycleGone, lookup: lifecycleData(map[string]any{"id": 42, "label": wafRuleSubdomain, "value": wafRuleSubdomain + ".", "domainName": "example.com"}),
+			deleted: true,
+		},
+		{name: "the list holds the rule", list: lifecycleData(wafRuleJSON(nil))},
+		{name: "the rule is on another subdomain", list: lifecycleData(), single: lifecycleData(wafRuleJSON(map[string]any{"subDomainName": "shop.example.com."}))},
+		{name: "the rule cannot be read by its ID", list: lifecycleData(), single: lifecycleRefusal(http.StatusInternalServerError, "read failed")},
+		{name: "the list is denied", list: lifecycleRefusal(http.StatusForbidden, "list denied")},
+		{name: "the list fails as well", list: lifecycleRefusal(http.StatusInternalServerError, "list failed")},
+		{name: "the domain of the state cannot be looked up", state: map[string]string{"domain_id": ""}, lookup: lifecycleRefusal(http.StatusForbidden, "lookup denied")},
+	} {
+		t.Run("server error on the delete/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			answers := map[string]lifecycleAnswer{wafRuleDelete: lifecycleRefusal(http.StatusInternalServerError, "An internal error occurred.")}
+			for route, answer := range map[string]lifecycleAnswer{wafRuleList: tc.list, single: tc.single, lifecycleSubdomainList: tc.lookup} {
+				if answer != nil {
+					answers[route] = answer
+				}
+			}
+			if tc.lookup != nil {
+				wafRuleDomainLookup(answers)
+				answers[lifecycleSubdomainList] = tc.lookup
+			}
+			api, client := wafRuleClient(t, answers)
+
+			prior := wafRuleState(tc.state, nil)
+			maps.DeleteFunc(prior.Attributes, func(_, value string) bool { return value == "" })
+			state, diags := lifecycleApplyWritten(t, resourceMyrasecWAFRule(), client, prior, nil)
+			if !tc.deleted {
+				lifecycleWantError(t, diags, "Error deleting WAF rule", "An internal error occurred.")
+				if state == nil || state.ID != "7" {
+					t.Errorf("state = %v after a failed delete, want the rule 7", state)
+				}
+				return
+			}
+
+			if state != nil || len(diags) != 1 || diags[0].Severity != diag.Warning || diags[0].Summary != "Unable to find WAF rule" || !strings.Contains(diags[0].Detail, "An internal error occurred.") {
+				t.Fatalf("the destroy of a rule the API no longer holds: state=%v diags=%v, want no state and one warning with the answer to the delete", state, diags)
+			}
+			filter := tc.filter
+			if filter == "" {
+				filter = wafRuleSubdomain
+			}
+			if got := api.last(wafRuleList).query.Get("subDomain"); strings.TrimSuffix(got, ".") != filter {
+				t.Errorf("the lookup asked for the rules of %q, want those of %q", got, filter)
+			}
+			// The rule of a domain that is gone is not asked for by its ID
+			if asked := slices.Contains(api.routes(), single); asked != (tc.single != nil) {
+				t.Errorf("requests = %v: the read of the rule by its ID is %v", api.routes(), asked)
+			}
+		})
+	}
+
+	// The destroy of a replacement gets the private data of the plan of the new rule, from
+	// which the SDK reads the new subdomain. The lookup after a server error still has to ask
+	// for the rules of the subdomain in the state: the list of the new one never holds the
+	// old rule.
+	t.Run("server error on the delete of a replaced rule", func(t *testing.T) {
+		t.Parallel()
+		_, client := wafRuleClient(t, map[string]lifecycleAnswer{
+			wafRuleDelete: lifecycleRefusal(http.StatusInternalServerError, "An internal error occurred."),
+			wafRuleList: func(w http.ResponseWriter, r lifecycleRequest) {
+				if got := strings.TrimSuffix(r.query.Get("subDomain"), "."); got != wafRuleSubdomain {
+					t.Errorf("the list was asked for the rules of %q, want those of %s", got, wafRuleSubdomain)
+					lifecycleData()(w, r)
+					return
+				}
+				lifecycleData(wafRuleJSON(nil))(w, r)
+			},
+		})
+		p := newProtocolResource(t, "myrasec_waf_rule", client)
+		typ := p.schema.ValueType()
+		none := tftypes.NewValue(typ, nil)
+		state := p.read(wafRuleProtocolValue(typ, map[string]any{"id": "7", "subdomain_name": wafRuleSubdomain + ".", "domain_id": 1}))
+
+		moved := wafRuleProtocolValue(typ, wafRuleConfig(map[string]any{"subdomain_name": "shop.example.com"}))
+		plan, err := p.server.PlanResourceChange(context.Background(), &tfprotov5.PlanResourceChangeRequest{
+			TypeName: p.name, PriorState: p.encode(none), ProposedNewState: p.encode(moved), Config: p.encode(moved),
+		})
+		if err != nil || len(plan.Diagnostics) != 0 {
+			t.Fatalf("plan of the new rule: %v, diagnostics = %v", err, plan.Diagnostics)
+		}
+
+		destroy, err := p.server.ApplyResourceChange(context.Background(), &tfprotov5.ApplyResourceChangeRequest{
+			TypeName: p.name, PriorState: p.encode(state), PlannedState: p.encode(none), Config: p.encode(none), PlannedPrivate: plan.PlannedPrivate,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lifecycleWantProtocolError(t, destroy.Diagnostics, "Error deleting WAF rule")
+	})
 
 	t.Run("ID is not a number", func(t *testing.T) {
 		t.Parallel()

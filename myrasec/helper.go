@@ -582,6 +582,24 @@ func isNotFoundError(err error) bool {
 	return false
 }
 
+// isServerError reports whether the API answered with a server error (HTTP 5xx). Such an
+// answer says nothing about the object: it may exist, be gone or have been changed.
+func isServerError(err error) bool {
+	var apiErr *myrasec.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode >= http.StatusInternalServerError
+}
+
+// deletedDespiteServerError is the warning of a destroy whose delete the API answered with a
+// server error although it no longer holds the object. The destroy counts as done and says
+// on which ground.
+func deletedDespiteServerError(kind string, object string, err error) diag.Diagnostic {
+	return diag.Diagnostic{
+		Severity: diag.Warning,
+		Summary:  fmt.Sprintf("Unable to find %s", kind),
+		Detail:   fmt.Sprintf("The API answered the delete of the %s with a server error and no longer holds it, so it counts as deleted: %s", object, formatError(err)),
+	}
+}
+
 // isStaleVersionError reports whether the API refused a write because the record changed
 // after the version the request carried. The message depends on the API language.
 func isStaleVersionError(err error) bool {

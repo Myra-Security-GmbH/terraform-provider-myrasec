@@ -642,12 +642,16 @@ func resourceMyrasecWAFRuleDelete(ctx context.Context, d *schema.ResourceData, m
 
 	log.Printf("[INFO] Deleting WAF rule: %v", ruleID)
 
-	// The API takes the rule from the route. The stored values are not needed, so one of them
-	// that cannot be read does not stand in the way of the destroy.
+	// The API takes the rule from the route. The delete needs no stored value, so one of them
+	// that cannot be read does not stand in the way of the destroy. Only the lookup after a
+	// server error reads the subdomain and the domain of the state.
 	_, err = client.DeleteWAFRule(&myrasec.WAFRule{ID: ruleID})
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags
+		}
+		if isServerError(err) && wafRuleGone(ctx, d, meta, ruleID) {
+			return append(diags, deletedDespiteServerError("WAF rule", fmt.Sprintf("WAF rule with ID = [%d]", ruleID), err))
 		}
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -657,6 +661,34 @@ func resourceMyrasecWAFRuleDelete(ctx context.Context, d *schema.ResourceData, m
 		return diags
 	}
 	return diags
+}
+
+// wafRuleGone reports whether the API no longer holds the rule. The API answers the delete of
+// a rule whose domain was deleted with a server error instead of the answer for an object
+// that is gone, so after a server error the destroy asks here before it fails. The rule is
+// gone when its domain no longer exists. It is also gone when the list of its subdomain does
+// not hold it and the API does not know its ID: the list is read by subdomain and in pages, a
+// rule that moved to another subdomain or that a walk through changing pages missed still
+// exists. A lookup that fails proves nothing and leaves the error of the delete standing.
+func wafRuleGone(ctx context.Context, d *schema.ResourceData, meta any, ruleID int) bool {
+	client := meta.(*myrasec.API)
+
+	domainID, subDomainName, diags := findStoredSubdomainNameAndDomainID(d, meta)
+	if diags.HasError() || domainID == 0 {
+		return false
+	}
+
+	rule, err := listedWAFRule(ctx, client, ruleID, subDomainName, domainID)
+	if err != nil {
+		// A domain that no longer exists answers its list with "does not exist"
+		return isNotFoundError(err)
+	}
+	if rule != nil {
+		return false
+	}
+
+	_, err = client.FetchWAFRuleContext(ctx, ruleID, nil)
+	return isNotFoundError(err)
 }
 
 // resourceMyrasecWAFRuleImport ...
@@ -809,15 +841,9 @@ func buildWAFAction(action any) (*myrasec.WAFAction, error) {
 func findWAFRule(wafRuleID int, meta any, subDomainName string, domainID int) (*myrasec.WAFRule, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
-	client := meta.(*myrasec.API)
-
-	params := map[string]string{
-		"subDomain": myrasec.EnsureTrailingDot(subDomainName),
-	}
-
-	found, err := findInPages(params, func(row myrasec.WAFRule) int { return row.ID }, func(params map[string]string) ([]myrasec.WAFRule, error) {
-		return client.ListWAFRules(domainID, params)
-	}, func(row myrasec.WAFRule) bool { return row.ID == wafRuleID })
+	// The lookup does not follow the context of the operation: the read after a write that
+	// was open when the context ended still has to find the rule.
+	found, err := listedWAFRule(context.Background(), meta.(*myrasec.API), wafRuleID, subDomainName, domainID)
 	if err != nil {
 		// A domain that no longer exists answers its list with "does not exist". The rule is
 		// gone with it and is reported like one the list does not hold.
@@ -842,6 +868,18 @@ func findWAFRule(wafRuleID int, meta any, subDomainName string, domainID int) (*
 		Detail:   fmt.Sprintf("Unable to find WAF rule with ID = [%d]", wafRuleID),
 	})
 	return nil, diags
+}
+
+// listedWAFRule returns the rule from the list of the rules of its subdomain, nil when the
+// list does not hold it
+func listedWAFRule(ctx context.Context, client *myrasec.API, wafRuleID int, subDomainName string, domainID int) (*myrasec.WAFRule, error) {
+	params := map[string]string{
+		"subDomain": myrasec.EnsureTrailingDot(subDomainName),
+	}
+
+	return findInPages(params, func(row myrasec.WAFRule) int { return row.ID }, func(params map[string]string) ([]myrasec.WAFRule, error) {
+		return client.ListWAFRulesContext(ctx, domainID, params)
+	}, func(row myrasec.WAFRule) bool { return row.ID == wafRuleID })
 }
 
 // setWAFRuleData ...
