@@ -2,8 +2,12 @@ package myrasec
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
+	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
@@ -149,7 +153,8 @@ func TestSSLCertificatePlanWithValuesKnownAfterApply(t *testing.T) {
 // TestSSLCertificatePlanAfterImport imports a certificate over the plugin protocol, refreshes
 // it and plans the configuration that wrote it. The state of an import holds neither the
 // certificate nor the key. With ignore_changes on both the plan must be empty. Without it the
-// plan updates the certificate and key only: the update uploads the configured certificate.
+// plan updates the certificate and key only, see TestSSLCertificateApplyAfterImport for the
+// apply of that plan.
 func TestSSLCertificatePlanAfterImport(t *testing.T) {
 	t.Parallel()
 
@@ -191,6 +196,185 @@ func TestSSLCertificatePlanAfterImport(t *testing.T) {
 			planned := p.plan(imported, configured)
 			if got := p.changed(imported, planned); !slices.Equal(got, tc.want) {
 				t.Errorf("the plan after the import changes %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSSLCertificateApplyAfterImport imports a certificate over the plugin protocol and
+// applies a configuration with its certificate and key. The state of the import holds
+// neither, so the plan sets both. The API refuses to store a certificate of a domain a second
+// time: the apply must not upload the certificate it holds already, in whatever notation the
+// configuration writes it. The state takes the configured certificate and key and the next
+// plan is empty. Other arguments are sent with an update that carries neither certificate nor
+// key: the API refuses an update whose certificate or key is not the text it stores. The
+// same holds for the update a destroy starts with. Only another certificate is uploaded, as
+// the replacement of the imported one.
+func TestSSLCertificateApplyAfterImport(t *testing.T) {
+	t.Parallel()
+
+	const update = "PUT /domain/1/certificates/7"
+	fixtures := sslCertificateCrudGenerated()
+
+	// The key of the certificate as a "PRIVATE KEY": the same key in another text
+	ecBlock, _ := pem.Decode([]byte(fixtures.ecKey))
+	ecKey, err := x509.ParseECPrivateKey(ecBlock.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(ecKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8Key := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+	windowsCertificate := strings.ReplaceAll(fixtures.certificate, "\n", "\r\n")
+
+	subdomains := []tftypes.Value{tftypes.NewValue(tftypes.String, "www.example.com")}
+
+	for _, tc := range []struct {
+		name             string
+		certificate, key string
+		// arguments are further arguments of the configuration
+		arguments map[string]any
+		// want are the requests of the apply
+		want []string
+	}{
+		{name: "the imported certificate", certificate: fixtures.certificate, key: fixtures.ecKey},
+		{name: "the imported certificate in another notation", certificate: windowsCertificate, key: pkcs8Key},
+		{
+			name: "the imported certificate with subdomains", certificate: fixtures.certificate, key: fixtures.ecKey,
+			arguments: map[string]any{"subdomains": subdomains}, want: []string{update},
+		},
+		{
+			name: "another certificate", certificate: fixtures.otherCertificate, key: fixtures.otherKey,
+			want: []string{sslCertificateCrudSettings, sslCertificateCrudCreate},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// stored is the certificate the API holds. The stand-in answers one request at
+			// a time, so the answers share it without a lock.
+			stored := sslCertificateCrudJSON(nil)
+			api, _ := lifecycleLookupClient(t, map[string]lifecycleAnswer{
+				sslCertificateCrudSingle: func(w http.ResponseWriter, r lifecycleRequest) { lifecycleData(stored)(w, r) },
+				update: func(w http.ResponseWriter, r lifecycleRequest) {
+					stored = sslCertificateCrudJSON(map[string]any{"subdomains": r.body["subdomains"], "modified": "2026-10-03T09:00:00+0200"})
+					lifecycleData(stored)(w, r)
+				},
+				sslCertificateCrudSettings: lifecycleSettings(map[string]any{"ip_lock": false}),
+				sslCertificateCrudCreate: lifecycleData(sslCertificateCrudJSON(map[string]any{
+					"id": 8, "fingerprint": sslCertificateCrudFingerprint(fixtures.otherCertificate),
+				})),
+			})
+			// The delete of a certificate has no body. The stand-in reads one from every
+			// write, so the delete is answered and counted here.
+			var deletes atomic.Int32
+			client := domainTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete && r.URL.Path == "/domain/1/certificates/7" {
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				api.ServeHTTP(w, r)
+			}))
+			p := newProtocolResource(t, "myrasec_ssl_certificate", client)
+
+			resp, err := p.server.ImportResourceState(context.Background(), &tfprotov5.ImportResourceStateRequest{TypeName: p.name, ID: "example.com:7"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(resp.ImportedResources) != 1 {
+				t.Fatalf("imported = %v with %v, want one resource", resp.ImportedResources, resp.Diagnostics)
+			}
+			imported := p.read(p.decode("import", resp.ImportedResources[0].State, resp.Diagnostics))
+
+			values := map[string]any{"domain_name": "example.com", "certificate": tc.certificate, "key": tc.key}
+			for name, value := range tc.arguments {
+				values[name] = value
+			}
+			config := p.object(values)
+
+			planned := p.plan(imported, config)
+			sent := len(api.routes())
+			applied := p.apply(imported, planned, config)
+			if got := slices.DeleteFunc(api.routes()[sent:], lifecycleLookup); !slices.Equal(got, tc.want) {
+				t.Fatalf("requests of the apply = %v, want %v", got, tc.want)
+			}
+
+			state := p.attributes(applied)
+			if got := valueText(t, state["certificate"]); got != tc.certificate {
+				t.Errorf("certificate in the state = %q, want the configured one", got)
+			}
+			if got := valueText(t, state["key"]); got != tc.key {
+				t.Errorf("key in the state differs from the configured one")
+			}
+
+			if slices.Contains(tc.want, sslCertificateCrudCreate) {
+				body := api.last(sslCertificateCrudCreate).body
+				if body["cert"] != tc.certificate || body["key"] != tc.key || body["certToRefresh"] != float64(7) {
+					t.Errorf("the upload holds the certificate %v and replaces %v, want the configured certificate in place of 7", body["cert"], body["certToRefresh"])
+				}
+				if got := valueText(t, state["id"]); got != "8" {
+					t.Errorf("id in the state = %q, want the one of the uploaded certificate", got)
+				}
+				return
+			}
+
+			if slices.Contains(tc.want, update) {
+				body := api.last(update).body
+				if _, ok := body["cert"]; ok {
+					t.Errorf("the update carries a certificate")
+				}
+				if _, ok := body["key"]; ok {
+					t.Errorf("the update carries a key")
+				}
+				if got := sslCertificateCrudStrings(t, body, "subdomains", ""); !slices.Equal(got, []string{"www.example.com"}) {
+					t.Errorf("subdomains of the update = %v, want [www.example.com]", got)
+				}
+			}
+
+			// The next run plans nothing
+			refreshed := p.read(applied)
+			if got := p.changed(refreshed, p.plan(refreshed, config)); len(got) != 0 {
+				t.Errorf("the plan after the apply changes %v, want nothing", got)
+			}
+
+			// A later change of another argument is an update without certificate and key
+			if tc.arguments != nil {
+				return
+			}
+			values["subdomains"] = subdomains
+			config = p.object(values)
+			sent = len(api.routes())
+			applied = p.apply(refreshed, p.plan(refreshed, config), config)
+			if got := slices.DeleteFunc(api.routes()[sent:], lifecycleLookup); !slices.Equal(got, []string{update}) {
+				t.Fatalf("requests of the later apply = %v, want %v", got, []string{update})
+			}
+			body := api.last(update).body
+			if _, ok := body["cert"]; ok {
+				t.Errorf("the later update carries a certificate")
+			}
+			if _, ok := body["key"]; ok {
+				t.Errorf("the later update carries a key")
+			}
+
+			// The destroy takes the subdomains off with an update before it deletes
+			none := tftypes.NewValue(p.schema.ValueType(), nil)
+			current := p.read(applied)
+			sent = len(api.routes())
+			if destroyed := p.apply(current, none, none); !destroyed.IsNull() {
+				t.Errorf("state after the destroy = %v, want none", destroyed)
+			}
+			if got := slices.DeleteFunc(api.routes()[sent:], lifecycleLookup); !slices.Equal(got, []string{update}) || deletes.Load() != 1 {
+				t.Fatalf("requests of the destroy = %v and %d deletes, want %v and one delete", got, deletes.Load(), []string{update})
+			}
+			body = api.last(update).body
+			if _, ok := body["cert"]; ok {
+				t.Errorf("the update of the destroy carries a certificate")
+			}
+			if _, ok := body["key"]; ok {
+				t.Errorf("the update of the destroy carries a key")
 			}
 		})
 	}
