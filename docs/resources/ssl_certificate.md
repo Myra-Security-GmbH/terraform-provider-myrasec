@@ -64,7 +64,7 @@ Importing an existing SSL certificate requires the domain name and the ID of the
 terraform import myrasec_ssl_certificate.cert example.com:0000000
 ```
 
-The provider reads back neither the certificate nor the private key, so the imported state holds neither. The first plan after the import updates both and the apply uploads the configured certificate as a new certificate that replaces the imported one (the resource gets the ID of the new certificate). To keep the imported certificate as it is, add `ignore_changes = [certificate, key]` to the `lifecycle` block of the resource. The plan after the import then changes nothing as long as the other arguments match the certificate and `cert_refresh_forced` and `cert_to_refresh` keep their defaults.
+The provider reads back neither the certificate nor the private key, so the imported state holds neither. The first plan after the import sets both. When `certificate` is the imported certificate, the apply uploads nothing: the state takes `certificate` and `key`. Other arguments that differ from the imported certificate, for example `subdomains`, are sent as an update. Another certificate is uploaded as a new certificate that replaces the imported one (the resource gets the ID of the new certificate). To keep the imported certificate although the configuration holds another certificate, add `ignore_changes = [certificate, key]` to the `lifecycle` block of the resource. The plan after the import then changes nothing as long as the other arguments match the certificate and `cert_refresh_forced` and `cert_to_refresh` keep their defaults.
 
 ## Argument Reference
 
@@ -116,6 +116,8 @@ The API only deletes a certificate without subdomains. The provider therefore se
 ## Replacing a certificate
 
 To replace a certificate, change `certificate` and `key` of the resource. The provider uploads the new certificate as a refresh of the old one and the API removes the old one.
+
+The API stores a certificate of a domain only once. The first certificate in `certificate` decides whether there is something to upload: when it is the certificate the API already holds (same fingerprint), nothing is uploaded, whatever else changed in the text of `certificate` or `key`. The state takes the new text.
 
 When the successor is a resource of its own that names the old certificate in `cert_to_refresh`, the old certificate has to exist when the successor is created. Do not let Terraform destroy the old resource in the same run: it may destroy first and the create then fails. Take the old resource out of the state without a destroy instead, with `terraform state rm` or with a `removed` block that sets `lifecycle { destroy = false }` (Terraform 1.7 or later). The API removes the old certificate as part of the refresh.
 

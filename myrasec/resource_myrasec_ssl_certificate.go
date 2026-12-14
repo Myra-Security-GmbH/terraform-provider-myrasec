@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -401,8 +403,20 @@ func resourceMyrasecSSLCertificateUpdate(ctx context.Context, d *schema.Resource
 	oldCert, newCert := d.GetChange("certificate")
 	oldKey, newKey := d.GetChange("key")
 
-	if oldCert == newCert && oldKey == newKey {
+	if (oldCert == newCert && oldKey == newKey) || sslCertificateStored(d, cert.Cert) {
+		// The API holds the planned certificate already. It refuses to store a certificate of
+		// a domain a second time, so there is nothing to upload: the state of an imported
+		// certificate only takes the configured certificate and key.
+		if !d.HasChangesExcept("certificate", "key") {
+			return diags
+		}
+
 		log.Println("[INFO] Update certificate")
+		// An update stores neither certificate nor key. The API compares what a body carries
+		// with the text it stores and refuses another text, also one of the same certificate
+		// and key. The state of an imported certificate holds the text of the configuration,
+		// so neither is sent.
+		cert.Cert, cert.Key = "", ""
 		cert, err = updateSSLCertificateRetryingStale(client, cert, domainID, sslStaleRetryGuardFromState(d))
 	} else if cert.ID > 0 {
 		log.Println("[INFO] Replace certificate")
@@ -428,6 +442,29 @@ func resourceMyrasecSSLCertificateUpdate(ctx context.Context, d *schema.Resource
 	setSSLCertificateData(d, cert, domainName, domainID)
 
 	return diags
+}
+
+// sslCertificateStored reports whether the planned certificate is the one the API holds for
+// the resource: its fingerprint is the one of the state, which every read takes from the API.
+// The plan has checked that the planned key belongs to the planned certificate.
+func sslCertificateStored(d *schema.ResourceData, certificate string) bool {
+	stored, _ := d.GetChange("fingerprint")
+	planned := sslCertificateFingerprint(certificate)
+
+	return planned != "" && strings.EqualFold(planned, strings.ReplaceAll(stringOrEmpty(stored), ":", ""))
+}
+
+// sslCertificateFingerprint returns the SHA256 hash of the first certificate of a PEM text
+// in hex, an empty text for one that holds no PEM block. The API derives the fingerprint of
+// a certificate the same way and writes it in upper case with a colon between the bytes.
+func sslCertificateFingerprint(certificate string) string {
+	block, _ := pem.Decode([]byte(certificate))
+	if block == nil {
+		return ""
+	}
+
+	sum := sha256.Sum256(block.Bytes)
+	return hex.EncodeToString(sum[:])
 }
 
 // sslStaleRetryGuard is the state of the certificate the plan was made against and the
@@ -793,6 +830,10 @@ func resourceMyrasecSSLCertificateDelete(ctx context.Context, d *schema.Resource
 	if diags.HasError() {
 		return diags
 	}
+
+	// The destroy first takes the subdomains off the certificate with an update. Like every
+	// update it carries neither certificate nor key, see resourceMyrasecSSLCertificateUpdate.
+	cert.Cert, cert.Key = "", ""
 
 	// The guard compares with what the state holds. A destroy keeps no subdomain, so the guard
 	// of the retry plans none. The subdomains are read from the stored state, see storedString:
