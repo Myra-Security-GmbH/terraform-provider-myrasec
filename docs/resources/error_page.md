@@ -13,6 +13,11 @@ resource "myrasec_error_page" "500" {
 }
 ```
 
+## One error page per subdomain and error code
+A subdomain has one error page per error code at most. The API saves and deletes a page by its subdomain and its error code and gives it a new ID with every save. The provider therefore creates, updates and deletes the page of that subdomain and error code, whatever ID the state holds.
+
+Manage an error code of a subdomain in one configuration only. A create overwrites the page the subdomain already has for this error code. A destroy deletes the page the subdomain has for this error code at that moment, with and without a refresh. That includes a page somebody else created or changed after the state was written.
+
 ## Import example
 Importing an existing error page requires the subdomain and the error code or the ID of the error page you want to import.
 ```hcl
@@ -22,6 +27,7 @@ or using the ID of the existing error page (0000000)
 ```hcl
 terraform import myrasec_error_page.500 www.example.com:0000000
 ```
+The ID of an error page changes with every save, so an import by ID needs the current one.
 ## Argument Reference
 
 The following arguments are supported:
