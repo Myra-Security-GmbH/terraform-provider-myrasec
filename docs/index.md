@@ -43,6 +43,7 @@ The following arguments are supported in the `provider` block. Most of them can 
 * `language` (Optional) The API language. Default `en`.
 * `api_base_url` (Optional) API base URL with the `%s` placeholder for the API method. It must use `https`. A plain `http` URL is refused unless it points to the local machine or `allow_insecure_http` is set. Default `https://apiv2.myracloud.com/%s`. Environment variable `MYRASEC_API_BASE_URL`. The URL must end with the placeholder. See [Wrong API base URL](#wrong-api-base-url).
 * `api_cache_ttl` (Optional) Lifetime of cached API responses in seconds. Default `30`. A refresh takes DNS records, redirects and IP filters from one list request per 250 objects for that time. With `0` nothing is cached and each of them is read with a request of its own. Environment variable `MYRASEC_API_CACHE_TTL`.
+* `api_rate_limit` (Optional) Maximum number of requests per second the provider sends to the API. `0` removes the limit. Default `5`. Environment variable `MYRASEC_API_RATE_LIMIT`. See [Request rate](#request-rate).
 * `allow_insecure_http` (Optional) Allow a plain `http` API base URL on a host other than the local machine. The API credentials are sent in clear text then, use it for a test endpoint only. Default `false`. Environment variable `MYRASEC_ALLOW_INSECURE_HTTP`.
 * `proxy` (Optional) URL of a proxy for the API requests, for example `http://proxy.example.com:3128`. The scheme is required: `http`, `https`, `socks5` and `socks5h` are supported. The URL can carry the credentials for the proxy (`http://user:password@proxy.example.com:3128`), with reserved characters such as `#`, `/`, `?` or `@` percent-encoded. Only a proxy reached over `https` receives them encrypted. Environment variable `MYRASEC_PROXY`. See [Transport](#transport) for the details and for the behaviour without it.
 
@@ -53,6 +54,20 @@ The provider refuses redirects from `https` to `http` and redirects to another h
 Without `proxy` the requests follow the proxy settings of the environment (`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`). A configured `proxy` replaces them for this provider only and `NO_PROXY` is not evaluated. Requests to an API on the local machine (`localhost` or a loopback address) are never sent through a proxy, in both cases.
 
 Lists are read in pages of 250 entries. An import whose final read fails reports the error instead of a resource with an empty ID.
+
+## Request rate
+
+The provider sends at most 5 requests per second, whatever `-parallelism` is set to. A run therefore takes at least 200 ms per request, which adds up for a configuration with many resources.
+
+`api_rate_limit` changes the limit, `0` removes it:
+
+```hcl
+provider "myrasec" {
+  api_rate_limit = 20
+}
+```
+
+Raise the value with care. The platform in front of the API limits the requests of a client address as well. It refuses requests above its limit with HTTP status 429 and can block an address that keeps sending too fast for some time. Other runs behind the same address (CI runners, NAT) share that limit and that block. The provider retries a refused request, see [Transport](#transport). Lower the value when a run fails with status 429 or the API stops answering.
 
 ## Variables
 Some attributes in the resources require specific values, therefore we created a list of variables that you can import to your terraform project:

@@ -3,8 +3,10 @@ package myrasec
 import (
 	"context"
 
+	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
 
 // Provider retruns a terraform.ResourceProvider.
@@ -65,6 +67,13 @@ func newProvider() (*schema.Provider, *apiBaseURLGuard) {
 				Optional:    true,
 				DefaultFunc: schema.EnvDefaultFunc("MYRASEC_API_CACHE_TTL", 30),
 				Description: "API Cache TTL. Keep the default value. No change required.",
+			},
+			"api_rate_limit": {
+				Type:         schema.TypeInt,
+				Optional:     true,
+				DefaultFunc:  schema.EnvDefaultFunc("MYRASEC_API_RATE_LIMIT", myrasec.DefaultRateLimit),
+				ValidateFunc: validation.IntAtLeast(0),
+				Description:  "Maximum number of requests per second the provider sends to the API. A higher value shortens runs over large configurations as long as the API accepts the requests. 0 removes the limit.",
 			},
 			"proxy": {
 				Type:        schema.TypeString,
@@ -157,6 +166,7 @@ func providerConfigure(ctx context.Context, d *schema.ResourceData) (any, diag.D
 		Language:          d.Get("language").(string),
 		APIBaseURL:        d.Get("api_base_url").(string),
 		APICacheTTL:       d.Get("api_cache_ttl").(int),
+		APIRateLimit:      d.Get("api_rate_limit").(int),
 		APIRetryCount:     3,
 		APIRetrySleep:     1,
 		AllowInsecureHTTP: d.Get("allow_insecure_http").(bool),
