@@ -550,6 +550,9 @@ func resourceMyrasecDNSRecordRead(ctx context.Context, d *schema.ResourceData, m
 func resourceMyrasecDNSRecordUpdate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
 
+	// The subdomain of the record can go with it, see forgetDomainLookups.
+	defer forgetDomainLookups(meta, domainLookupBySubdomainName)
+
 	var diags diag.Diagnostics
 
 	recordID, err := strconv.Atoi(d.Id())
@@ -609,6 +612,9 @@ func resourceMyrasecDNSRecordUpdate(ctx context.Context, d *schema.ResourceData,
 // resourceMyrasecDNSRecordDelete ...
 func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
+
+	// The subdomain of the record can go with it, see forgetDomainLookups.
+	defer forgetDomainLookups(meta, domainLookupBySubdomainName)
 
 	var diags diag.Diagnostics
 
