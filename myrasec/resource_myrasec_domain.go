@@ -127,6 +127,9 @@ func resourceMyrasecDomain() *schema.Resource {
 func resourceMyrasecDomainCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
 
+	// The write can change what the lookups of domains answer, see forgetDomainLookups.
+	defer forgetDomainLookups(meta)
+
 	var diags diag.Diagnostics
 
 	domain, err := buildDomain(d)
@@ -237,6 +240,9 @@ func resourceMyrasecDomainRead(ctx context.Context, d *schema.ResourceData, meta
 func resourceMyrasecDomainUpdate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
 
+	// The write can change what the lookups of domains answer, see forgetDomainLookups.
+	defer forgetDomainLookups(meta)
+
 	var diags diag.Diagnostics
 
 	domain, err := buildDomain(d)
@@ -271,6 +277,9 @@ func resourceMyrasecDomainUpdate(ctx context.Context, d *schema.ResourceData, me
 // resourceMyrasecDomainDelete ...
 func resourceMyrasecDomainDelete(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
 	client := meta.(*myrasec.API)
+
+	// The write can change what the lookups of domains answer, see forgetDomainLookups.
+	defer forgetDomainLookups(meta)
 
 	var diags diag.Diagnostics
 

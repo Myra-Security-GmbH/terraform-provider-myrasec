@@ -26,7 +26,9 @@ import (
 func findDomainByDomainName(meta any, domainName string) (domain *myrasec.Domain, diags diag.Diagnostics) {
 
 	client := meta.(*myrasec.API)
-	domain, err := client.FetchDomain(domainName)
+	domain, err := rememberedDomain(client, domainLookupByDomainName, domainName, func() (*myrasec.Domain, error) {
+		return client.FetchDomain(domainName)
+	})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -193,7 +195,18 @@ func findDomainBySubdomainName(meta any, subDomainName string) (*myrasec.Domain,
 
 	client := meta.(*myrasec.API)
 
-	domain, err := client.FetchDomainForSubdomainName(subDomainName)
+	domain, err := rememberedDomain(client, domainLookupBySubdomainName, subDomainName, func() (*myrasec.Domain, error) {
+		domain, err := client.FetchDomainForSubdomainName(subDomainName)
+		if err != nil {
+			return nil, err
+		}
+
+		// REMOVEME
+		// NOTE: This is a temporary "fix"
+		time.Sleep(100 * time.Millisecond)
+
+		return domain, nil
+	})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -202,10 +215,6 @@ func findDomainBySubdomainName(meta any, subDomainName string) (*myrasec.Domain,
 		})
 		return nil, diags
 	}
-
-	// REMOVEME
-	// NOTE: This is a temporary "fix"
-	time.Sleep(100 * time.Millisecond)
 
 	return domain, diags
 }
