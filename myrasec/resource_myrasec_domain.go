@@ -129,6 +129,7 @@ func resourceMyrasecDomainCreate(ctx context.Context, d *schema.ResourceData, me
 
 	// The write can change what the lookups of domains answer, see forgetDomainLookups.
 	defer forgetDomainLookups(meta)
+	defer forgetDNSRecordLists(meta)
 
 	var diags diag.Diagnostics
 
@@ -242,6 +243,7 @@ func resourceMyrasecDomainUpdate(ctx context.Context, d *schema.ResourceData, me
 
 	// The write can change what the lookups of domains answer, see forgetDomainLookups.
 	defer forgetDomainLookups(meta)
+	defer forgetDNSRecordLists(meta)
 
 	var diags diag.Diagnostics
 
@@ -280,6 +282,7 @@ func resourceMyrasecDomainDelete(ctx context.Context, d *schema.ResourceData, me
 
 	// The write can change what the lookups of domains answer, see forgetDomainLookups.
 	defer forgetDomainLookups(meta)
+	defer forgetDNSRecordLists(meta)
 
 	var diags diag.Diagnostics
 
