@@ -126,6 +126,10 @@ func resourceMyrasecIPFilterCreate(ctx context.Context, d *schema.ResourceData, 
 	if diags.HasError() {
 		return diags
 	}
+
+	// The lists of the IP filters show the subdomain without the new filter
+	defer forgetRefreshLists(meta)
+
 	resp, err := client.CreateIPFilter(filter, domainID, subDomainName)
 	if err == nil {
 		setIPFilterData(d, resp, domainID)
@@ -153,8 +157,23 @@ func resourceMyrasecIPFilterCreate(ctx context.Context, d *schema.ResourceData, 
 	return diags
 }
 
-// resourceMyrasecIPFilterRead ...
+// resourceMyrasecIPFilterRead is the read of a refresh. It takes the filter from the list of
+// the IP filters of its subdomain where that saves the request for the filter, see
+// listedIPFilter.
 func resourceMyrasecIPFilterRead(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	return readIPFilter(ctx, d, meta, true)
+}
+
+// resourceMyrasecIPFilterReadByID reads the filter by its ID. It is the read of an import,
+// which looked the filter up by its ID a moment before.
+func resourceMyrasecIPFilterReadByID(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	return readIPFilter(ctx, d, meta, false)
+}
+
+// readIPFilter reads the filter into the state. With listed it asks the list of the IP
+// filters of the subdomain first. A filter the list does not show is read by ID, as without
+// listed: only that read says that a filter is gone.
+func readIPFilter(ctx context.Context, d *schema.ResourceData, meta any, listed bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	filterID, err := strconv.Atoi(d.Id())
@@ -172,9 +191,15 @@ func resourceMyrasecIPFilterRead(ctx context.Context, d *schema.ResourceData, me
 		return diags
 	}
 
-	filter, diags := findIPFilter(filterID, meta, subDomainName, domainID)
-	if diags.HasError() {
-		return diags
+	var filter *myrasec.IPFilter
+	if listed {
+		filter = listedIPFilter(ctx, meta, domainID, subDomainName, filterID)
+	}
+	if filter == nil {
+		filter, diags = findIPFilter(filterID, meta, subDomainName, domainID)
+		if diags.HasError() {
+			return diags
+		}
 	}
 
 	if filter == nil {
@@ -220,6 +245,9 @@ func resourceMyrasecIPFilterUpdate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
+	// The lists of the IP filters show the filter from before the update
+	defer forgetRefreshLists(meta)
+
 	filter, err = client.UpdateIPFilter(filter, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -257,6 +285,9 @@ func resourceMyrasecIPFilterDelete(ctx context.Context, d *schema.ResourceData, 
 	if diags.HasError() {
 		return diags
 	}
+
+	// The lists of the IP filters still show the filter
+	defer forgetRefreshLists(meta)
 
 	// The API takes the filter from the route and reads nothing of the request body.
 	_, err = client.DeleteIPFilter(&myrasec.IPFilter{ID: filterID}, domainID, subDomainName)
@@ -302,7 +333,7 @@ func resourceMyrasecIPFilterImport(ctx context.Context, d *schema.ResourceData, 
 	d.Set("filter_id", filter.ID)
 	d.Set("subdomain_name", subDomainName)
 
-	return finishImport(ctx, d, meta, resourceMyrasecIPFilterRead)
+	return finishImport(ctx, d, meta, resourceMyrasecIPFilterReadByID)
 }
 
 // buildIPFilter ...
@@ -342,6 +373,17 @@ func buildIPFilter(d *schema.ResourceData) (*myrasec.IPFilter, error) {
 	filter.ExpireDate = expireDate
 
 	return filter, nil
+}
+
+// listedIPFilter returns the filter from the list of the IP filters of its subdomain, see
+// listedRow. nil says nothing about the filter, the caller then reads it by ID.
+func listedIPFilter(ctx context.Context, meta any, domainID int, subDomainName string, filterID int) *myrasec.IPFilter {
+	client, _ := meta.(*myrasec.API)
+
+	return listedRow(ctx, meta, fmt.Sprintf("ip-filters/%d/%s", domainID, subDomainName), filterID, true, func(row myrasec.IPFilter) int { return row.ID },
+		func(ctx context.Context, params map[string]string) ([]myrasec.IPFilter, error) {
+			return client.ListIPFiltersContext(ctx, domainID, subDomainName, params)
+		})
 }
 
 // findIPFilter ...

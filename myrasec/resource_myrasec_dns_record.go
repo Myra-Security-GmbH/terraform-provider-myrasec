@@ -475,7 +475,7 @@ func resourceMyrasecDNSRecordCreate(ctx context.Context, d *schema.ResourceData,
 	}
 
 	// The lists of the DNS records show the domain without the new record
-	defer forgetDNSRecordLists(meta)
+	defer forgetRefreshLists(meta)
 
 	resp, err := client.CreateDNSRecord(record, domainID)
 	if err != nil {
@@ -576,7 +576,7 @@ func resourceMyrasecDNSRecordUpdate(ctx context.Context, d *schema.ResourceData,
 
 	// The subdomain of the record can go with it, see forgetDomainLookups.
 	defer forgetDomainLookups(meta, domainLookupBySubdomainName)
-	defer forgetDNSRecordLists(meta)
+	defer forgetRefreshLists(meta)
 
 	var diags diag.Diagnostics
 
@@ -640,7 +640,7 @@ func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData,
 
 	// The subdomain of the record can go with it, see forgetDomainLookups.
 	defer forgetDomainLookups(meta, domainLookupBySubdomainName)
-	defer forgetDNSRecordLists(meta)
+	defer forgetRefreshLists(meta)
 
 	var diags diag.Diagnostics
 
@@ -815,6 +815,18 @@ func buildUpstreamOptions(upstream any) (*myrasec.UpstreamOptions, error) {
 	}
 
 	return options, nil
+}
+
+// listedDNSRecord returns the record from the list of the DNS records of its domain, see
+// listedRow. nil says nothing about the record, the caller then reads it by ID. The list is
+// not ordered: the endpoint orders the records by their type and their ID.
+func listedDNSRecord(ctx context.Context, meta any, domainID int, recordID int) *myrasec.DNSRecord {
+	client, _ := meta.(*myrasec.API)
+
+	return listedRow(ctx, meta, fmt.Sprintf("dns-records/%d", domainID), recordID, false, func(row myrasec.DNSRecord) int { return row.ID },
+		func(ctx context.Context, params map[string]string) ([]myrasec.DNSRecord, error) {
+			return client.ListDNSRecordsContext(ctx, domainID, params)
+		})
 }
 
 // findDNSRecord ...
