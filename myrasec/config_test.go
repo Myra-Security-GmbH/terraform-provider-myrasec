@@ -11,9 +11,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 func TestValidateAPIBaseURL(t *testing.T) {
@@ -475,6 +477,105 @@ func TestProviderConfigureProxy(t *testing.T) {
 			seen, otherSeen, apiSeen := proxy.requests(), other.requests(), api.requests()
 			if err != nil || len(seen) != wantProxy || len(otherSeen) != 0 || len(apiSeen) != wantAPI {
 				t.Fatalf("err=%v, proxy saw %v, other proxy saw %v, API saw %v", err, seen, otherSeen, apiSeen)
+			}
+		})
+	}
+}
+
+// TestProviderConfigureRateLimit covers the provider attribute end to end: the client paces
+// its requests at 5 per second unless api_rate_limit says otherwise, in the configuration or
+// through the environment. 0 removes the limit.
+func TestProviderConfigureRateLimit(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"error": false, "data": []}`))
+	}))
+	t.Cleanup(server.Close)
+
+	for _, tc := range []struct {
+		name string
+		// config is the value of the attribute, nil leaves it out.
+		config any
+		env    string
+		// The first request is sent at once, each further one waits for its turn.
+		requests int
+		atLeast  time.Duration
+		below    time.Duration
+	}{
+		{name: "5 requests per second by default", requests: 3, atLeast: 380 * time.Millisecond, below: 2 * time.Second},
+		{name: "configuration", config: 50, requests: 11, atLeast: 190 * time.Millisecond, below: time.Second},
+		{name: "environment", env: "50", requests: 11, atLeast: 190 * time.Millisecond, below: time.Second},
+		{name: "configuration wins", config: 50, env: "1", requests: 11, atLeast: 190 * time.Millisecond, below: time.Second},
+		// At the default 11 requests take 2 seconds.
+		{name: "0 removes the limit", config: 0, requests: 11, below: time.Second},
+		{name: "0 in the environment removes the limit", env: "0", requests: 11, below: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MYRASEC_API_RATE_LIMIT", tc.env)
+			raw := map[string]any{
+				"api_token":    "token",
+				"api_base_url": server.URL + "/%s",
+				// Without the cache every call is a request.
+				"api_cache_ttl": 0,
+			}
+			if tc.config != nil {
+				raw["api_rate_limit"] = tc.config
+			}
+
+			d := schema.TestResourceDataRaw(t, Provider().Schema, raw)
+			meta, diags := providerConfigure(context.Background(), d)
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			client := meta.(*myrasec.API)
+
+			hits.Store(0)
+			start := time.Now()
+			for range tc.requests {
+				if _, err := client.ListDomainsContext(context.Background(), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			elapsed := time.Since(start)
+
+			if elapsed < tc.atLeast || elapsed >= tc.below {
+				t.Errorf("%d requests took %s, want at least %s and less than %s", tc.requests, elapsed, tc.atLeast, tc.below)
+			}
+			if got := int(hits.Load()); got != tc.requests {
+				t.Errorf("requests = %d, want %d", got, tc.requests)
+			}
+		})
+	}
+}
+
+// TestProviderValidateRateLimit pins what the provider accepts for api_rate_limit: whole
+// numbers from 0, also as the text the environment brings.
+func TestProviderValidateRateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		config  any
+		env     string
+		wantErr bool
+	}{
+		{name: "not set"},
+		{name: "0", config: 0},
+		{name: "above the default", config: 50},
+		{name: "negative", config: -1, wantErr: true},
+		{name: "environment", env: "50"},
+		{name: "negative in the environment", env: "-1", wantErr: true},
+		{name: "no number in the environment", env: "fast", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MYRASEC_API_RATE_LIMIT", tc.env)
+			raw := map[string]any{"api_token": "token"}
+			if tc.config != nil {
+				raw["api_rate_limit"] = tc.config
+			}
+
+			diags := Provider().Validate(terraform.NewResourceConfigRaw(raw))
+			if diags.HasError() != tc.wantErr {
+				t.Fatalf("error = %v, want error %v", diags, tc.wantErr)
 			}
 		})
 	}
