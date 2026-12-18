@@ -170,6 +170,9 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 	}
 	defer unlock()
 
+	// The lists of the redirects show the subdomain without the new redirect
+	defer forgetRefreshLists(meta)
+
 	if !sortConfigured(d) {
 		sort, err := sortBehindSiblings(map[string]string{}, idOfRedirect, sortOfRedirect, 0, func(params map[string]string) ([]myrasec.Redirect, error) {
 			return client.ListRedirectsContext(ctx, domainID, subDomainName, params)
@@ -188,7 +191,7 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 		}
 
 		d.SetId(fmt.Sprintf("%d", resp.ID))
-		diags = resourceMyrasecRedirectRead(ctx, d, meta)
+		diags = readRedirect(ctx, d, meta, false)
 		if !diags.HasError() && d.Id() == "" {
 			// The request created the redirect although the read does not find it. With its ID
 			// Terraform keeps the resource as tainted and the next apply replaces it. Without
@@ -212,7 +215,7 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 	}
 
 	d.SetId(fmt.Sprintf("%d", redirect.ID))
-	diags = resourceMyrasecRedirectRead(ctx, d, meta)
+	diags = readRedirect(ctx, d, meta, false)
 
 	// This run did not create the redirect. A create that ends with an error keeps no ID of
 	// it: kept as tainted, the next apply would delete an object that is not its own.
@@ -227,8 +230,23 @@ func resourceMyrasecRedirectCreate(ctx context.Context, d *schema.ResourceData, 
 	return diags
 }
 
-// resourceMyrasecRedirectRead ...
+// resourceMyrasecRedirectRead is the read of a refresh. It takes the redirect from the list
+// of the redirects of its subdomain where that saves the request for the redirect, see
+// listedRedirect.
 func resourceMyrasecRedirectRead(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	return readRedirect(ctx, d, meta, true)
+}
+
+// resourceMyrasecRedirectReadByID reads the redirect by its ID. It is the read of an import,
+// which looked the redirect up by its ID a moment before.
+func resourceMyrasecRedirectReadByID(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	return readRedirect(ctx, d, meta, false)
+}
+
+// readRedirect reads the redirect into the state. With listed it asks the list of the
+// redirects of the subdomain first. A redirect the list does not show is read by ID, as
+// without listed: only that read says that a redirect is gone.
+func readRedirect(ctx context.Context, d *schema.ResourceData, meta any, listed bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	redirectID, err := strconv.Atoi(d.Id())
@@ -246,9 +264,15 @@ func resourceMyrasecRedirectRead(ctx context.Context, d *schema.ResourceData, me
 		return diags
 	}
 
-	redirect, diags := findRedirect(redirectID, meta, subDomainName, domainID)
-	if diags.HasError() {
-		return diags
+	var redirect *myrasec.Redirect
+	if listed {
+		redirect = listedRedirect(ctx, meta, domainID, subDomainName, redirectID)
+	}
+	if redirect == nil {
+		redirect, diags = findRedirect(redirectID, meta, subDomainName, domainID)
+		if diags.HasError() {
+			return diags
+		}
 	}
 
 	if redirect == nil {
@@ -299,6 +323,10 @@ func resourceMyrasecRedirectUpdate(ctx context.Context, d *schema.ResourceData, 
 		return waited
 	}
 	defer unlock()
+
+	// The lists of the redirects show the redirect from before the update. They also show the
+	// old sort of a redirect the API moves out of the way of this one.
+	defer forgetRefreshLists(meta)
 
 	// Without a configured sort the update sends the value the API holds now. The one of the
 	// state can be older: the API moves a redirect when another one asks for its value.
@@ -352,6 +380,9 @@ func resourceMyrasecRedirectDelete(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
+	// The lists of the redirects still show the redirect
+	defer forgetRefreshLists(meta)
+
 	// The API takes the redirect from the route. The other stored values are not needed, so
 	// one of them that cannot be read does not stand in the way of the destroy.
 	_, err = client.DeleteRedirect(&myrasec.Redirect{ID: redirectID}, domainID, subDomainName)
@@ -397,7 +428,7 @@ func resourceMyrasecRedirectImport(ctx context.Context, d *schema.ResourceData, 
 	d.Set("redirect_id", redirect.ID)
 	d.Set("subdomain_name", redirect.SubDomainName)
 
-	return finishImport(ctx, d, meta, resourceMyrasecRedirectRead)
+	return finishImport(ctx, d, meta, resourceMyrasecRedirectReadByID)
 }
 
 // buildRedirect ...
@@ -436,6 +467,17 @@ func buildRedirect(d *schema.ResourceData) (*myrasec.Redirect, error) {
 	redirect.Modified = modified
 
 	return redirect, nil
+}
+
+// listedRedirect returns the redirect from the list of the redirects of its subdomain, see
+// listedRow. nil says nothing about the redirect, the caller then reads it by ID.
+func listedRedirect(ctx context.Context, meta any, domainID int, subDomainName string, redirectID int) *myrasec.Redirect {
+	client, _ := meta.(*myrasec.API)
+
+	return listedRow(ctx, meta, fmt.Sprintf("redirects/%d/%s", domainID, subDomainName), redirectID, true, idOfRedirect,
+		func(ctx context.Context, params map[string]string) ([]myrasec.Redirect, error) {
+			return client.ListRedirectsContext(ctx, domainID, subDomainName, params)
+		})
 }
 
 // findRedirect ...

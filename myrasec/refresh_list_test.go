@@ -16,15 +16,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
-// dnsRecordListClient is dnsRecordClient with a client that caches answers, which is what
-// lets the refresh of a DNS record use the list. The client sends without a rate limit.
-func dnsRecordListClient(t *testing.T, answers map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API) {
+// refreshListClient is lifecycleClient with a client that caches answers, which is what lets
+// a refresh take objects from a list. The client sends without a rate limit.
+func refreshListClient(t *testing.T, answers map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API) {
 	t.Helper()
 	if answers == nil {
 		answers = map[string]lifecycleAnswer{}
-	}
-	if _, ok := answers[lifecycleDomainList]; !ok {
-		answers[lifecycleDomainList] = lifecycleDomains(dnsRecordForward.row(), dnsRecordReverse.row())
 	}
 	api := &lifecycleAPI{t: t, answers: answers}
 	server := httptest.NewServer(api)
@@ -36,6 +33,18 @@ func dnsRecordListClient(t *testing.T, answers map[string]lifecycleAnswer) (*lif
 	}
 	client.SetRateLimit(0)
 	return api, client
+}
+
+// dnsRecordListClient is refreshListClient with the lookup of the domains of dnsRecordClient.
+func dnsRecordListClient(t *testing.T, answers map[string]lifecycleAnswer) (*lifecycleAPI, *myrasec.API) {
+	t.Helper()
+	if answers == nil {
+		answers = map[string]lifecycleAnswer{}
+	}
+	if _, ok := answers[lifecycleDomainList]; !ok {
+		answers[lifecycleDomainList] = lifecycleDomains(dnsRecordForward.row(), dnsRecordReverse.row())
+	}
+	return refreshListClient(t, answers)
 }
 
 // dnsRecordRow is the record of the domain 1 with the passed ID the way the API returns it.
@@ -150,14 +159,14 @@ func TestDNSRecordRefreshOfManyRecordsSendsOneRequest(t *testing.T) {
 
 // TestDNSRecordRefreshRequestsAPageForEveryFourthMiss pins the price of the records the
 // pages that are held do not show. Each one costs its read by ID. The first read of the
-// domain and every dnsRecordListMisses-th one of them after it cost a page on top. No read
+// domain and every refreshListMisses-th one of them after it cost a page on top. No read
 // ever requests the rest of the list.
 func TestDNSRecordRefreshRequestsAPageForEveryFourthMiss(t *testing.T) {
 	t.Parallel()
 
 	// Three pages. The records are read from the end, so each one is on the last page.
 	const count = 2*listPageSize + 100
-	const reads = 2*dnsRecordListMisses + 1
+	const reads = 2*refreshListMisses + 1
 	answers := map[string]lifecycleAnswer{dnsRecordForward.list(): lifecyclePages(dnsRecordRows(count))}
 	for i := range reads {
 		answers[dnsRecordSingle(count-i)] = lifecycleData(dnsRecordRow(count - i))
@@ -173,8 +182,8 @@ func TestDNSRecordRefreshRequestsAPageForEveryFourthMiss(t *testing.T) {
 			// The third page shows the record
 			pages = append(pages, "3")
 			want = []string{dnsRecordForward.list()}
-		case i%dnsRecordListMisses == 0:
-			pages = append(pages, strconv.Itoa(i/dnsRecordListMisses+1))
+		case i%refreshListMisses == 0:
+			pages = append(pages, strconv.Itoa(i/refreshListMisses+1))
 			want = []string{dnsRecordForward.list(), dnsRecordSingle(id)}
 		}
 
@@ -347,7 +356,7 @@ func TestDNSRecordWritesDropTheLists(t *testing.T) {
 				t.Fatalf("state before the write = %v, want the TTL 300", state)
 			}
 			tc.write(t, api, client)
-			if lists := dnsRecordListsOf(client); len(lists.lists) != 0 {
+			if lists := refreshListsOf(client); len(lists.lists) != 0 {
 				t.Errorf("lists after the write = %d, want none", len(lists.lists))
 			}
 
@@ -422,18 +431,18 @@ func TestDNSRecordPageOnItsWayIsNotKeptAfterAWrite(t *testing.T) {
 	go func() { found <- listedDNSRecord(context.Background(), client, 1, 2) }()
 
 	<-requested
-	forgetDNSRecordLists(client)
+	forgetRefreshLists(client)
 	close(release)
 
 	if record := <-found; record != nil {
 		t.Errorf("record = %v, want none from a page that was requested before the write", record)
 	}
-	lists := dnsRecordListsOf(client)
+	lists := refreshListsOf(client)
 	lists.mu.Lock()
 	defer lists.mu.Unlock()
-	for domain, list := range lists.lists {
+	for key, list := range lists.lists {
 		if len(list.pages) != 0 {
-			t.Errorf("the list of the domain %d holds %d pages, want none", domain, len(list.pages))
+			t.Errorf("the list %s holds %d pages, want none", key, len(list.pages))
 		}
 	}
 }
@@ -443,9 +452,9 @@ type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// TestDNSRecordListPages pins which pages a list uses, which one it requests next and what
+// TestRefreshListPages pins which pages a list uses, which one it requests next and what
 // a page that is not full does to the pages behind it.
-func TestDNSRecordListPages(t *testing.T) {
+func TestRefreshListPages(t *testing.T) {
 	t.Parallel()
 
 	const ttl = 30 * time.Second
@@ -457,22 +466,27 @@ func TestDNSRecordListPages(t *testing.T) {
 		}
 		return records
 	}
-	holds := func(list *dnsRecordList, now time.Time, id int) bool { return list.find(id, now, ttl) != nil }
+	holds := func(list *refreshList, now time.Time, id int) bool {
+		return listedIn[myrasec.DNSRecord](list, id, now, ttl) != nil
+	}
+	store := func(list *refreshList, page int, rows []myrasec.DNSRecord, loaded time.Time) {
+		storeRefreshListPage(list, page, rows, func(row myrasec.DNSRecord) int { return row.ID }, loaded)
+	}
 
 	t.Run("an empty list asks for the first page", func(t *testing.T) {
-		list := &dnsRecordList{}
+		list := &refreshList{}
 		if got := list.next(start, ttl); got != 1 {
 			t.Errorf("next = %d, want 1", got)
 		}
 	})
 
 	t.Run("a full page is followed by the next one, a page that is not full ends the list", func(t *testing.T) {
-		list := &dnsRecordList{}
-		list.store(1, rows(1, listPageSize), start)
+		list := &refreshList{}
+		store(list, 1, rows(1, listPageSize), start)
 		if got := list.next(start, ttl); got != 2 {
 			t.Errorf("next after a full page = %d, want 2", got)
 		}
-		list.store(2, rows(listPageSize+1, 10), start)
+		store(list, 2, rows(listPageSize+1, 10), start)
 		if got := list.next(start, ttl); got != 0 {
 			t.Errorf("next after a page that is not full = %d, want 0", got)
 		}
@@ -482,9 +496,9 @@ func TestDNSRecordListPages(t *testing.T) {
 	})
 
 	t.Run("a page is used for the TTL and then requested again", func(t *testing.T) {
-		list := &dnsRecordList{}
-		list.store(1, rows(1, listPageSize), start)
-		list.store(2, rows(listPageSize+1, 10), start.Add(20*time.Second))
+		list := &refreshList{}
+		store(list, 1, rows(1, listPageSize), start)
+		store(list, 2, rows(listPageSize+1, 10), start.Add(20*time.Second))
 
 		last := start.Add(ttl - time.Nanosecond)
 		if !holds(list, last, 1) || list.next(last, ttl) != 0 {
@@ -501,19 +515,19 @@ func TestDNSRecordListPages(t *testing.T) {
 			t.Errorf("next = %d, want the page that is too old", got)
 		}
 
-		list.store(1, rows(1, listPageSize), expired)
+		store(list, 1, rows(1, listPageSize), expired)
 		if !holds(list, expired, 1) || list.next(expired, ttl) != 0 {
 			t.Error("the page that was requested again is not used")
 		}
 	})
 
 	t.Run("a page that is no longer full drops the pages behind it", func(t *testing.T) {
-		list := &dnsRecordList{}
-		list.store(1, rows(1, listPageSize), start)
-		list.store(2, rows(listPageSize+1, listPageSize), start)
-		list.store(3, rows(2*listPageSize+1, 5), start)
+		list := &refreshList{}
+		store(list, 1, rows(1, listPageSize), start)
+		store(list, 2, rows(listPageSize+1, listPageSize), start)
+		store(list, 3, rows(2*listPageSize+1, 5), start)
 
-		list.store(1, rows(1, 7), start.Add(ttl))
+		store(list, 1, rows(1, 7), start.Add(ttl))
 		if len(list.pages) != 1 || list.next(start.Add(ttl), ttl) != 0 {
 			t.Errorf("pages = %d, want the one page that ends the list", len(list.pages))
 		}
@@ -523,52 +537,52 @@ func TestDNSRecordListPages(t *testing.T) {
 	})
 
 	t.Run("a last page that became full is followed by the next one", func(t *testing.T) {
-		list := &dnsRecordList{}
-		list.store(1, rows(1, 10), start)
-		list.store(1, rows(1, listPageSize), start.Add(ttl))
+		list := &refreshList{}
+		store(list, 1, rows(1, 10), start)
+		store(list, 1, rows(1, listPageSize), start.Add(ttl))
 		if got := list.next(start.Add(ttl), ttl); got != 2 {
 			t.Errorf("next = %d, want 2", got)
 		}
 	})
 
 	t.Run("a page that repeats the one before ends the list", func(t *testing.T) {
-		list := &dnsRecordList{}
-		list.store(1, rows(1, listPageSize), start)
-		list.store(2, rows(1, listPageSize), start)
+		list := &refreshList{}
+		store(list, 1, rows(1, listPageSize), start)
+		store(list, 2, rows(1, listPageSize), start)
 		if got := list.next(start, ttl); got != 0 {
 			t.Errorf("next = %d, want 0: the endpoint ignores the page parameter", got)
 		}
 	})
 
 	t.Run("a record without an ID is not held", func(t *testing.T) {
-		list := &dnsRecordList{}
-		list.store(1, []myrasec.DNSRecord{{ID: 0}, {ID: 4}}, start)
+		list := &refreshList{}
+		store(list, 1, []myrasec.DNSRecord{{ID: 0}, {ID: 4}}, start)
 		if holds(list, start, 0) || !holds(list, start, 4) {
 			t.Error("the list does not hold exactly the record with an ID")
 		}
 	})
 }
 
-// TestUseDNSRecordLists pins which clients use the lists.
-func TestUseDNSRecordLists(t *testing.T) {
+// TestUseRefreshLists pins which clients use the lists.
+func TestUseRefreshLists(t *testing.T) {
 	t.Parallel()
 
 	_, cached := dnsRecordListClient(t, nil)
-	if lists := dnsRecordListsOf(cached); lists == nil || lists.ttl != 30*time.Second {
+	if lists := refreshListsOf(cached); lists == nil || lists.ttl != 30*time.Second {
 		t.Errorf("lists of a client with api_cache_ttl = 30: %+v, want lists with a TTL of 30 s", lists)
 	}
 
 	_, plain := dnsRecordClient(t, nil)
-	if lists := dnsRecordListsOf(plain); lists != nil {
+	if lists := refreshListsOf(plain); lists != nil {
 		t.Errorf("lists of a client without the response cache: %+v, want none", lists)
 	}
-	if lists := dnsRecordListsOf(nil); lists != nil {
+	if lists := refreshListsOf(nil); lists != nil {
 		t.Errorf("lists without a client: %+v, want none", lists)
 	}
 
 	// Neither call does anything
-	forgetDNSRecordLists(plain)
-	forgetDNSRecordLists(nil)
+	forgetRefreshLists(plain)
+	forgetRefreshLists(nil)
 	if record := listedDNSRecord(context.Background(), plain, 1, 5); record != nil {
 		t.Errorf("record from the list of a client without lists = %v, want none", record)
 	}
