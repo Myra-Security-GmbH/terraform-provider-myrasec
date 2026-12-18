@@ -474,6 +474,9 @@ func resourceMyrasecDNSRecordCreate(ctx context.Context, d *schema.ResourceData,
 		return domainDiag
 	}
 
+	// The lists of the DNS records show the domain without the new record
+	defer forgetDNSRecordLists(meta)
+
 	resp, err := client.CreateDNSRecord(record, domainID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
@@ -489,7 +492,7 @@ func resourceMyrasecDNSRecordCreate(ctx context.Context, d *schema.ResourceData,
 	}
 
 	d.SetId(fmt.Sprintf("%d", resp.ID))
-	diags = resourceMyrasecDNSRecordRead(ctx, d, meta)
+	diags = readDNSRecord(ctx, d, meta, false)
 	if !diags.HasError() && d.Id() == "" {
 		// The request created the record although the read does not find it. With its ID
 		// Terraform keeps the resource as tainted and the next apply replaces it. Without
@@ -501,8 +504,23 @@ func resourceMyrasecDNSRecordCreate(ctx context.Context, d *schema.ResourceData,
 	return diags
 }
 
-// resourceMyrasecDNSRecordRead ...
+// resourceMyrasecDNSRecordRead is the read of a refresh. It takes the record from the list of
+// the DNS records of its domain where that saves the request for the record, see
+// listedDNSRecord.
 func resourceMyrasecDNSRecordRead(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	return readDNSRecord(ctx, d, meta, true)
+}
+
+// resourceMyrasecDNSRecordReadByID reads the record by its ID. It is the read of an import,
+// which looked the record up by its ID a moment before.
+func resourceMyrasecDNSRecordReadByID(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	return readDNSRecord(ctx, d, meta, false)
+}
+
+// readDNSRecord reads the record into the state. With listed it asks the list of the DNS
+// records of the domain first. A record the list does not show is read by ID, as without
+// listed: only that read says that a record is gone.
+func readDNSRecord(ctx context.Context, d *schema.ResourceData, meta any, listed bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	name, ok := d.GetOk("domain_name")
@@ -531,9 +549,15 @@ func resourceMyrasecDNSRecordRead(ctx context.Context, d *schema.ResourceData, m
 		return domainDiag
 	}
 
-	record, diags := findDNSRecord(recordID, meta, domainID)
-	if diags.HasError() {
-		return diags
+	var record *myrasec.DNSRecord
+	if listed {
+		record = listedDNSRecord(ctx, meta, domainID, recordID)
+	}
+	if record == nil {
+		record, diags = findDNSRecord(recordID, meta, domainID)
+		if diags.HasError() {
+			return diags
+		}
 	}
 
 	if record == nil {
@@ -552,6 +576,7 @@ func resourceMyrasecDNSRecordUpdate(ctx context.Context, d *schema.ResourceData,
 
 	// The subdomain of the record can go with it, see forgetDomainLookups.
 	defer forgetDomainLookups(meta, domainLookupBySubdomainName)
+	defer forgetDNSRecordLists(meta)
 
 	var diags diag.Diagnostics
 
@@ -615,6 +640,7 @@ func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData,
 
 	// The subdomain of the record can go with it, see forgetDomainLookups.
 	defer forgetDomainLookups(meta, domainLookupBySubdomainName)
+	defer forgetDNSRecordLists(meta)
 
 	var diags diag.Diagnostics
 
@@ -686,7 +712,7 @@ func resourceMyrasecDNSRecordImport(ctx context.Context, d *schema.ResourceData,
 	d.Set("record_id", record.ID)
 	d.Set("domain_name", domainName)
 
-	return finishImport(ctx, d, meta, resourceMyrasecDNSRecordRead)
+	return finishImport(ctx, d, meta, resourceMyrasecDNSRecordReadByID)
 }
 
 // buildDNSRecord ...

@@ -212,6 +212,9 @@ func (c Config) Client() (*myrasec.API, error) {
 	if c.APICacheTTL > 0 {
 		api.EnableCaching()
 		api.SetCachingTTL(c.APICacheTTL)
+		// The refresh takes DNS records from the list of their domain for as long as the
+		// response cache keeps an answer
+		useDNSRecordLists(api, time.Duration(c.APICacheTTL)*time.Second)
 	}
 
 	if c.APIRetryCount > myrasec.DefaultRetryCount {
