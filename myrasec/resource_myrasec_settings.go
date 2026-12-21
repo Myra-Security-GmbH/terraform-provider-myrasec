@@ -505,9 +505,11 @@ func resourceMyrasecSettings() *schema.Resource {
 				},
 			},
 		},
+		// A settings write is sent alone and waits for its turn, see writeOrder. The wait is
+		// part of the operation, so the operation gets more time than a single request.
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(settingsWriteTimeout),
+			Update: schema.DefaultTimeout(settingsWriteTimeout),
 		},
 		CustomizeDiff: resourceCustomizeDiffSettings,
 	}
@@ -638,7 +640,7 @@ func resourceMyrasecSettingsCreate(ctx context.Context, d *schema.ResourceData, 
 	}
 	resetStoredFeatureSettings(settings, settingsLevel(current, "domain"))
 
-	err = retrySettingsWrite(ctx, "subdomain "+subDomainName, func() error {
+	err = retrySettingsWrite(ctx, "subdomain "+subDomainName, func(ctx context.Context) error {
 		_, err := client.UpdateSettingsPartialContext(ctx, settings, domainID, subDomainName)
 		return err
 	})
@@ -758,7 +760,7 @@ func resourceMyrasecSettingsUpdate(ctx context.Context, d *schema.ResourceData, 
 	// update failed. The next refresh reads them back.
 	d.Partial(true)
 
-	err = retrySettingsWrite(ctx, "subdomain "+subDomainName, func() error {
+	err = retrySettingsWrite(ctx, "subdomain "+subDomainName, func(ctx context.Context) error {
 		_, err := client.UpdateSettingsPartialContext(ctx, settings, domainID, subDomainName)
 		return err
 	})
@@ -802,7 +804,7 @@ func resourceMyrasecSettingsDelete(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
-	err = retrySettingsWrite(ctx, "subdomain "+subDomainName, func() error {
+	err = retrySettingsWrite(ctx, "subdomain "+subDomainName, func(ctx context.Context) error {
 		_, err := client.UpdateSettingsPartialContext(ctx, settings, domainID, subDomainName)
 		return err
 	})

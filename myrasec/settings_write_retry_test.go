@@ -67,7 +67,7 @@ func TestRetrySettingsWrite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			err := retrySettingsWrite(context.Background(), "subdomain www.example.com", func() error {
+			err := retrySettingsWrite(context.Background(), "subdomain www.example.com", func(context.Context) error {
 				calls++
 				return tc.answers[calls-1]
 			})
@@ -98,7 +98,7 @@ func TestRetrySettingsWriteEndsWithItsContext(t *testing.T) {
 	calls := 0
 	done := make(chan error, 1)
 	go func() {
-		done <- retrySettingsWrite(ctx, "subdomain www.example.com", func() error {
+		done <- retrySettingsWrite(ctx, "subdomain www.example.com", func(context.Context) error {
 			calls++
 			// The context ends after the attempt has returned, during the wait.
 			time.AfterFunc(50*time.Millisecond, cancel)
@@ -126,7 +126,7 @@ func TestRetrySettingsWriteWaitsLongerEveryTime(t *testing.T) {
 	withSettingsRetryWait(t, 40*time.Millisecond)
 
 	start := time.Now()
-	err := retrySettingsWrite(context.Background(), "subdomain www.example.com", func() error {
+	err := retrySettingsWrite(context.Background(), "subdomain www.example.com", func(context.Context) error {
 		return &myrasec.APIError{StatusCode: http.StatusInternalServerError}
 	})
 	if err == nil {

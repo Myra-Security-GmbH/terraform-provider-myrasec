@@ -51,6 +51,10 @@ The following arguments are supported in the `provider` block. Most of them can 
 
 The provider refuses redirects from `https` to `http` and redirects to another host. Requests that fail with HTTP status 429 are retried, with the delay from the `Retry-After` header when the API sends one. Read requests are also retried on 500, 502, 503 and 504. Write requests are retried on 503 only when the response carries `Retry-After`, and never on 500, 502 and 504, as the API may have applied them already.
 
+The writes of `myrasec_settings` and `myrasec_tag_settings` are the exception. The API was seen to answer such a write with HTTP status 500 while other writes were on their way. The provider therefore sends a settings write alone: its other writes wait until that write has its answer, whatever `-parallelism` is set to. Reads are not held back. This covers the writes of one provider configuration. The writes of another configuration (an alias), of another Terraform run and of other API clients are not held back, so a settings write that is answered with 500 all the same is sent up to three times. It sets every setting to an absolute value, so a repeated write applies nothing twice.
+
+A write that waits for its turn uses up the time of its operation (the `timeouts` block of the resource). Settings writes are sent one after the other. The create and the update of `myrasec_settings` and `myrasec_tag_settings` therefore have 5 minutes by default instead of 30 seconds.
+
 Without `proxy` the requests follow the proxy settings of the environment (`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`). A configured `proxy` replaces them for this provider only and `NO_PROXY` is not evaluated. Requests to an API on the local machine (`localhost` or a loopback address) are never sent through a proxy, in both cases.
 
 Lists are read in pages of 250 entries. An import whose final read fails reports the error instead of a resource with an empty ID.

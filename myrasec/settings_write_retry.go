@@ -25,15 +25,20 @@ var settingsWriteRetryWait = time.Second
 // setting to an absolute value, so a repeated write applies nothing twice. The API client
 // repeats such an answer for reads only. Every other error ends the write at once.
 //
+// write gets a context that marks its request as a write of settings. The provider sends
+// such a write alone, see writeOrder, so the writes of the same run do not cause that answer.
+// The repeat remains for the writes of other clients of the API.
+//
 // level names the subdomain or the tag in the log. When the context ends during the wait,
 // the write ends with the answer of the API. A repeated attempt that gets no answer at all,
 // for example because the context ended, is reported together with the answer that caused
 // the repeat.
-func retrySettingsWrite(ctx context.Context, level string, write func() error) error {
+func retrySettingsWrite(ctx context.Context, level string, write func(ctx context.Context) error) error {
 	var serverError error
+	writeCtx := asSettingsWrite(ctx)
 
 	for attempt := 1; ; attempt++ {
-		err := write()
+		err := write(writeCtx)
 		if err == nil {
 			return nil
 		}
