@@ -466,9 +466,11 @@ func resourceMyrasecTagSettings() *schema.Resource {
 				},
 			},
 		},
+		// A settings write is sent alone and waits for its turn, see writeOrder. The wait is
+		// part of the operation, so the operation gets more time than a single request.
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(settingsWriteTimeout),
+			Update: schema.DefaultTimeout(settingsWriteTimeout),
 		},
 		CustomizeDiff: resourceCustomizeDiffTagSettings,
 	}
@@ -550,7 +552,7 @@ func resourceMyrasecTagSettingsCreate(ctx context.Context, d *schema.ResourceDat
 	}
 	resetStoredFeatureSettings(settings, settingsLevel(current, "settings"))
 
-	err = retrySettingsWrite(ctx, fmt.Sprintf("tag %d", tag.ID), func() error {
+	err = retrySettingsWrite(ctx, fmt.Sprintf("tag %d", tag.ID), func(ctx context.Context) error {
 		_, err := client.UpdateTagSettingsPartialContext(ctx, settings, tag.ID)
 		return err
 	})
@@ -668,7 +670,7 @@ func resourceMyrasecTagSettingsUpdate(ctx context.Context, d *schema.ResourceDat
 	// set the tag does not store.
 	d.Partial(true)
 
-	err = retrySettingsWrite(ctx, fmt.Sprintf("tag %d", tag.ID), func() error {
+	err = retrySettingsWrite(ctx, fmt.Sprintf("tag %d", tag.ID), func(ctx context.Context) error {
 		_, err := client.UpdateTagSettingsPartialContext(ctx, settings, tag.ID)
 		return err
 	})
@@ -723,7 +725,7 @@ func resourceMyrasecTagSettingsDelete(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
-	err = retrySettingsWrite(ctx, fmt.Sprintf("tag %d", tag.ID), func() error {
+	err = retrySettingsWrite(ctx, fmt.Sprintf("tag %d", tag.ID), func(ctx context.Context) error {
 		_, err := client.UpdateTagSettingsPartialContext(ctx, settings, tag.ID)
 		return err
 	})

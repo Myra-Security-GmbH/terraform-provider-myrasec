@@ -133,17 +133,17 @@ func parseProxyURL(proxy string) (*url.URL, error) {
 	return u, nil
 }
 
-// apiRequestTimeout limits one API request. It is the value the API client sets on the HTTP
-// client it creates itself.
+// apiRequestTimeout limits one API request, from the moment it is sent. It is the value the
+// API client sets on the HTTP client it creates itself.
 const apiRequestTimeout = 30 * time.Second
 
-// newProxyHTTPClient returns an HTTP client that sends its requests through the passed proxy.
-// It starts from the default transport to keep its timeouts and connection settings.
+// newProxyTransport returns a transport that sends its requests through the passed proxy. It
+// starts from the default transport to keep its timeouts and connection settings.
 //
 // A request to the local machine never goes through the proxy, like with the proxy settings
 // of the environment. Plain http is accepted for such an API without the opt-in because the
 // request stays on the machine, through a proxy the API credentials would leave it.
-func newProxyHTTPClient(proxyURL *url.URL) (*http.Client, error) {
+func newProxyTransport(proxyURL *url.URL) (*http.Transport, error) {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return nil, fmt.Errorf("can not configure the proxy, the default HTTP transport is a %T", http.DefaultTransport)
@@ -157,7 +157,7 @@ func newProxyHTTPClient(proxyURL *url.URL) (*http.Client, error) {
 		return proxyURL, nil
 	}
 
-	return &http.Client{Timeout: apiRequestTimeout, Transport: transport}, nil
+	return transport, nil
 }
 
 // isLoopbackHost reports whether host names the local machine: localhost or a loopback IP
@@ -195,21 +195,22 @@ func (c Config) Client() (*myrasec.API, error) {
 	api.BaseURL = c.APIBaseURL
 	api.SetInsecureHTTP(c.AllowInsecureHTTP)
 
-	// Without a configured proxy the client keeps the default transport, which reads the proxy
-	// from the environment (HTTPS_PROXY, HTTP_PROXY, NO_PROXY).
+	// Without a configured proxy the requests go through the default transport, which reads
+	// the proxy from the environment (HTTPS_PROXY, HTTP_PROXY, NO_PROXY).
+	transport := http.DefaultTransport
 	if c.Proxy != "" {
 		proxyURL, err := parseProxyURL(c.Proxy)
 		if err != nil {
 			return nil, err
 		}
-		httpClient, err := newProxyHTTPClient(proxyURL)
+		transport, err = newProxyTransport(proxyURL)
 		if err != nil {
 			return nil, err
 		}
-		// The API client adds its redirect policy to a client that brings none.
-		if err := api.SetHTTPClient(httpClient); err != nil {
-			return nil, err
-		}
+	}
+	// The API client adds its redirect policy to a client that brings none.
+	if err := api.SetHTTPClient(newAPIHTTPClient(transport)); err != nil {
+		return nil, err
 	}
 
 	if c.APICacheTTL > 0 {
