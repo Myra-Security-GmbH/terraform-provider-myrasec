@@ -482,6 +482,34 @@ func TestProviderConfigureProxy(t *testing.T) {
 	}
 }
 
+// TestConfigHTTPClientRateLimit pins that the HTTP client of the API client gets the
+// configured request rate. The API client waits for it before a write waits for its turn, the
+// HTTP client takes it again for what is sent.
+func TestConfigHTTPClientRateLimit(t *testing.T) {
+	for limit, want := range map[int]time.Duration{5: 200 * time.Millisecond, 50: 20 * time.Millisecond} {
+		client, err := Config{APIRateLimit: limit}.httpClient()
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport, ok := client.Transport.(*orderedTransport)
+		if !ok || transport.pace == nil || transport.pace.interval != want {
+			t.Errorf("api_rate_limit = %d: the client sends through %T at the pace %+v, want a request every %v", limit, client.Transport, transport.pace, want)
+		}
+	}
+
+	client, err := Config{APIRateLimit: 0}.httpClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transport, ok := client.Transport.(*orderedTransport); !ok || transport.pace != nil {
+		t.Errorf("api_rate_limit = 0: the client sends through %T with a pace, want none", client.Transport)
+	}
+
+	if _, err := (Config{Proxy: "ftp://proxy.example.com"}).httpClient(); err == nil {
+		t.Error("a proxy that is not valid was accepted")
+	}
+}
+
 // TestProviderConfigureRateLimit covers the provider attribute end to end: the client paces
 // its requests at 5 per second unless api_rate_limit says otherwise, in the configuration or
 // through the environment. 0 removes the limit.

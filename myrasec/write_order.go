@@ -19,7 +19,7 @@ import (
 //
 // The provider therefore sends a settings write alone. Every other write waits until it has
 // its answer. The settings write itself waits until the writes that are on their way have
-// theirs. Writes that are no settings writes still run side by side. Reads are never held up.
+// theirs. Writes that are no settings writes still run side by side. Reads never wait for a turn.
 //
 // The order covers the writes of one provider process. Terraform starts a process for every
 // provider configuration, so the writes of another configuration (an alias), of another run
@@ -33,6 +33,12 @@ import (
 // once they were sent (untiedWrite): their wait ends with the operation, the sent request
 // does not. The other writes are sent with the context of their operation and end with it
 // at any time. TestWritesCarryTheContextOfTheirOperation lists them.
+//
+// The API client waits for the request rate (api_rate_limit) before it hands a request to its
+// HTTP client, which is before a write waits for its turn. Writes that waited for a settings
+// write would therefore all be sent at the moment that write has its answer. The transport
+// takes the request rate again once a request has its turn (requestPace), so the rate holds
+// for what is sent. Reads do not wait for a turn. They share the request rate.
 
 // writeOrderSlots is the number of writes that can be on their way at the same time. A
 // settings write takes all of them, every other write takes one.
@@ -96,21 +102,82 @@ func turnContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+// requestPace spaces the requests an API client sends: one per interval, in the order they
+// ask for their moment. A request that comes after a pause is sent at once.
+type requestPace struct {
+	interval time.Duration
+
+	mu sync.Mutex
+	// next is the earliest moment of the next request
+	next time.Time
+}
+
+// newRequestPace returns the pace for a number of requests per second. Without a limit (0)
+// it returns nil, which sends every request at once.
+func newRequestPace(perSecond int) *requestPace {
+	if perSecond <= 0 {
+		return nil
+	}
+
+	return &requestPace{interval: time.Second / time.Duration(perSecond)}
+}
+
+// wait returns when the request may be sent. It returns the error of the context when the
+// context ends first: the request is not sent then. The moment it had is not passed on, the
+// request after it is sent an interval later all the same.
+func (p *requestPace) wait(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	// A request whose context has ended takes no moment from the others.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	now := time.Now()
+	at := p.next
+	if at.Before(now) {
+		at = now
+	}
+	p.next = at.Add(p.interval)
+	p.mu.Unlock()
+
+	if !at.After(now) {
+		return nil
+	}
+	timer := time.NewTimer(at.Sub(now))
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // orderedTransport sends the requests of an API client. It holds a write back until the
-// write order lets it through and limits the time of every request.
+// write order lets it through, sends the requests at the request rate and limits the time
+// of every request.
 //
 // The time limit of a request starts when the request is sent, not while it waits for its
-// turn. The limit of the HTTP client would count that wait and could end a write that was
-// never sent. The timeout of the operation counts the wait, it comes with the context.
+// turn or for the request rate. The limit of the HTTP client would count those waits and
+// could end a write that was never sent. The timeout of the operation counts them, it comes
+// with the context.
 type orderedTransport struct {
-	next    http.RoundTripper
-	order   *semaphore.Weighted
+	next  http.RoundTripper
+	order *semaphore.Weighted
+	// pace spaces the requests that are sent, nil sends each at once
+	pace    *requestPace
 	timeout time.Duration
 }
 
-// RoundTrip sends the request once the write order lets it through. A context that ends
-// while the request waits for its turn ends the request, which was not sent then. A request
-// of an operation that has ended before is not sent either.
+// RoundTrip sends the request once the write order lets it through and the request rate
+// allows it. A context that ends while the request waits for either ends the request, which
+// was not sent then. A write that is not tied to its operation waits with the context of the
+// operation, see untiedWrite. A request of an operation that has ended before is not sent
+// either.
 //
 // A write keeps its slots until its answer is complete: until the body is closed, the
 // request fails or its time limit ends. The headers of an answer can arrive before the API
@@ -132,6 +199,13 @@ func (t *orderedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			return nil, fmt.Errorf("the request was not sent, it waited for other writes: %w", err)
 		}
 		release = sync.OnceFunc(func() { t.order.Release(slots) })
+	}
+	// The request rate comes after the wait for the turn: writes that waited together are
+	// sent one after the other.
+	if err := t.pace.wait(turn); err != nil {
+		release()
+
+		return nil, fmt.Errorf("the request was not sent, it waited for the request rate: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(req.Context(), t.timeout)
@@ -172,7 +246,8 @@ func (b *endOnClose) Close() error {
 }
 
 // newAPIHTTPClient returns the HTTP client of an API client. It sends through next, holds
-// the writes of the process in their order and limits every request to apiRequestTimeout.
-func newAPIHTTPClient(next http.RoundTripper) *http.Client {
-	return &http.Client{Transport: &orderedTransport{next: next, order: writeOrder, timeout: apiRequestTimeout}}
+// the writes of the process in their order, sends at most rateLimit requests per second (0
+// for no limit) and limits every request to apiRequestTimeout.
+func newAPIHTTPClient(next http.RoundTripper, rateLimit int) *http.Client {
+	return &http.Client{Transport: &orderedTransport{next: next, order: writeOrder, pace: newRequestPace(rateLimit), timeout: apiRequestTimeout}}
 }
