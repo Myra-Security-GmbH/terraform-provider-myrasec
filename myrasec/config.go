@@ -18,12 +18,15 @@ import (
 
 // Config ...
 type Config struct {
-	APIKey            string
-	Secret            string
-	APIToken          string
-	Language          string
-	APIBaseURL        string
-	APICacheTTL       int
+	APIKey      string
+	Secret      string
+	APIToken    string
+	Language    string
+	APIBaseURL  string
+	APICacheTTL int
+	// APIRateLimit is the number of requests per second the client sends at most, 0 removes
+	// the limit. The provider attribute brings the default of the API client.
+	APIRateLimit      int
 	APIRetryCount     int
 	APIRetrySleep     int
 	AllowInsecureHTTP bool
@@ -216,6 +219,8 @@ func (c Config) Client() (*myrasec.API, error) {
 		// for as long as the response cache keeps an answer
 		useRefreshLists(api, time.Duration(c.APICacheTTL)*time.Second)
 	}
+
+	api.SetRateLimit(float64(c.APIRateLimit))
 
 	if c.APIRetryCount > myrasec.DefaultRetryCount {
 		api.SetMaxRetries(c.APIRetryCount)
