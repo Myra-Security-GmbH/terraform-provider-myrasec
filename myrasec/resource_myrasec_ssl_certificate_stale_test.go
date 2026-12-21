@@ -1,6 +1,7 @@
 package myrasec
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -310,7 +311,7 @@ func TestSSLCertificateUpdateRetriesStaleModified(t *testing.T) {
 			guard := tc.guard(deletedRecordGuard())
 			guard.plannedSubdomains = tc.planned
 
-			got, err := updateSSLCertificateRetryingStale(client, planned, 1, guard)
+			got, err := updateSSLCertificateRetryingStale(context.Background(), client, planned, 1, guard)
 
 			if tc.wantErr == "" {
 				if err != nil {

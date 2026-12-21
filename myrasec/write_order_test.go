@@ -3,12 +3,21 @@ package myrasec
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"io"
 	"maps"
 	"net/http"
+	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
@@ -16,30 +25,35 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-// orderWait is how long a test waits for something that has to happen. It is long because a
-// busy machine must not fail a test.
-const orderWait = 30 * time.Second
-
-// orderQuiet is how long a test watches for something that must not happen. A request that
-// is not held back arrives within a fraction of it.
-const orderQuiet = 50 * time.Millisecond
+// inBubble runs a test of the write order with the clock and the scheduling of
+// testing/synctest. The test sees what every request does once all of them wait: nothing is
+// decided by how fast a goroutine gets to run and no time limit is a real one.
+func inBubble(t *testing.T, name string, test func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, test)
+	})
+}
 
 // orderProbe sends requests through a write order of its own and reports the requests the
 // order let through. Such a request is held until the test lets it go, so the test decides
-// which requests are on their way.
+// which requests are on their way. It is made for a test in a bubble (inBubble).
 type orderProbe struct {
 	t         *testing.T
 	transport *orderedTransport
-	arrived   chan string
+	requests  sync.WaitGroup
 
 	mu       sync.Mutex
+	arrived  []string
 	gates    map[string]chan struct{}
 	contexts map[string]context.Context
+	ended    bool
 }
 
 func newOrderProbe(t *testing.T, timeout time.Duration) *orderProbe {
 	t.Helper()
-	p := &orderProbe{t: t, arrived: make(chan string, 16), gates: map[string]chan struct{}{}, contexts: map[string]context.Context{}}
+	p := &orderProbe{t: t, gates: map[string]chan struct{}{}, contexts: map[string]context.Context{}}
 	p.transport = &orderedTransport{
 		order:   semaphore.NewWeighted(writeOrderSlots),
 		timeout: timeout,
@@ -47,9 +61,9 @@ func newOrderProbe(t *testing.T, timeout time.Duration) *orderProbe {
 			name := strings.TrimPrefix(r.URL.Path, "/")
 			p.mu.Lock()
 			p.contexts[name] = r.Context()
+			p.arrived = append(p.arrived, name)
 			p.mu.Unlock()
 
-			p.arrived <- name
 			select {
 			case <-p.gate(name):
 				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
@@ -58,24 +72,30 @@ func newOrderProbe(t *testing.T, timeout time.Duration) *orderProbe {
 			}
 		}),
 	}
-	// A request that is still held when the test ends must not outlive it.
-	t.Cleanup(func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		for name, gate := range p.gates {
-			select {
-			case <-gate:
-			default:
-				close(gate)
-			}
-			delete(p.gates, name)
-		}
-	})
+	t.Cleanup(p.end)
 
 	return p
 }
 
-// gate returns the channel that holds the request of the name until it is closed.
+// end lets every request go, the held ones and the ones that still wait for their turn, and
+// waits until all of them are done. No request outlives the test.
+func (p *orderProbe) end() {
+	p.mu.Lock()
+	p.ended = true
+	for _, gate := range p.gates {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}
+	p.mu.Unlock()
+
+	p.requests.Wait()
+}
+
+// gate returns the channel that holds the request of the name until it is closed. Once the
+// probe has ended no request is held any more.
 func (p *orderProbe) gate(name string) chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -83,6 +103,9 @@ func (p *orderProbe) gate(name string) chan struct{} {
 	gate, ok := p.gates[name]
 	if !ok {
 		gate = make(chan struct{})
+		if p.ended {
+			close(gate)
+		}
 		p.gates[name] = gate
 	}
 
@@ -102,13 +125,13 @@ func (p *orderProbe) send(ctx context.Context, name, method string, settings boo
 	}
 
 	done := make(chan error, 1)
-	go func() {
+	p.requests.Go(func() {
 		resp, err := p.transport.RoundTrip(req)
 		if err == nil {
 			err = resp.Body.Close()
 		}
 		done <- err
-	}()
+	})
 
 	return done
 }
@@ -118,57 +141,60 @@ func (p *orderProbe) letGo(name string) {
 	close(p.gate(name))
 }
 
-// wantArrival waits until the order has let the request of the name through. No other
-// request may get through before it.
+// wantArrival fails unless the order has let the request of the name through and no other
+// request with it.
 func (p *orderProbe) wantArrival(name string) {
 	p.t.Helper()
-	select {
-	case got := <-p.arrived:
-		if got != name {
-			p.t.Fatalf("the order let %q through, want %q", got, name)
-		}
-	case <-time.After(orderWait):
-		p.t.Fatalf("the order did not let %q through", name)
+	synctest.Wait()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.arrived) != 1 || p.arrived[0] != name {
+		p.t.Fatalf("the order let %q through, want %q", p.arrived, name)
 	}
+	p.arrived = nil
 }
 
-// wantNoArrival fails when the order lets a request through.
+// wantNoArrival fails when the order has let a request through. Every request has come as
+// far as it gets by then, so a request that is not held back has arrived.
 func (p *orderProbe) wantNoArrival() {
 	p.t.Helper()
-	select {
-	case got := <-p.arrived:
-		p.t.Fatalf("the order let %q through, want it held back", got)
-	case <-time.After(orderQuiet):
+	synctest.Wait()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.arrived) != 0 {
+		p.t.Fatalf("the order let %q through, want it held back", p.arrived)
 	}
 }
 
-// wantQueued waits until a settings write waits for its turn. Only a test whose requests on
-// their way are no settings writes can ask for that: the order refuses a slot it has free
-// only while a request waits.
-func (p *orderProbe) wantQueued() {
-	p.t.Helper()
-	for deadline := time.Now().Add(orderWait); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		if !p.transport.order.TryAcquire(1) {
-			return
-		}
-		p.transport.order.Release(1)
-	}
-	p.t.Fatal("no settings write waits for its turn")
-}
-
-// wantDone waits for the result of a request and returns it.
+// wantDone returns the result of a request that has to be done.
 func (p *orderProbe) wantDone(done <-chan error) error {
 	p.t.Helper()
+	synctest.Wait()
+
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(orderWait):
+	default:
 		p.t.Fatal("the request did not end")
 		return nil
 	}
 }
 
-// wantAllDone fails when one of the requests does not end or ends with an error.
+// wantNotDone fails when the request has ended.
+func (p *orderProbe) wantNotDone(done <-chan error) {
+	p.t.Helper()
+	synctest.Wait()
+
+	select {
+	case err := <-done:
+		p.t.Fatalf("the request ended with %v, want it on its way", err)
+	default:
+	}
+}
+
+// wantAllDone fails when one of the requests has not ended or ended with an error.
 func (p *orderProbe) wantAllDone(requests ...<-chan error) {
 	p.t.Helper()
 	for _, done := range requests {
@@ -184,6 +210,32 @@ func (p *orderProbe) context(name string) context.Context {
 	defer p.mu.Unlock()
 
 	return p.contexts[name]
+}
+
+// TestOrderProbeEndsItsRequests pins that the probe leaves no request behind: a request that
+// is held and one that waits for its turn both end with the test. A request that stayed
+// would fail the test, a bubble does not end while one of its goroutines waits.
+func TestOrderProbeEndsItsRequests(t *testing.T) {
+	inBubble(t, "held and waiting requests", func(t *testing.T) {
+		p := newOrderProbe(t, time.Hour)
+
+		settings := p.send(context.Background(), "settings", http.MethodPost, true)
+		p.wantArrival("settings")
+		waiting := p.send(context.Background(), "waiting", http.MethodPost, false)
+		p.wantNoArrival()
+
+		p.end()
+		for name, done := range map[string]<-chan error{"settings": settings, "waiting": waiting} {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("%s ended with %v", name, err)
+				}
+			default:
+				t.Errorf("%s did not end with the probe", name)
+			}
+		}
+	})
 }
 
 // TestWriteSlots pins which requests the write order holds back: a write of settings takes
@@ -206,16 +258,21 @@ func TestWriteSlots(t *testing.T) {
 		{http.MethodPut, true, writeOrderSlots},
 		{http.MethodDelete, true, writeOrderSlots},
 	} {
-		ctx := context.Background()
-		if tc.settings {
-			ctx = asSettingsWrite(ctx)
-		}
-		req, err := http.NewRequestWithContext(ctx, tc.method, "http://api.example.com/domain/1/www.example.com/settings", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := writeSlots(req); got != tc.want {
-			t.Errorf("%s, settings write %v: slots = %d, want %d", tc.method, tc.settings, got, tc.want)
+		for _, untied := range []bool{false, true} {
+			ctx := context.Background()
+			if tc.settings {
+				ctx = asSettingsWrite(ctx)
+			}
+			if untied {
+				ctx = untiedWrite(ctx)
+			}
+			req, err := http.NewRequestWithContext(ctx, tc.method, "http://api.example.com/domain/1/www.example.com/settings", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := writeSlots(req); got != tc.want {
+				t.Errorf("%s, settings write %v, untied %v: slots = %d, want %d", tc.method, tc.settings, untied, got, tc.want)
+			}
 		}
 	}
 }
@@ -226,14 +283,12 @@ func TestWriteSlots(t *testing.T) {
 func TestWriteOrder(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("a settings write waits for a write that is on its way", func(t *testing.T) {
-		t.Parallel()
+	inBubble(t, "a settings write waits for a write that is on its way", func(t *testing.T) {
 		p := newOrderProbe(t, time.Hour)
 
 		write := p.send(ctx, "write", http.MethodPost, false)
 		p.wantArrival("write")
 		settings := p.send(ctx, "settings", http.MethodPost, true)
-		p.wantQueued()
 		p.wantNoArrival()
 
 		p.letGo("write")
@@ -242,9 +297,8 @@ func TestWriteOrder(t *testing.T) {
 		p.wantAllDone(write, settings)
 	})
 
-	t.Run("a write waits for a settings write that is on its way", func(t *testing.T) {
-		t.Parallel()
-		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		inBubble(t, "a write waits for a settings write that is on its way/"+method, func(t *testing.T) {
 			p := newOrderProbe(t, time.Hour)
 
 			settings := p.send(ctx, "settings", http.MethodPost, true)
@@ -256,11 +310,10 @@ func TestWriteOrder(t *testing.T) {
 			p.wantArrival("write")
 			p.letGo("write")
 			p.wantAllDone(settings, write)
-		}
-	})
+		})
+	}
 
-	t.Run("two settings writes are sent one after the other", func(t *testing.T) {
-		t.Parallel()
+	inBubble(t, "two settings writes are sent one after the other", func(t *testing.T) {
 		p := newOrderProbe(t, time.Hour)
 
 		first := p.send(ctx, "first", http.MethodPost, true)
@@ -274,8 +327,7 @@ func TestWriteOrder(t *testing.T) {
 		p.wantAllDone(first, second)
 	})
 
-	t.Run("other writes are sent side by side", func(t *testing.T) {
-		t.Parallel()
+	inBubble(t, "other writes are sent side by side", func(t *testing.T) {
 		p := newOrderProbe(t, time.Hour)
 
 		first := p.send(ctx, "first", http.MethodPost, false)
@@ -288,8 +340,7 @@ func TestWriteOrder(t *testing.T) {
 		p.wantAllDone(first, second)
 	})
 
-	t.Run("a read is not held back", func(t *testing.T) {
-		t.Parallel()
+	inBubble(t, "a read is not held back", func(t *testing.T) {
 		p := newOrderProbe(t, time.Hour)
 
 		settings := p.send(ctx, "settings", http.MethodPost, true)
@@ -307,20 +358,18 @@ func TestWriteOrder(t *testing.T) {
 	})
 
 	// Without that an apply that keeps writing would hold a settings write back for good.
-	t.Run("a settings write is not passed by a write that arrives after it", func(t *testing.T) {
-		t.Parallel()
+	inBubble(t, "a settings write is not passed by a write that arrives after it", func(t *testing.T) {
 		p := newOrderProbe(t, time.Hour)
 
 		first := p.send(ctx, "first", http.MethodPost, false)
 		p.wantArrival("first")
 		settings := p.send(ctx, "settings", http.MethodPost, true)
-		p.wantQueued()
+		p.wantNoArrival()
 		later := p.send(ctx, "later", http.MethodPost, false)
 		p.wantNoArrival()
 
 		p.letGo("first")
 		p.wantArrival("settings")
-		p.wantNoArrival()
 		p.letGo("settings")
 		p.wantArrival("later")
 		p.letGo("later")
@@ -331,132 +380,707 @@ func TestWriteOrder(t *testing.T) {
 // TestWriteOrderEndsWithTheContext pins that a write that waits for its turn ends with its
 // context. It was not sent and takes no slot with it: the writes after it get through.
 func TestWriteOrderEndsWithTheContext(t *testing.T) {
-	p := newOrderProbe(t, time.Hour)
+	inBubble(t, "a cancelled context", func(t *testing.T) {
+		p := newOrderProbe(t, time.Hour)
 
-	settings := p.send(context.Background(), "settings", http.MethodPost, true)
-	p.wantArrival("settings")
+		settings := p.send(context.Background(), "settings", http.MethodPost, true)
+		p.wantArrival("settings")
 
-	ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		waiting := p.send(ctx, "waiting", http.MethodPost, false)
+		p.wantNoArrival()
+		cancel()
+
+		err := p.wantDone(waiting)
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("error = %v, want the end of the context", err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "was not sent") {
+			t.Errorf("error = %v, want one that says the request was not sent", err)
+		}
+		p.wantNoArrival()
+
+		p.letGo("settings")
+		next := p.send(context.Background(), "next", http.MethodPost, true)
+		p.wantArrival("next")
+		p.letGo("next")
+		p.wantAllDone(settings, next)
+	})
+}
+
+// TestUntiedWrite pins the context of a write that is not given up once it was sent: it does
+// not end with the operation, it keeps what the context of the operation holds and it names
+// the operation as the one its wait for the turn ends with.
+func TestUntiedWrite(t *testing.T) {
+	type key struct{}
+	operation, cancel := context.WithCancel(context.WithValue(context.Background(), key{}, "operation"))
 	defer cancel()
-	waiting := p.send(ctx, "waiting", http.MethodPost, false)
-	p.wantNoArrival()
+
+	for name, ctx := range map[string]context.Context{
+		"untied":                  untiedWrite(operation),
+		"untied twice":            untiedWrite(untiedWrite(operation)),
+		"untied settings write":   untiedWrite(asSettingsWrite(operation)),
+		"settings write, untied":  asSettingsWrite(untiedWrite(operation)),
+		"derived from the untied": context.WithValue(untiedWrite(operation), key{}, "operation"),
+	} {
+		if turn := turnContext(ctx); turn.Done() != operation.Done() {
+			t.Errorf("%s: the wait for the turn does not end with the operation", name)
+		}
+		if got := ctx.Value(key{}); got != "operation" {
+			t.Errorf("%s: the context lost what the operation holds: %v", name, got)
+		}
+		if strings.Contains(name, "settings") && ctx.Value(settingsWriteKey{}) == nil {
+			t.Errorf("%s: the context is no settings write any more", name)
+		}
+	}
+	if turn := turnContext(operation); turn != operation {
+		t.Error("the wait of a tied write does not end with its own context")
+	}
+
+	ctx := untiedWrite(operation)
 	cancel()
-
-	err := p.wantDone(waiting)
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("error = %v, want the end of the context", err)
+	if err := ctx.Err(); err != nil {
+		t.Errorf("the untied context ended with the operation: %v", err)
 	}
-	if err == nil || !strings.Contains(err.Error(), "was not sent") {
-		t.Errorf("error = %v, want one that says the request was not sent", err)
+	if err := turnContext(ctx).Err(); err == nil {
+		t.Error("the turn context did not end with the operation")
 	}
-	p.wantNoArrival()
+}
 
-	p.letGo("settings")
-	next := p.send(context.Background(), "next", http.MethodPost, true)
-	p.wantArrival("next")
-	p.letGo("next")
-	p.wantAllDone(settings, next)
+// TestUntiedWriteWaitsWithItsOperation pins what the write order does with a write that is
+// not tied to its operation (untiedWrite). While it waits for its turn it was not sent and
+// ends with the operation, with its end as with its timeout. Once it is sent it is finished,
+// whatever happens to the operation.
+func TestUntiedWriteWaitsWithItsOperation(t *testing.T) {
+	inBubble(t, "the wait ends when the operation is cancelled", func(t *testing.T) {
+		p := newOrderProbe(t, time.Hour)
+
+		settings := p.send(context.Background(), "settings", http.MethodPost, true)
+		p.wantArrival("settings")
+
+		operation, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		waiting := p.send(untiedWrite(operation), "waiting", http.MethodPost, false)
+		p.wantNoArrival()
+		p.wantNotDone(waiting)
+		cancel()
+
+		err := p.wantDone(waiting)
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "the request was not sent, it waited for other writes") {
+			t.Errorf("error = %v, want the end of the operation and that the request waited for other writes", err)
+		}
+
+		// The write is gone for good: it is not sent once the settings write is done.
+		p.letGo("settings")
+		p.wantAllDone(settings)
+		p.wantNoArrival()
+	})
+
+	inBubble(t, "the wait ends with the timeout of the operation", func(t *testing.T) {
+		p := newOrderProbe(t, time.Hour)
+
+		settings := p.send(context.Background(), "settings", http.MethodPost, true)
+		p.wantArrival("settings")
+
+		operation, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		waiting := p.send(untiedWrite(operation), "waiting", http.MethodPost, false)
+
+		// One second before the timeout the write still waits.
+		time.Sleep(5*time.Minute - time.Second)
+		p.wantNotDone(waiting)
+		time.Sleep(time.Second)
+
+		err := p.wantDone(waiting)
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "the request was not sent, it waited for other writes") {
+			t.Errorf("error = %v, want the timeout of the operation and that the request waited for other writes", err)
+		}
+
+		p.letGo("settings")
+		p.wantAllDone(settings)
+		p.wantNoArrival()
+	})
+
+	inBubble(t, "a write whose operation is over is not sent", func(t *testing.T) {
+		p := newOrderProbe(t, time.Hour)
+
+		operation, cancel := context.WithCancel(context.Background())
+		cancel()
+		// Nothing is on its way, the order is free.
+		late := p.send(untiedWrite(operation), "late", http.MethodPost, false)
+
+		err := p.wantDone(late)
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "the request was not sent, its operation had ended") {
+			t.Errorf("error = %v, want that the request was not sent because its operation had ended", err)
+		}
+		if strings.Contains(err.Error(), "other writes") {
+			t.Errorf("error = %v, want no word about other writes: nothing was on its way", err)
+		}
+		p.wantNoArrival()
+	})
+
+	// A read is not held back by the order. It is not sent for an operation that has ended.
+	inBubble(t, "a read whose operation is over is not sent", func(t *testing.T) {
+		p := newOrderProbe(t, time.Hour)
+
+		operation, cancel := context.WithCancel(context.Background())
+		cancel()
+		late := p.send(operation, "late", http.MethodGet, false)
+
+		err := p.wantDone(late)
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "the request was not sent, its operation had ended") {
+			t.Errorf("error = %v, want that the request was not sent because its operation had ended", err)
+		}
+		p.wantNoArrival()
+	})
+
+	inBubble(t, "a write that got its turn after a wait is sent without the end of the operation", func(t *testing.T) {
+		p := newOrderProbe(t, time.Hour)
+
+		settings := p.send(context.Background(), "settings", http.MethodPost, true)
+		p.wantArrival("settings")
+
+		operation, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		write := p.send(untiedWrite(operation), "write", http.MethodPost, false)
+		time.Sleep(4 * time.Minute)
+		p.letGo("settings")
+		p.wantArrival("write")
+
+		// The operation ends while the write is on its way. The write is not given up: the API
+		// may store it all the same.
+		time.Sleep(2 * time.Minute)
+		if operation.Err() == nil {
+			t.Fatal("the operation has not ended")
+		}
+		p.wantNotDone(write)
+		if err := p.context("write").Err(); err != nil {
+			t.Errorf("the sent write ended with its operation: %v", err)
+		}
+
+		p.letGo("write")
+		p.wantAllDone(settings, write)
+	})
+
+	inBubble(t, "a sent write still has the time limit of a request", func(t *testing.T) {
+		const limit = 30 * time.Second
+		p := newOrderProbe(t, limit)
+
+		write := p.send(untiedWrite(context.Background()), "write", http.MethodPost, false)
+		p.wantArrival("write")
+		time.Sleep(limit)
+
+		if err := p.wantDone(write); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("error = %v, want the time limit of the request", err)
+		}
+	})
 }
 
 // TestRequestTimeLimitStartsWhenTheRequestIsSent pins that the wait for the turn does not
 // count against the time limit of a request. A settings write that waited longer than the
 // limit would otherwise end with a timeout although it was never sent.
 func TestRequestTimeLimitStartsWhenTheRequestIsSent(t *testing.T) {
-	const limit = time.Hour
-	p := newOrderProbe(t, limit)
+	inBubble(t, "a wait that is longer than the limit", func(t *testing.T) {
+		const limit = 30 * time.Second
+		p := newOrderProbe(t, limit)
 
-	write := p.send(context.Background(), "write", http.MethodPost, false)
-	p.wantArrival("write")
-	settings := p.send(context.Background(), "settings", http.MethodPost, true)
-	p.wantQueued()
+		write := p.send(untiedWrite(context.Background()), "write", http.MethodPost, false)
+		p.wantArrival("write")
+		settings := p.send(context.Background(), "settings", http.MethodPost, true)
 
-	// The settings write gets its turn after this moment, so its limit ends an hour after it
-	// at the earliest. A limit that started with the wait would end before that.
-	turn := time.Now()
-	p.letGo("write")
-	p.wantArrival("settings")
+		// The write is let go just before its own limit ends. The settings write has waited
+		// for nearly a whole limit by then.
+		time.Sleep(limit - time.Second)
+		p.wantNotDone(settings)
+		p.letGo("write")
+		p.wantArrival("settings")
 
-	deadline, ok := p.context("settings").Deadline()
-	if !ok {
-		t.Fatal("the request has no time limit")
-	}
-	if remaining := deadline.Sub(turn); remaining < limit {
-		t.Errorf("the time limit ends %v after the request got its turn, want at least %v", remaining, limit)
-	}
+		// The limit of the settings write starts now. One that started with the wait would end
+		// in a second.
+		deadline, ok := p.context("settings").Deadline()
+		if !ok {
+			t.Fatal("the request has no time limit")
+		}
+		if remaining := time.Until(deadline); remaining != limit {
+			t.Errorf("the time limit ends %v after the request got its turn, want %v", remaining, limit)
+		}
+		time.Sleep(limit - time.Second)
+		p.wantNotDone(settings)
 
-	p.letGo("settings")
-	p.wantAllDone(write, settings)
+		p.letGo("settings")
+		p.wantAllDone(write, settings)
+	})
 }
 
 // TestRequestTimeLimit pins the time limit of a request: a request without an answer ends
 // with it and gives its slots back. A read has the limit as well.
 func TestRequestTimeLimit(t *testing.T) {
-	p := newOrderProbe(t, 20*time.Millisecond)
+	inBubble(t, "requests without an answer", func(t *testing.T) {
+		const limit = 30 * time.Second
+		p := newOrderProbe(t, limit)
 
-	// Nothing lets these requests go, so only the limit ends them.
-	for _, tc := range []struct {
-		name, method string
-		settings     bool
-	}{
-		{"settings", http.MethodPost, true},
-		{"write", http.MethodPost, false},
-		{"read", http.MethodGet, false},
-	} {
-		done := p.send(context.Background(), tc.name, tc.method, tc.settings)
-		p.wantArrival(tc.name)
-		if err := p.wantDone(done); !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("%s: error = %v, want the time limit", tc.name, err)
+		// Nothing lets these requests go, so only the limit ends them.
+		for _, tc := range []struct {
+			name, method string
+			settings     bool
+		}{
+			{"settings", http.MethodPost, true},
+			{"write", http.MethodPost, false},
+			{"read", http.MethodGet, false},
+		} {
+			done := p.send(context.Background(), tc.name, tc.method, tc.settings)
+			p.wantArrival(tc.name)
+
+			time.Sleep(limit - time.Second)
+			p.wantNotDone(done)
+			time.Sleep(time.Second)
+			if err := p.wantDone(done); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s: error = %v, want the time limit", tc.name, err)
+			}
 		}
+
+		// The settings write that timed out holds no slot any more.
+		next := p.send(context.Background(), "next", http.MethodPost, true)
+		p.wantArrival("next")
+		p.letGo("next")
+		p.wantAllDone(next)
+	})
+}
+
+// answerBody is the body of an answer that reports whether it was closed. Its Close can fail.
+type answerBody struct {
+	io.Reader
+	closed   int
+	closeErr error
+}
+
+func (b *answerBody) Close() error {
+	b.closed++
+	return b.closeErr
+}
+
+// answeringTransport returns an order and a transport that answers every request at once with
+// the body. It records the context the request was sent with.
+func answeringTransport(body io.ReadCloser, failure error) (*orderedTransport, *context.Context) {
+	sent := new(context.Context)
+	return &orderedTransport{
+		order:   semaphore.NewWeighted(writeOrderSlots),
+		timeout: 30 * time.Second,
+		next: roundTripper(func(r *http.Request) (*http.Response, error) {
+			*sent = r.Context()
+			if failure != nil {
+				return nil, failure
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: body, Request: r}, nil
+		}),
+	}, sent
+}
+
+// free reports whether no write holds a slot of the order.
+func free(order *semaphore.Weighted) bool {
+	if !order.TryAcquire(writeOrderSlots) {
+		return false
+	}
+	order.Release(writeOrderSlots)
+
+	return true
+}
+
+func roundTrip(t *testing.T, transport *orderedTransport, method, name string) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), method, "http://api.example.com/"+name, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	// The settings write that timed out holds no slot any more.
-	p.letGo("next")
-	next := p.send(context.Background(), "next", http.MethodPost, true)
-	p.wantArrival("next")
-	p.wantAllDone(next)
+	return transport.RoundTrip(req)
 }
 
 // TestRequestTimeLimitCoversTheBody pins that the time limit of a request stays in place
 // until the body of its answer is closed. Closing the body releases it.
 func TestRequestTimeLimitCoversTheBody(t *testing.T) {
-	var sent context.Context
-	transport := &orderedTransport{
-		order:   semaphore.NewWeighted(writeOrderSlots),
-		timeout: time.Hour,
-		next: roundTripper(func(r *http.Request) (*http.Response, error) {
-			sent = r.Context()
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("answer")), Request: r}, nil
-		}),
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		inBubble(t, method, func(t *testing.T) {
+			body := &answerBody{Reader: strings.NewReader("answer")}
+			transport, sent := answeringTransport(body, nil)
+
+			resp, err := roundTrip(t, transport, method, "request")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if remaining := time.Until(deadlineOf(t, *sent)); remaining != transport.timeout {
+				t.Errorf("the time limit ends in %v, want %v", remaining, transport.timeout)
+			}
+			if err := (*sent).Err(); err != nil {
+				t.Errorf("the context of the request ended before the body was read: %v", err)
+			}
+			if got, err := io.ReadAll(resp.Body); err != nil || string(got) != "answer" {
+				t.Errorf("body = %q, %v, want the answer", got, err)
+			}
+			if err := resp.Body.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if body.closed != 1 {
+				t.Errorf("the body of the answer was closed %d times, want once", body.closed)
+			}
+			if (*sent).Err() == nil {
+				t.Error("closing the body did not release the time limit")
+			}
+		})
+	}
+}
+
+func deadlineOf(t *testing.T, ctx context.Context) time.Time {
+	t.Helper()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("the request has no time limit")
 	}
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://api.example.com/write", nil)
-	if err != nil {
-		t.Fatal(err)
+	return deadline
+}
+
+// TestWriteKeepsItsSlotsUntilItsAnswerIsComplete pins when a write gives its slots back. The
+// headers of an answer can arrive before the API is done with the write. The next write
+// therefore waits until the body is closed, the request fails or its time limit ends.
+func TestWriteKeepsItsSlotsUntilItsAnswerIsComplete(t *testing.T) {
+	inBubble(t, "the slots come back when the body is closed", func(t *testing.T) {
+		for _, settings := range []bool{false, true} {
+			body := &answerBody{Reader: strings.NewReader("answer")}
+			transport, _ := answeringTransport(body, nil)
+
+			ctx := context.Background()
+			if settings {
+				ctx = asSettingsWrite(ctx)
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://api.example.com/write", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := transport.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if free(transport.order) {
+				t.Errorf("settings write %v: the write gave its slots back with the headers of its answer", settings)
+			}
+			if _, err := io.ReadAll(resp.Body); err != nil {
+				t.Fatal(err)
+			}
+			if free(transport.order) {
+				t.Errorf("settings write %v: the write gave its slots back before its body was closed", settings)
+			}
+			if err := resp.Body.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !free(transport.order) {
+				t.Errorf("settings write %v: the write kept its slots after its body was closed", settings)
+			}
+		}
+	})
+
+	inBubble(t, "a settings write waits for the body of the write before it", func(t *testing.T) {
+		body := &answerBody{Reader: strings.NewReader("answer")}
+		transport, _ := answeringTransport(body, nil)
+
+		resp, err := roundTrip(t, transport, http.MethodPost, "write")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sent := make(chan error, 1)
+		go func() {
+			req, _ := http.NewRequestWithContext(asSettingsWrite(context.Background()), http.MethodPost, "http://api.example.com/settings", nil)
+			settings, err := transport.RoundTrip(req)
+			if err == nil {
+				err = settings.Body.Close()
+			}
+			sent <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-sent:
+			t.Fatalf("the settings write was sent while the answer before it was not complete (%v)", err)
+		default:
+		}
+
+		if err := resp.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case err := <-sent:
+			if err != nil {
+				t.Errorf("the settings write failed: %v", err)
+			}
+		default:
+			t.Error("the settings write was not sent after the body before it was closed")
+		}
+	})
+
+	inBubble(t, "a body that is closed twice gives its slot back once", func(t *testing.T) {
+		transport, _ := answeringTransport(&answerBody{Reader: strings.NewReader("answer")}, nil)
+
+		first, err := roundTrip(t, transport, http.MethodPost, "first")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Another write is on its way. The slot it holds is not the first one's to give back.
+		second, err := roundTrip(t, transport, http.MethodPost, "second")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if free(transport.order) {
+			t.Error("the second close of a body gave back the slot of another write")
+		}
+
+		if err := second.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !free(transport.order) {
+			t.Error("the second write kept its slot")
+		}
+	})
+
+	inBubble(t, "a body that fails to close still gives its slot back", func(t *testing.T) {
+		failure := errors.New("close failed")
+		transport, sent := answeringTransport(&answerBody{Reader: strings.NewReader("answer"), closeErr: failure}, nil)
+
+		resp, err := roundTrip(t, transport, http.MethodPost, "write")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := resp.Body.Close(); !errors.Is(err, failure) {
+			t.Errorf("close = %v, want the error of the body", err)
+		}
+		if (*sent).Err() == nil {
+			t.Error("the failed close did not release the time limit")
+		}
+		if !free(transport.order) {
+			t.Error("the write kept its slot after the failed close")
+		}
+	})
+
+	inBubble(t, "a request that fails gives its slot back at once", func(t *testing.T) {
+		failure := errors.New("connection reset by peer")
+		transport, sent := answeringTransport(nil, failure)
+
+		if _, err := roundTrip(t, transport, http.MethodPost, "write"); !errors.Is(err, failure) {
+			t.Fatalf("error = %v, want the error of the request", err)
+		}
+		// Not after the goroutines have run: the slot and the time limit are back when the
+		// request returns.
+		if !free(transport.order) {
+			t.Error("the failed write kept its slot")
+		}
+		if (*sent).Err() == nil {
+			t.Error("the failed request kept its time limit")
+		}
+	})
+
+	inBubble(t, "a body that is never closed gives its slot back with the time limit", func(t *testing.T) {
+		body := &answerBody{Reader: strings.NewReader("answer")}
+		transport, _ := answeringTransport(body, nil)
+
+		if _, err := roundTrip(t, transport, http.MethodPost, "write"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(transport.timeout - time.Second)
+		synctest.Wait()
+		if free(transport.order) {
+			t.Error("the write gave its slot back before its time limit ended")
+		}
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !free(transport.order) {
+			t.Error("the write kept its slot after its time limit ended")
+		}
+	})
+}
+
+// TestAPIHTTPClient pins the HTTP client the provider gives an API client: it holds the
+// writes of the process in their order and limits every request to apiRequestTimeout from the
+// moment it is sent. A time limit of the client itself would count the wait for the turn.
+func TestAPIHTTPClient(t *testing.T) {
+	next := roundTripper(func(*http.Request) (*http.Response, error) { return nil, errors.New("not sent") })
+	client := newAPIHTTPClient(next)
+
+	if client.Timeout != 0 {
+		t.Errorf("the client has a time limit of %v that counts the wait for the turn, want none", client.Timeout)
 	}
-	resp, err := transport.RoundTrip(req)
-	if err != nil {
-		t.Fatal(err)
+	transport, ok := client.Transport.(*orderedTransport)
+	if !ok {
+		t.Fatalf("the client sends through %T, want the write order", client.Transport)
+	}
+	if transport.order != writeOrder {
+		t.Error("the client does not use the write order of the process")
+	}
+	if transport.timeout != apiRequestTimeout || apiRequestTimeout != 30*time.Second {
+		t.Errorf("the time limit of a request is %v (apiRequestTimeout %v), want 30 seconds", transport.timeout, apiRequestTimeout)
+	}
+	if _, err := transport.next.RoundTrip(nil); err == nil || err.Error() != "not sent" {
+		t.Errorf("the client does not send through the passed transport: %v", err)
+	}
+}
+
+// TestWriteRepeatedAfterItsOperationEndedIsNotSent pins what happens to a write the API
+// refuses with HTTP 429 and a delay. The API client repeats it after the delay. For a write
+// that is not tied to its operation the client sees no deadline, so it waits for the delay
+// past the end of the operation as well. The repeat is not sent then and the error names the
+// operation as its cause, not other writes.
+func TestWriteRepeatedAfterItsOperationEndedIsNotSent(t *testing.T) {
+	var attempts atomic.Int32
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Retry-After", "60")
+		accessError(w, http.StatusTooManyRequests, "Too many requests.")
+	})
+	client := domainTestClient(t, api)
+
+	synctest.Test(t, func(t *testing.T) {
+		// The number of attempts the provider configures.
+		client.SetMaxRetries(3)
+		transport := &orderedTransport{next: lifecycleWithoutNetwork{api}, order: semaphore.NewWeighted(writeOrderSlots), timeout: apiRequestTimeout}
+		if err := client.SetHTTPClient(&http.Client{Transport: transport}); err != nil {
+			t.Fatal(err)
+		}
+
+		operation, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := client.DeleteRedirectContext(untiedWrite(operation), &myrasec.Redirect{ID: 1}, 1, "www.example.com")
+
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "the request was not sent, its operation had ended") {
+			t.Errorf("error = %v, want that the repeat was not sent because its operation had ended", err)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Errorf("%d requests reached the API, want the first attempt only", got)
+		}
+		if !free(transport.order) {
+			t.Error("the write kept its slot")
+		}
+	})
+}
+
+// TestWritesCarryTheContextOfTheirOperation reads the source of the provider and checks
+// every call of a writing method of the API client. A write waits for its turn in the write
+// order with the context it is sent with, so every write has to be sent with one that knows
+// its operation: a write sent with the background context would wait behind settings writes
+// without an end and be sent after its operation has failed.
+//
+// A write is sent with untiedWrite(ctx): its wait ends with the operation, the sent request
+// does not, because the API can still store a request the client gives up. The writes on the
+// list are sent with the context of the operation itself and end with it at any time.
+func TestWritesCarryTheContextOfTheirOperation(t *testing.T) {
+	// tied names the writing methods that are sent with the context of their operation and
+	// the number of calls that do so. They were sent that way before the write order as
+	// well. Every other call of a writing method has to use untiedWrite(ctx).
+	tied := map[string]int{
+		// The settings of a subdomain and of a tag, see retrySettingsWrite
+		"UpdateSettingsPartialContext":    3,
+		"UpdateTagSettingsPartialContext": 3,
+		// The environment of a new domain, set after its create. The update of the resource
+		// uses the same method with untiedWrite(ctx).
+		"UpdateDomainContext": 1,
+		// API keys and API tokens
+		"DeleteApiKeyContext":   1,
+		"CreateApiTokenContext": 1,
+		"UpdateApiTokenContext": 1,
+		"DeleteApiTokenContext": 1,
+		// Replication DNS zones
+		"CreateReplicationDNSZoneContext": 1,
+		"UpdateReplicationDNSZoneContext": 1,
+		"DeleteReplicationDNSZoneContext": 1,
+		// The delete of an SSL certificate, see deleteSSLCertificateRetryingStale
+		"DeleteSSLCertificateContext": 3,
+		// User groups, their members and the permissions
+		"CreateUserGroupContext":           1,
+		"UpdateUserGroupContext":           1,
+		"DeleteUserGroupContext":           1,
+		"AddUserToGroupContext":            1,
+		"RemoveUserFromGroupContext":       1,
+		"AddUserPermissionContext":         1,
+		"RemoveUserPermissionContext":      1,
+		"AddUserGroupPermissionContext":    1,
+		"RemoveUserGroupPermissionContext": 1,
+		// The check of a data source, which the API takes as a POST
+		"CheckSSLCertificateRequestDomainsContext": 1,
+	}
+	// The methods that are sent both ways.
+	both := map[string]bool{"UpdateDomainContext": true}
+
+	client := reflect.TypeOf(&myrasec.API{})
+	writing := regexp.MustCompile(`^(Add|Check|Clear|Clone|Create|Delete|Import|Remove|Update)[A-Z]`)
+
+	files, err := filepath.Glob("*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("the source of the provider was not found: %v", err)
+	}
+	fset := token.NewFileSet()
+	untied, sentTied := 0, map[string]int{}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(parsed, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			method, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || !writing.MatchString(method.Sel.Name) {
+				return true
+			}
+			name, at := method.Sel.Name, fset.Position(call.Pos())
+			if _, ok := client.MethodByName(name); !ok {
+				return true
+			}
+			if !strings.HasSuffix(name, "Context") {
+				t.Errorf("%s: %s is sent without a context, want %sContext(untiedWrite(ctx), ...)", at, name, name)
+				return true
+			}
+			if len(call.Args) == 0 {
+				t.Errorf("%s: %s has no arguments", at, name)
+				return true
+			}
+
+			_, listed := tied[name]
+			switch with := types.ExprString(call.Args[0]); {
+			case with == "untiedWrite(ctx)" && (!listed || both[name]):
+				untied++
+			case with == "ctx" && listed:
+				sentTied[name]++
+			case listed:
+				t.Errorf("%s: %s is sent with %s, want ctx: it is on the list of the writes that end with their operation", at, name, with)
+			default:
+				t.Errorf("%s: %s is sent with %s, want untiedWrite(ctx)", at, name, with)
+			}
+			return true
+		})
 	}
 
-	if _, ok := sent.Deadline(); !ok {
-		t.Error("the request has no time limit")
+	for name, want := range tied {
+		if got := sentTied[name]; got != want {
+			t.Errorf("%d calls send %s with ctx, want %d: a write is sent with untiedWrite(ctx) unless it is on the list", got, name, want)
+		}
 	}
-	if err := sent.Err(); err != nil {
-		t.Errorf("the context of the request ended before the body was read: %v", err)
-	}
-	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "answer" {
-		t.Errorf("body = %q, %v, want the answer", body, err)
-	}
-	if err := resp.Body.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if sent.Err() == nil {
-		t.Error("closing the body did not release the time limit")
-	}
-
-	// The write gave its slot back with the answer, not with the body.
-	if !transport.order.TryAcquire(writeOrderSlots) {
-		t.Error("the write still holds a slot")
+	// The scan must not pass because it found nothing.
+	if untied < 50 {
+		t.Errorf("the scan found %d writes sent with untiedWrite(ctx), want the writes of every resource", untied)
 	}
 }
 
@@ -465,8 +1089,10 @@ func TestRequestTimeLimitCoversTheBody(t *testing.T) {
 type heldWrites struct {
 	api http.Handler
 
-	// The handler runs on the goroutines of the test server.
 	mu sync.Mutex
+	// failSettings is the number of settings writes that are answered with HTTP 500 before
+	// one is held.
+	failSettings int
 	// holdSettings and holdOther hold the next write of their kind until they are closed
 	holdSettings, holdOther chan struct{}
 	// settingsArrived and otherArrived report the writes of their kind that arrive
@@ -482,10 +1108,15 @@ func (h *heldWrites) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	var hold, arrived chan struct{}
-	if settings {
+	fail := false
+	switch {
+	case settings && h.failSettings > 0:
+		h.failSettings--
+		fail, arrived = true, h.settingsArrived
+	case settings:
 		hold, h.holdSettings = h.holdSettings, nil
 		arrived = h.settingsArrived
-	} else {
+	default:
 		hold, h.holdOther = h.holdOther, nil
 		arrived = h.otherArrived
 	}
@@ -494,11 +1125,12 @@ func (h *heldWrites) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if arrived != nil {
 		arrived <- struct{}{}
 	}
+	if fail {
+		accessError(w, http.StatusInternalServerError, "An internal error occurred.")
+		return
+	}
 	if hold != nil {
-		select {
-		case <-hold:
-		case <-time.After(2 * orderWait):
-		}
+		<-hold
 	}
 
 	if settings {
@@ -525,130 +1157,169 @@ func (h *heldWrites) watch(holdSettings bool) (letGo func()) {
 	return sync.OnceFunc(func() { close(hold) })
 }
 
-func wantWriteArrival(t *testing.T, arrived <-chan struct{}, what string) {
-	t.Helper()
-	select {
-	case <-arrived:
-	case <-time.After(orderWait):
-		t.Fatalf("%s did not reach the API", what)
-	}
-}
-
-func wantNoWriteArrival(t *testing.T, arrived <-chan struct{}, what string) {
-	t.Helper()
-	select {
-	case <-arrived:
-		t.Fatalf("%s reached the API, want it held back", what)
-	case <-time.After(orderQuiet):
+// arrivals returns how many writes have arrived on the channel since it was asked last.
+func arrivals(arrived <-chan struct{}) int {
+	count := 0
+	for {
+		select {
+		case <-arrived:
+			count++
+		default:
+			return count
+		}
 	}
 }
 
 // TestSettingsResourcesSendTheirWriteAlone runs the create, the update and the destroy of
 // both settings resources next to another write of the same client, the way an apply of
 // Terraform does. The API must never have a settings write and another write at the same
-// time: it can answer the settings write with HTTP 500 then.
+// time: it can answer the settings write with HTTP 500 then. That also holds for the settings
+// write the provider repeats after such an answer.
 //
 // The clients of the test use the write order of the process, like every client of the
 // provider. The test and its subtests therefore do not run in parallel: the testing package
 // runs such a test while no other test runs. A settings write that another test holds would
 // hold the writes of this test back as well and hide a write that is not sent alone.
+//
+// Every subtest runs with the clock and the scheduling of testing/synctest and talks to the
+// stand-in without a network. A write that must not arrive is looked for once every request
+// has come as far as it gets, not within a span of real time.
 func TestSettingsResourcesSendTheirWriteAlone(t *testing.T) {
-	// The other write of the run. It needs no object, the stand-in answers every write. The
-	// function returns once the goroutine of the write runs, so that a check for a write
-	// that must not arrive does not pass only because nothing was sent yet.
+	// The other write of the run. It needs no object, the stand-in answers every write.
 	deleteRedirect := func(client *myrasec.API) <-chan error {
-		started, done := make(chan struct{}), make(chan error, 1)
+		done := make(chan error, 1)
 		go func() {
-			close(started)
 			_, err := client.DeleteRedirectContext(context.Background(), &myrasec.Redirect{ID: 1}, 1, "www.example.com")
 			done <- err
 		}()
-		<-started
 		return done
-	}
-	// wantSettingsWriteQueued waits until the settings write of the operation waits for its
-	// turn behind the other write. The operation reads before it writes, so the write can be
-	// some time away. A settings write that reaches the API instead was not held back.
-	wantSettingsWriteQueued := func(t *testing.T, held *heldWrites) {
-		t.Helper()
-		for deadline := time.Now().Add(orderWait); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-			select {
-			case <-held.settingsArrived:
-				t.Fatal("the settings write reached the API, want it held back")
-			default:
-			}
-			if !writeOrder.TryAcquire(1) {
-				return
-			}
-			writeOrder.Release(1)
-		}
-		t.Fatal("the settings write did not wait for its turn")
 	}
 	operate := func(op settingsWriteOperation, run *featureSettingsRun) <-chan diag.Diagnostics {
 		done := make(chan diag.Diagnostics, 1)
 		go func() { done <- op.run(context.Background(), run) }()
 		return done
 	}
+	// settle lets every request come as far as it gets: past the wait for the request rate
+	// and past the wait before a repeated settings write. Only the write order and the
+	// stand-in hold a request longer. It stays far below the time limit of a request.
+	settle := func() {
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+	}
 	wantBothDone := func(t *testing.T, operation <-chan diag.Diagnostics, other <-chan error) {
 		t.Helper()
-		for range 2 {
-			select {
-			case diags := <-operation:
-				operation = nil
-				if diags.HasError() {
-					t.Errorf("the operation failed: %v", diags)
-				}
-			case err := <-other:
-				other = nil
-				if err != nil {
-					t.Errorf("the other write failed: %v", err)
-				}
-			case <-time.After(orderWait):
-				t.Fatal("the writes did not end")
+		settle()
+		select {
+		case diags := <-operation:
+			if diags.HasError() {
+				t.Errorf("the operation failed: %v", diags)
 			}
+		default:
+			t.Error("the operation did not end")
+		}
+		select {
+		case err := <-other:
+			if err != nil {
+				t.Errorf("the other write failed: %v", err)
+			}
+		default:
+			t.Error("the other write did not end")
 		}
 	}
 
 	for _, v := range featureSettingsVariants() {
 		for _, op := range settingsWriteOperations() {
-			newRun := func(t *testing.T) (*heldWrites, *featureSettingsRun) {
-				t.Helper()
-				held := &heldWrites{api: &featureSettingsAPI{t: t, enabled: true, level: map[string]any{}}}
-				config := map[string]any{"only_https": true}
-				maps.Copy(config, v.base)
-				run := &featureSettingsRun{t: t, r: v.resource(), meta: domainTestClient(t, held), config: config}
-				op.prepare(run)
-				return held, run
+			// inBubble runs a case with a run that is prepared outside the bubble: the
+			// preparation talks to the stand-in through a network.
+			inBubble := func(name string, test func(t *testing.T, held *heldWrites, run *featureSettingsRun, client *myrasec.API)) {
+				t.Run(v.typeName+"/"+op.name+"/"+name, func(t *testing.T) {
+					held := &heldWrites{api: &featureSettingsAPI{t: t, enabled: true, level: map[string]any{}}}
+					config := map[string]any{"only_https": true}
+					maps.Copy(config, v.base)
+					run := &featureSettingsRun{t: t, r: v.resource(), meta: domainTestClient(t, held), config: config}
+					op.prepare(run)
+
+					synctest.Test(t, func(t *testing.T) {
+						run.t = t
+						client := run.meta.(*myrasec.API)
+						// The client of the provider, as Config.Client builds it, without the network.
+						if err := client.SetHTTPClient(newAPIHTTPClient(lifecycleWithoutNetwork{held})); err != nil {
+							t.Fatal(err)
+						}
+						test(t, held, run, client)
+					})
+				})
 			}
 
-			t.Run(v.typeName+"/"+op.name+"/another write waits for the settings write", func(t *testing.T) {
-				held, run := newRun(t)
+			inBubble("another write waits for the settings write", func(t *testing.T, held *heldWrites, run *featureSettingsRun, client *myrasec.API) {
 				letGo := held.watch(true)
 				defer letGo()
 
 				operation := operate(op, run)
-				wantWriteArrival(t, held.settingsArrived, "the settings write")
-				other := deleteRedirect(run.meta.(*myrasec.API))
-				wantNoWriteArrival(t, held.otherArrived, "the other write")
+				settle()
+				if got := arrivals(held.settingsArrived); got != 1 {
+					t.Fatalf("%d settings writes reached the API, want the one of the operation", got)
+				}
+				other := deleteRedirect(client)
+				settle()
+				if arrivals(held.otherArrived) != 0 {
+					t.Fatal("the other write reached the API while the settings write was on its way")
+				}
 
 				letGo()
-				wantWriteArrival(t, held.otherArrived, "the other write")
+				settle()
+				if arrivals(held.otherArrived) != 1 {
+					t.Error("the other write did not reach the API after the settings write")
+				}
 				wantBothDone(t, operation, other)
 			})
 
-			t.Run(v.typeName+"/"+op.name+"/the settings write waits for another write", func(t *testing.T) {
-				held, run := newRun(t)
+			inBubble("the settings write waits for another write", func(t *testing.T, held *heldWrites, run *featureSettingsRun, client *myrasec.API) {
 				letGo := held.watch(false)
 				defer letGo()
 
-				other := deleteRedirect(run.meta.(*myrasec.API))
-				wantWriteArrival(t, held.otherArrived, "the other write")
+				other := deleteRedirect(client)
+				settle()
+				if arrivals(held.otherArrived) != 1 {
+					t.Fatal("the other write did not reach the API")
+				}
 				operation := operate(op, run)
-				wantSettingsWriteQueued(t, held)
-				wantNoWriteArrival(t, held.settingsArrived, "the settings write")
+				settle()
+				if arrivals(held.settingsArrived) != 0 {
+					t.Fatal("the settings write reached the API while the other write was on its way")
+				}
 
 				letGo()
-				wantWriteArrival(t, held.settingsArrived, "the settings write")
+				settle()
+				if arrivals(held.settingsArrived) != 1 {
+					t.Error("the settings write did not reach the API after the other write")
+				}
+				wantBothDone(t, operation, other)
+			})
+
+			// The API answers the first settings write with HTTP 500. The write the provider
+			// sends again is a settings write like the first one.
+			inBubble("another write waits for the repeated settings write", func(t *testing.T, held *heldWrites, run *featureSettingsRun, client *myrasec.API) {
+				held.failSettings = 1
+				letGo := held.watch(true)
+				defer letGo()
+
+				operation := operate(op, run)
+				settle()
+				if got := arrivals(held.settingsArrived); got != 2 {
+					t.Fatalf("%d settings writes reached the API, want the refused one and its repeat", got)
+				}
+				other := deleteRedirect(client)
+				settle()
+				if arrivals(held.otherArrived) != 0 {
+					t.Fatal("the other write reached the API while the repeated settings write was on its way")
+				}
+
+				letGo()
+				settle()
+				if arrivals(held.otherArrived) != 1 {
+					t.Error("the other write did not reach the API after the settings write")
+				}
 				wantBothDone(t, operation, other)
 			})
 		}
@@ -658,7 +1329,7 @@ func TestSettingsResourcesSendTheirWriteAlone(t *testing.T) {
 // TestSettingsOperationsHaveTimeForTheirTurn pins the default timeouts of the operations that
 // send a settings write alone. The wait for the turn counts against the timeout of the
 // operation: with the 30 seconds of a single request a write behind other settings writes
-// could end before it was sent.
+// could end before it was sent. The documentation names the 5 minutes.
 func TestSettingsOperationsHaveTimeForTheirTurn(t *testing.T) {
 	for _, v := range featureSettingsVariants() {
 		timeouts := v.resource().Timeouts
@@ -666,13 +1337,36 @@ func TestSettingsOperationsHaveTimeForTheirTurn(t *testing.T) {
 			t.Fatalf("%s has no timeouts", v.typeName)
 		}
 		for name, timeout := range map[string]*time.Duration{"create": timeouts.Create, "update": timeouts.Update} {
-			if timeout == nil || *timeout < 5*time.Minute {
-				t.Errorf("%s: the %s has %v, want at least 5 minutes", v.typeName, name, timeout)
+			if timeout == nil || *timeout != 5*time.Minute {
+				t.Errorf("%s: the %s has %v, want 5 minutes", v.typeName, name, timeout)
 			}
 		}
 		// A delete without a timeout of its own gets the 20 minutes of the plugin SDK.
-		if timeouts.Delete != nil && *timeouts.Delete < 5*time.Minute {
-			t.Errorf("%s: the delete has %v, want at least 5 minutes", v.typeName, *timeouts.Delete)
+		if timeouts.Delete != nil {
+			t.Errorf("%s: the delete has %v, want the default of the plugin SDK", v.typeName, *timeouts.Delete)
 		}
+	}
+}
+
+// TestWritingOperationsHaveTimeForTheirTurn pins that every operation of a resource that
+// writes has time for the wait for its turn. A write waits while a settings write is on its
+// way and the wait counts against the timeout of its operation. A timeout of 30 seconds, the
+// time of a single request, would end a write behind a few settings writes before it was
+// sent.
+func TestWritingOperationsHaveTimeForTheirTurn(t *testing.T) {
+	for name, resource := range Provider().ResourcesMap {
+		timeouts := resource.Timeouts
+		if timeouts == nil {
+			// Without timeouts of its own every operation gets the 20 minutes of the plugin SDK.
+			continue
+		}
+		for operation, timeout := range map[string]*time.Duration{"create": timeouts.Create, "update": timeouts.Update, "delete": timeouts.Delete, "default": timeouts.Default} {
+			if timeout != nil && *timeout < writeOperationTimeout {
+				t.Errorf("%s: the %s has %v, want at least %v", name, operation, *timeout, writeOperationTimeout)
+			}
+		}
+	}
+	if writeOperationTimeout != 5*time.Minute {
+		t.Errorf("writeOperationTimeout = %v, want the 5 minutes the documentation names", writeOperationTimeout)
 	}
 }

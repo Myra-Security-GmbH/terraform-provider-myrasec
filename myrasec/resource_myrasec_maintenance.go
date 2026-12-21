@@ -122,8 +122,8 @@ func resourceMyrasecMaintenance() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 		CustomizeDiff: func(ctx context.Context, rd *schema.ResourceDiff, i any) error {
 			// A new content_from makes the API copy the content again, its hash is known only
@@ -187,7 +187,7 @@ func resourceMyrasecMaintenanceCreate(ctx context.Context, d *schema.ResourceDat
 		return diags
 	}
 
-	resp, err := client.CreateMaintenance(maintenance, domainID, subDomainName)
+	resp, err := client.CreateMaintenanceContext(untiedWrite(ctx), maintenance, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -301,7 +301,7 @@ func resourceMyrasecMaintenanceUpdate(ctx context.Context, d *schema.ResourceDat
 		maintenance.Content = current.Content
 	}
 
-	maintenance, err = client.UpdateMaintenance(maintenance, domainID, subDomainName)
+	maintenance, err = client.UpdateMaintenanceContext(untiedWrite(ctx), maintenance, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -341,7 +341,7 @@ func resourceMyrasecMaintenanceDelete(ctx context.Context, d *schema.ResourceDat
 	}
 
 	// The API takes the maintenance from the route and reads nothing of the request body.
-	_, err = client.DeleteMaintenance(&myrasec.Maintenance{ID: maintenanceID}, domainID, subDomainName)
+	_, err = client.DeleteMaintenanceContext(untiedWrite(ctx), &myrasec.Maintenance{ID: maintenanceID}, domainID, subDomainName)
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

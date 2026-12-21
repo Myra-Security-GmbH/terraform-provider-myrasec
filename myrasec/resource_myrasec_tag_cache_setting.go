@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"strconv"
-	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
@@ -91,8 +90,8 @@ func resourceMyrasecTagCacheSetting() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 	}
 }
@@ -122,7 +121,7 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 		return diags
 	}
 
-	resp, err := client.CreateTagCacheSetting(setting, tagID.(int))
+	resp, err := client.CreateTagCacheSettingContext(untiedWrite(ctx), setting, tagID.(int))
 	if err == nil {
 		if resp.ID <= 0 {
 			return diag.Errorf("API returned a tag cache setting without a positive ID")
@@ -243,7 +242,7 @@ func resourceMyrasecTagCacheSettingUpdate(ctx context.Context, d *schema.Resourc
 		return diags
 	}
 
-	setting, err = client.UpdateTagCacheSetting(setting, tagID.(int))
+	setting, err = client.UpdateTagCacheSettingContext(untiedWrite(ctx), setting, tagID.(int))
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -285,7 +284,7 @@ func resourceMyrasecTagCacheSettingDelete(ctx context.Context, d *schema.Resourc
 
 	// The API takes the cache setting from the route. The other stored values are not needed,
 	// so one of them that cannot be read does not stand in the way of the destroy.
-	_, err = client.DeleteTagCacheSetting(&myrasec.CacheSetting{ID: settingID}, tagID.(int))
+	_, err = client.DeleteTagCacheSettingContext(untiedWrite(ctx), &myrasec.CacheSetting{ID: settingID}, tagID.(int))
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

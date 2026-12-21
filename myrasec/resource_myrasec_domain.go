@@ -117,8 +117,8 @@ func resourceMyrasecDomain() *schema.Resource {
 			planEmptyStrings("template"),
 		),
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 	}
 }
@@ -149,7 +149,7 @@ func resourceMyrasecDomainCreate(ctx context.Context, d *schema.ResourceData, me
 	// NOTE: This is a temporary "fix"
 	time.Sleep(200 * time.Millisecond)
 
-	resp, err := client.CreateDomain(domain)
+	resp, err := client.CreateDomainContext(untiedWrite(ctx), domain)
 	if err != nil {
 		var errImport error
 		resp, errImport = importExistingDomain(domain, meta)
@@ -261,7 +261,7 @@ func resourceMyrasecDomainUpdate(ctx context.Context, d *schema.ResourceData, me
 	// NOTE: This is a temporary "fix"
 	time.Sleep(200 * time.Millisecond)
 
-	resp, err := client.UpdateDomain(domain)
+	resp, err := client.UpdateDomainContext(untiedWrite(ctx), domain)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -299,7 +299,7 @@ func resourceMyrasecDomainDelete(ctx context.Context, d *schema.ResourceData, me
 	log.Printf("[INFO] Deleting Domain: %v", domainID)
 
 	// The API takes the domain from the route and reads nothing of the request body.
-	_, err = client.DeleteDomain(&myrasec.Domain{ID: domainID})
+	_, err = client.DeleteDomainContext(untiedWrite(ctx), &myrasec.Domain{ID: domainID})
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

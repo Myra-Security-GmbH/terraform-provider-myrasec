@@ -6,7 +6,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
@@ -70,8 +69,8 @@ func resourceMyrasecTagInformation() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 	}
 }
@@ -105,7 +104,7 @@ func resourceMyrasecTagInformationCreate(ctx context.Context, d *schema.Resource
 	// information. The API accepts several information with the same key, value and comment
 	// on one tag, so an equal one cannot be told apart from the one this create asked for:
 	// it can belong to another resource or be set by hand.
-	created, err := client.CreateTagInformation(information, tagID.(int))
+	created, err := client.CreateTagInformationContext(untiedWrite(ctx), information, tagID.(int))
 	if err != nil {
 		detail := formatError(err)
 		if createOutcomeUnknown(err) {
@@ -203,7 +202,7 @@ func resourceMyrasecTagInformationUpdate(ctx context.Context, d *schema.Resource
 		return diags
 	}
 
-	information, err = client.UpdateTagInformation(information, tagID.(int))
+	information, err = client.UpdateTagInformationContext(untiedWrite(ctx), information, tagID.(int))
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -245,7 +244,7 @@ func resourceMyrasecTagInformationDelete(ctx context.Context, d *schema.Resource
 
 	// The API takes the information from the route. The other stored values are not needed,
 	// so one of them that cannot be read does not stand in the way of the destroy.
-	_, err = client.DeleteTagInformation(&myrasec.TagInformation{ID: informationID}, tagID.(int))
+	_, err = client.DeleteTagInformationContext(untiedWrite(ctx), &myrasec.TagInformation{ID: informationID}, tagID.(int))
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

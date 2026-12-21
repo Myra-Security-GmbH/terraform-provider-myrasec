@@ -471,10 +471,10 @@ func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, m
 	}
 
 	// The lock is held from the read of the siblings to the answer to the create, see
-	// lockSortContext. The create itself is not tied to the context. Its timeout also covers
-	// the wait for the lock. A request the client gives up can still be stored by the API,
-	// which would leave an object that is in no state. The request timeout of the client
-	// bounds it.
+	// lockSortContext. The create itself is not tied to the context once it is sent, see
+	// untiedWrite: a request the client gives up can still be stored by the API, which would
+	// leave an object that is in no state. The time limit of a request bounds it. The timeout
+	// of the create covers the wait for the lock and the wait for the turn in the write order.
 	unlock, waited := lockSortContext(ctx, subdomainSortContext("waf_rule", domainID, subDomainName), "WAF rule")
 	if waited != nil {
 		return waited
@@ -494,7 +494,7 @@ func resourceMyrasecWAFRuleCreate(ctx context.Context, d *schema.ResourceData, m
 		}
 		rule.Sort = sort
 	}
-	resp, err := client.CreateWAFRuleContext(context.WithoutCancel(ctx), rule, domainID, subDomainName)
+	resp, err := client.CreateWAFRuleContext(untiedWrite(ctx), rule, domainID, subDomainName)
 	unlock()
 
 	if err != nil {
@@ -609,7 +609,7 @@ func resourceMyrasecWAFRuleUpdate(ctx context.Context, d *schema.ResourceData, m
 	}
 
 	// Like the create the update is not tied to the context, see there.
-	rule, err = client.UpdateWAFRuleContext(context.WithoutCancel(ctx), rule, domainID, subDomainName)
+	rule, err = client.UpdateWAFRuleContext(untiedWrite(ctx), rule, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -645,7 +645,7 @@ func resourceMyrasecWAFRuleDelete(ctx context.Context, d *schema.ResourceData, m
 	// The API takes the rule from the route. The delete needs no stored value, so one of them
 	// that cannot be read does not stand in the way of the destroy. Only the lookup after a
 	// server error reads the subdomain and the domain of the state.
-	_, err = client.DeleteWAFRule(&myrasec.WAFRule{ID: ruleID})
+	_, err = client.DeleteWAFRuleContext(untiedWrite(ctx), &myrasec.WAFRule{ID: ruleID})
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

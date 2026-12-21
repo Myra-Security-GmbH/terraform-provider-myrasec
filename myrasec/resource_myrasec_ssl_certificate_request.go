@@ -7,7 +7,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
@@ -166,8 +165,8 @@ func resourceMyrasecSSLCertificateRequest() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 		CustomizeDiff: func(ctx context.Context, rd *schema.ResourceDiff, i any) error {
 			return validateSSLCertificateRequestDiff(rd)
@@ -276,7 +275,7 @@ func resourceMyrasecSSLCertificateRequestCreate(ctx context.Context, d *schema.R
 
 	request := buildSSLCertificateRequest(d)
 
-	resp, err := client.CreateSSLCertificateRequest(request)
+	resp, err := client.CreateSSLCertificateRequestContext(untiedWrite(ctx), request)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -304,7 +303,7 @@ func resourceMyrasecSSLCertificateRequestCreate(ctx context.Context, d *schema.R
 	// Instead the attribute stays empty in the state, so the next plan shows the pending
 	// change and the update applies the configuration.
 	d.Set("configuration_name", "")
-	resp, err = client.UpdateSSLCertificateRequestConfiguration(resp.ID, configurationName)
+	resp, err = client.UpdateSSLCertificateRequestConfigurationContext(untiedWrite(ctx), resp.ID, configurationName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Warning,
@@ -398,7 +397,7 @@ func resourceMyrasecSSLCertificateRequestUpdate(ctx context.Context, d *schema.R
 		request.Algorithm = current.Algorithm
 		keepSSLCertificateRequestIDs(request, current)
 
-		resp, err := client.UpdateSSLCertificateRequest(request)
+		resp, err := client.UpdateSSLCertificateRequestContext(untiedWrite(ctx), request)
 		if err != nil {
 			diags = append(diags, diag.Diagnostic{
 				Severity: diag.Error,
@@ -418,7 +417,7 @@ func resourceMyrasecSSLCertificateRequestUpdate(ctx context.Context, d *schema.R
 		return diags
 	}
 
-	resp, err := client.UpdateSSLCertificateRequestConfiguration(requestID, configurationName)
+	resp, err := client.UpdateSSLCertificateRequestConfigurationContext(untiedWrite(ctx), requestID, configurationName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -451,7 +450,7 @@ func resourceMyrasecSSLCertificateRequestDelete(ctx context.Context, d *schema.R
 
 	log.Printf("[INFO] Deleting SSL certificate request: %v", requestID)
 
-	_, err = client.DeleteSSLCertificateRequest(&myrasec.SSLCertificateRequest{ID: requestID})
+	_, err = client.DeleteSSLCertificateRequestContext(untiedWrite(ctx), &myrasec.SSLCertificateRequest{ID: requestID})
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

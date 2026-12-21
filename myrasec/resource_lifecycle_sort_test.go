@@ -25,6 +25,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
+	"golang.org/x/sync/semaphore"
 )
 
 // lifecycleApplyWritten is lifecycleApply for a resource that reads its configuration as it
@@ -1322,6 +1323,160 @@ func lifecycleSortCases(t *testing.T, fixture func(scope int) lifecycleSortFixtu
 			}) {
 				t.Errorf("requests while the context was locked = %v, want no read of a sort value and no write", routes)
 			}
+		})
+	}
+
+	// A write also waits for its turn in the write order of the client: no other write is sent
+	// while a settings write is on its way (see orderedTransport). That wait counts against the
+	// operation like the one for the context. It ends with the timeout of the timeouts block,
+	// with the default timeout of the resource and with the run. A write that ends there was
+	// not sent, so nothing reaches the API once the operation has failed, also not when the
+	// order is free again. The order of the test is one of its own, held the way a settings
+	// write holds it. The clock of the test stands in for the wait.
+	for _, tc := range []struct {
+		name     string
+		timeouts map[string]any
+		cancel   bool
+	}{
+		{name: "the timeout of its timeouts block", timeouts: map[string]any{schema.TimeoutCreate: "1m", schema.TimeoutUpdate: "1m"}},
+		{name: "its default timeout"},
+		{name: "the run", cancel: true},
+	} {
+		t.Run("a write that waits behind a settings write ends with "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := fixture(lifecycleSortScope())
+			// A delete asks for the user of the credentials first, see apiBaseURLGuard.
+			run := f.start(t, []int{3}, func(answers map[string]lifecycleAnswer) {
+				answers["GET /user/me"] = lifecycleData(map[string]any{"id": 1})
+			})
+			resource := Provider().ResourcesMap[f.resource]
+
+			// limit is the time the operation has: the one of the timeouts block, else the
+			// default of the resource, else the 20 minutes of the plugin SDK. The timeouts
+			// block of these resources has no delete.
+			limit := func(operation string) time.Duration {
+				if _, set := tc.timeouts[operation]; set {
+					return time.Minute
+				}
+				defaults := map[string]*time.Duration{schema.TimeoutCreate: resource.Timeouts.Create, schema.TimeoutUpdate: resource.Timeouts.Update, schema.TimeoutDelete: resource.Timeouts.Delete}
+				if set := defaults[operation]; set != nil {
+					return *set
+				}
+				return 20 * time.Minute
+			}
+			config := func(n int, changed bool) map[string]any {
+				config := f.config(n)
+				if changed {
+					config[f.change] = f.value
+				}
+				if tc.timeouts != nil {
+					config[schema.TimeoutsConfigKey] = tc.timeouts
+				}
+				return config
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				order := semaphore.NewWeighted(writeOrderSlots)
+				transport := &orderedTransport{next: lifecycleWithoutNetwork{run.api}, order: order, timeout: apiRequestTimeout}
+				if err := run.client.SetHTTPClient(&http.Client{Transport: transport}); err != nil {
+					t.Fatal(err)
+				}
+				writes := func() int {
+					count := 0
+					for _, route := range run.routes() {
+						if !strings.HasPrefix(route, http.MethodGet+" ") {
+							count++
+						}
+					}
+					return count
+				}
+
+				// operate plans the operation and applies the plan, a nil configuration destroys
+				// the object. With held a settings write holds the order meanwhile: the
+				// operation has to fail when its time or its run ends and must not write.
+				operate := func(operation string, state *terraform.InstanceState, config map[string]any, held bool) *terraform.InstanceState {
+					t.Helper()
+					prior, diff := state, &terraform.InstanceDiff{Destroy: true}
+					if config != nil {
+						prior = &terraform.InstanceState{RawConfig: lifecycleRawConfig(t, resource, config)}
+						if state != nil {
+							prior.ID, prior.Attributes, prior.Meta = state.ID, maps.Clone(state.Attributes), state.Meta
+						}
+						var err error
+						diff, err = resource.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(config), run.client)
+						if err != nil || diff == nil {
+							t.Fatalf("%s: plan = %v (%v), want a change", operation, diff, err)
+						}
+					}
+					if !held {
+						applied, diags := resource.Apply(context.Background(), prior, diff, run.client)
+						if diags.HasError() || applied == nil || applied.ID == "" {
+							t.Fatalf("%s: state = %v, diagnostics = %v, want the write done", operation, applied, diags)
+						}
+						return applied
+					}
+
+					if !order.TryAcquire(writeOrderSlots) {
+						t.Fatalf("%s: the write order is not free", operation)
+					}
+					sent := writes()
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					done := make(chan diag.Diagnostics, 1)
+					go func() {
+						_, diags := resource.Apply(ctx, prior, diff, run.client)
+						done <- diags
+					}()
+
+					// Just before its time ends the operation still waits for its turn.
+					early, ending := limit(operation)-time.Second, context.DeadlineExceeded
+					if tc.cancel {
+						early, ending = 45*time.Second, context.Canceled
+					}
+					time.Sleep(early)
+					synctest.Wait()
+					select {
+					case diags := <-done:
+						t.Fatalf("%s: the operation ended after %v with %v, want it to wait for its turn", operation, early, diags)
+					default:
+					}
+					if tc.cancel {
+						cancel()
+					} else {
+						time.Sleep(2 * time.Second)
+					}
+					synctest.Wait()
+
+					select {
+					case diags := <-done:
+						if text := fmt.Sprint(diags); !diags.HasError() || !strings.Contains(text, "it waited for other writes") || !strings.Contains(text, ending.Error()) {
+							t.Errorf("%s: diagnostics = %v, want the write that waited for other writes ended with %q", operation, diags, ending)
+						}
+					default:
+						t.Fatalf("%s: the operation did not end with %s", operation, tc.name)
+					}
+
+					// The settings write is done. A write that only gave up its answer would be
+					// sent now.
+					order.Release(writeOrderSlots)
+					time.Sleep(time.Minute)
+					synctest.Wait()
+					if got := writes() - sent; got != 0 {
+						t.Errorf("%s: %d writes reached the API, want none of an operation that has ended", operation, got)
+					}
+					if !order.TryAcquire(writeOrderSlots) {
+						t.Errorf("%s: the ended write still holds its place in the write order", operation)
+					} else {
+						order.Release(writeOrderSlots)
+					}
+					return nil
+				}
+
+				created := operate(schema.TimeoutCreate, nil, config(1, false), false)
+				operate(schema.TimeoutUpdate, created, config(1, true), true)
+				operate(schema.TimeoutDelete, created, nil, true)
+				operate(schema.TimeoutCreate, nil, config(2, false), true)
+			})
 		})
 	}
 

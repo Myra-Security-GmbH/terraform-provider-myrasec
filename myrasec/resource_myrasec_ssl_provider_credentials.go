@@ -7,7 +7,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
@@ -105,8 +104,8 @@ func resourceMyrasecSSLProviderCredentials() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 		CustomizeDiff: func(ctx context.Context, rd *schema.ResourceDiff, i any) error {
 			return validateSSLProviderCredentialsDiff(rd)
@@ -166,7 +165,7 @@ func resourceMyrasecSSLProviderCredentialsCreate(ctx context.Context, d *schema.
 		return diags
 	}
 
-	resp, err := client.CreateSSLProviderCredentials(credentials)
+	resp, err := client.CreateSSLProviderCredentialsContext(untiedWrite(ctx), credentials)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -270,7 +269,7 @@ func resourceMyrasecSSLProviderCredentialsUpdate(ctx context.Context, d *schema.
 		})
 	}
 
-	resp, err := client.UpdateSSLProviderCredentials(credentials)
+	resp, err := client.UpdateSSLProviderCredentialsContext(untiedWrite(ctx), credentials)
 	if err != nil {
 		// The SDK stores the planned values also when the update failed. The API never
 		// returns the secrets, so no refresh would bring the stored ones back and the
@@ -319,7 +318,7 @@ func resourceMyrasecSSLProviderCredentialsDelete(ctx context.Context, d *schema.
 
 	log.Printf("[INFO] Deleting SSL provider credentials: %v", credentialsID)
 
-	_, err = client.DeleteSSLProviderCredentials(&myrasec.SSLProviderCredentials{ID: credentialsID})
+	_, err = client.DeleteSSLProviderCredentialsContext(untiedWrite(ctx), &myrasec.SSLProviderCredentials{ID: credentialsID})
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags
