@@ -31,6 +31,11 @@ type Config struct {
 	APIRetrySleep     int
 	AllowInsecureHTTP bool
 	Proxy             string
+
+	// network sends the requests in place of the transport of net/http and of the proxy.
+	// The provider leaves it empty. A test sets it to talk to a stand-in of the API through
+	// the HTTP client the provider configures.
+	network http.RoundTripper
 }
 
 // validate ...
@@ -188,6 +193,10 @@ func (c Config) httpClient() (*http.Client, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	if c.network != nil {
+		transport = c.network
 	}
 
 	return newAPIHTTPClient(transport, c.APIRateLimit), nil

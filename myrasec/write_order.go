@@ -103,14 +103,25 @@ func turnContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-// requestPace spaces the requests an API client sends: one per interval, in the order they
-// ask for their moment. A request that comes after a pause is sent at once.
+// requestPace spaces the requests an API client sends: one per interval. A request that
+// comes after a pause is sent at once.
+//
+// One request at a time waits for its moment and the others wait for that request. The
+// moment of a request is counted from the moment the request before it was really let
+// through, not from a moment that was planned for it. Requests whose waits ran late, for
+// example because the process did not run for a while, are therefore still sent an interval
+// apart and not all at once.
 type requestPace struct {
 	interval time.Duration
 
-	mu sync.Mutex
-	// next is the earliest moment of the next request
-	next time.Time
+	// turn is held by the request that waits for its moment
+	turn chan struct{}
+	// last is the moment the last request was let through. The holder of turn uses it.
+	last time.Time
+
+	// sleep waits for a duration or for the end of the context, see sleepContext. A test
+	// replaces it to let a wait run late.
+	sleep func(ctx context.Context, d time.Duration) error
 }
 
 // newRequestPace returns the pace for a number of requests per second. Without a limit (0)
@@ -120,34 +131,51 @@ func newRequestPace(perSecond int) *requestPace {
 		return nil
 	}
 
-	return &requestPace{interval: time.Second / time.Duration(perSecond)}
+	return requestPaceEvery(time.Second / time.Duration(perSecond))
+}
+
+// requestPaceEvery returns the pace that lets one request through per interval.
+func requestPaceEvery(interval time.Duration) *requestPace {
+	return &requestPace{interval: interval, turn: make(chan struct{}, 1), sleep: sleepContext}
 }
 
 // wait returns when the request may be sent. It returns the error of the context when the
-// context ends first: the request is not sent then. The moment it had is not passed on, the
-// request after it is sent an interval later all the same.
+// context ends first: the request is not sent then and takes no moment from the others.
 func (p *requestPace) wait(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
-	// A request whose context has ended takes no moment from the others.
-	if err := ctx.Err(); err != nil {
+	if err := ended(ctx); err != nil {
 		return err
 	}
 
-	p.mu.Lock()
-	now := time.Now()
-	at := p.next
-	if at.Before(now) {
-		at = now
+	select {
+	case p.turn <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	p.next = at.Add(p.interval)
-	p.mu.Unlock()
+	defer func() { <-p.turn }()
 
-	if !at.After(now) {
-		return nil
+	if wait := time.Until(p.last.Add(p.interval)); wait > 0 {
+		if err := p.sleep(ctx, wait); err != nil {
+			return err
+		}
 	}
-	timer := time.NewTimer(at.Sub(now))
+	// The moment and the end of the context can come together. A request whose context has
+	// ended is not let through.
+	if err := ended(ctx); err != nil {
+		return err
+	}
+
+	p.last = time.Now()
+
+	return nil
+}
+
+// sleepContext waits for the duration. It returns the error of the context when the context
+// ends first.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 
 	select {
@@ -156,6 +184,20 @@ func (p *requestPace) wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// ended returns the error of a context that has ended. A deadline that is reached counts as
+// the end before the context reports it: the context learns of its deadline from a timer,
+// which can run after the moment a request waited for.
+func ended(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+
+	return nil
 }
 
 // errRequestNotSent is in the error of a request the transport did not hand on: the request
@@ -201,7 +243,7 @@ func (t *orderedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	// that is not tied to its operation it does so past the end of the operation as well.
 	// That repeat ends here and names its cause.
 	turn := turnContext(req.Context())
-	if err := turn.Err(); err != nil {
+	if err := ended(turn); err != nil {
 		return nil, fmt.Errorf("%w, its operation had ended: %w", errRequestNotSent, err)
 	}
 
@@ -218,7 +260,15 @@ func (t *orderedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if err := t.pace.wait(turn); err != nil {
 		release()
 
-		return nil, fmt.Errorf("the request was not sent, it waited for the request rate: %w", err)
+		return nil, fmt.Errorf("%w, it waited for the request rate: %w", errRequestNotSent, err)
+	}
+
+	// The operation can end at the very moment the request has its turn. The request is not
+	// sent then.
+	if err := ended(turn); err != nil {
+		release()
+
+		return nil, fmt.Errorf("%w, its operation had ended: %w", errRequestNotSent, err)
 	}
 
 	ctx, cancel := context.WithTimeout(req.Context(), t.timeout)

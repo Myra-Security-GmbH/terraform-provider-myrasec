@@ -1218,6 +1218,82 @@ func TestRequestPace(t *testing.T) {
 		sent.want(t, 0, 200*time.Millisecond)
 	})
 
+	// The pace goes on after a request gave up: the requests that were already waiting
+	// behind it and the ones that come later keep the interval among each other, with no
+	// gap and none of them early.
+	inBubble(t, "a request that gives up takes no moment from the requests behind it", func(t *testing.T) {
+		pace, sent := newRequestPace(5), &sentAt{start: time.Now()}
+		wait(pace, sent, 1)
+		synctest.Wait()
+
+		// This request would be sent after 200 ms.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		gaveUp := make(chan error, 1)
+		go func() { gaveUp <- pace.wait(ctx) }()
+		synctest.Wait()
+		// Two requests wait behind it.
+		wait(pace, sent, 2)
+
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-gaveUp:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("the wait ended with %v, want the error of its context", err)
+			}
+		default:
+			t.Fatal("the wait went on after its context had ended")
+		}
+
+		// One more request comes after that.
+		time.Sleep(50 * time.Millisecond)
+		wait(pace, sent, 1)
+		time.Sleep(time.Second)
+		sent.want(t, 0, 200*time.Millisecond, 400*time.Millisecond, 600*time.Millisecond)
+	})
+
+	// The deadline of the context is the very moment the request may be sent: the wait for
+	// the moment and the end of the context are over together. The request is not let
+	// through, whichever of the two the wait notices first. Its moment is still free.
+	inBubble(t, "a request whose context ends at its moment is not let through", func(t *testing.T) {
+		for round := range 100 {
+			pace, sent := newRequestPace(5), &sentAt{start: time.Now()}
+			wait(pace, sent, 1)
+			synctest.Wait()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			if err := pace.wait(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("round %d: the wait ended with %v, want the deadline of its context", round, err)
+			}
+			cancel()
+
+			wait(pace, sent, 1)
+			time.Sleep(time.Second)
+			sent.want(t, 0, 200*time.Millisecond)
+		}
+	})
+
+	// The process does not run for a while: no wait ends before it runs again, so the waits
+	// of all requests that were due in between end late and together. The requests still
+	// have to be sent an interval apart, counted from the moment the first of them was
+	// really sent.
+	inBubble(t, "requests whose waits ran late are still sent an interval apart", func(t *testing.T) {
+		pace, sent := newRequestPace(5), &sentAt{start: time.Now()}
+		resume := time.Now().Add(1100 * time.Millisecond)
+		pace.sleep = func(ctx context.Context, d time.Duration) error {
+			if time.Now().Add(d).Before(resume) {
+				d = time.Until(resume)
+			}
+			return sleepContext(ctx, d)
+		}
+
+		wait(pace, sent, 4)
+		time.Sleep(3 * time.Second)
+		sent.want(t, 0, 1100*time.Millisecond, 1300*time.Millisecond, 1500*time.Millisecond)
+	})
+
 	inBubble(t, "no limit sends every request at once", func(t *testing.T) {
 		for _, perSecond := range []int{0, -1} {
 			if pace := newRequestPace(perSecond); pace != nil {
@@ -1323,7 +1399,7 @@ func TestRequestsAreSentAtTheRequestRate(t *testing.T) {
 		// A request every minute: the second one waits longer than the time limit of a request.
 		// The requests of this case are sent one after the other, by the test itself.
 		var remaining []time.Duration
-		transport, sent := pacedTransport(&requestPace{interval: time.Minute}, func(deadline time.Time) {
+		transport, sent := pacedTransport(requestPaceEvery(time.Minute), func(deadline time.Time) {
 			remaining = append(remaining, time.Until(deadline))
 		})
 		for range 2 {
@@ -1334,6 +1410,62 @@ func TestRequestsAreSentAtTheRequestRate(t *testing.T) {
 		sent.want(t, 0, time.Minute)
 		if !slices.Equal(remaining, []time.Duration{transport.timeout, transport.timeout}) {
 			t.Errorf("the requests had %v left when they were sent, want %v each", remaining, transport.timeout)
+		}
+	})
+
+	// The operation of an untied write ends at the very moment the write may be sent. An
+	// untied write is sent without the end of its operation, so nothing would stop it
+	// afterwards: it must not be sent, whichever of the two the wait notices first.
+	inBubble(t, "an untied write whose operation ends at its moment is not sent", func(t *testing.T) {
+		for round := range 100 {
+			transport, sent := pacedTransport(newRequestPace(5), nil)
+			if err := exchange(transport, context.Background(), http.MethodPost); err != nil {
+				t.Fatal(err)
+			}
+
+			operation, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			err := exchange(transport, untiedWrite(operation), http.MethodPost)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) || !requestNotSent(err) {
+				t.Fatalf("round %d: the write ended with %v, want it not sent because of the deadline of its operation", round, err)
+			}
+			if !free(transport.order) {
+				t.Fatalf("round %d: the write that was not sent kept its slot", round)
+			}
+
+			time.Sleep(time.Second)
+			sent.want(t, 0)
+		}
+	})
+
+	// Without a pace the wait for the turn is the last one. The operation of the write ends
+	// at the very moment the settings write in front of it is done.
+	inBubble(t, "an untied write whose operation ends at its turn is not sent", func(t *testing.T) {
+		for round := range 100 {
+			transport, sent := pacedTransport(nil, nil)
+			if !transport.order.TryAcquire(writeOrderSlots) {
+				t.Fatal("the order is not free")
+			}
+			operation, cancel := context.WithTimeout(context.Background(), time.Second)
+			done := make(chan error, 1)
+			go func() { done <- exchange(transport, untiedWrite(operation), http.MethodPost) }()
+
+			time.Sleep(time.Second)
+			transport.order.Release(writeOrderSlots)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) || !requestNotSent(err) {
+					t.Fatalf("round %d: the write ended with %v, want it not sent because of the deadline of its operation", round, err)
+				}
+			default:
+				t.Fatalf("round %d: the write went on after its operation had ended", round)
+			}
+			cancel()
+			if !free(transport.order) {
+				t.Fatalf("round %d: the write that was not sent kept its slot", round)
+			}
+			sent.want(t)
 		}
 	})
 
@@ -1349,7 +1481,7 @@ func TestRequestsAreSentAtTheRequestRate(t *testing.T) {
 		"a read whose run is cancelled":             {method: http.MethodGet, ending: context.Canceled},
 	} {
 		inBubble(t, name+" while it waits for the request rate is not sent", func(t *testing.T) {
-			transport, sent := pacedTransport(&requestPace{interval: time.Minute}, nil)
+			transport, sent := pacedTransport(requestPaceEvery(time.Minute), nil)
 			if err := exchange(transport, context.Background(), http.MethodPost); err != nil {
 				t.Fatal(err)
 			}
@@ -1393,52 +1525,70 @@ func TestRequestsAreSentAtTheRequestRate(t *testing.T) {
 	}
 }
 
-// TestClientSendsWaitingWritesAtTheRequestRate sends writes with an API client the way the
-// provider configures it: the client waits for the request rate and its HTTP client holds
-// the writes in their order and takes the request rate again. Writes that do not wait must
-// not be slowed down by the second wait. Writes that waited for a settings write must be
-// sent at the request rate, not all at the moment the settings write has its answer.
+// TestClientSendsWaitingWritesAtTheRequestRate sends writes with the API client the provider
+// configures (Config.Client). Only the network is replaced by a stand-in: the client waits
+// for the request rate and its HTTP client holds the writes in the write order of the
+// process and takes the request rate again. Writes that do not wait must not be slowed down
+// by the second wait. Writes that waited for a settings write must be sent at the request
+// rate, not all at the moment the settings write has its answer.
+//
+// The test holds the write order of the process, so it does not run beside other tests.
 func TestClientSendsWaitingWritesAtTheRequestRate(t *testing.T) {
-	for name, held := range map[string]time.Duration{"writes that do not wait": 0, "writes that waited for a settings write": 5 * time.Second} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			sent := &sentAt{}
-			api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				sent.now()
-				accessResponse(w, []any{})
-			})
-			client := domainTestClient(t, api)
+	const perSecond = 5
+
+	for _, tc := range []struct {
+		name string
+		// held is the time a settings write is on its way
+		held time.Duration
+	}{
+		{name: "writes that do not wait"},
+		{name: "writes that waited for a settings write", held: 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The settings write takes the whole order before the clock of the test starts
+			// and gives it back inside the bubble, where the writes wait for it.
+			holds := tc.held > 0
+			if holds && !writeOrder.TryAcquire(writeOrderSlots) {
+				t.Fatal("the write order of the process is not free")
+			}
+			defer func() {
+				if holds {
+					writeOrder.Release(writeOrderSlots)
+				}
+			}()
 
 			synctest.Test(t, func(t *testing.T) {
-				const perSecond = 5
-				client.SetRateLimit(perSecond)
-				transport := &orderedTransport{next: lifecycleWithoutNetwork{api}, order: semaphore.NewWeighted(writeOrderSlots), pace: newRequestPace(perSecond), timeout: apiRequestTimeout}
-				if err := client.SetHTTPClient(&http.Client{Transport: transport}); err != nil {
+				sent := &sentAt{start: time.Now()}
+				api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					sent.now()
+					accessResponse(w, []any{})
+				})
+				client, err := Config{
+					APIToken: "token", Language: "en", APIBaseURL: "https://api.example.com/%s",
+					APIRateLimit: perSecond, network: lifecycleWithoutNetwork{api},
+				}.Client()
+				if err != nil {
 					t.Fatal(err)
 				}
-				sent.start = time.Now()
 
-				// A settings write is on its way for the time the writes are held.
-				if held > 0 && !transport.order.TryAcquire(writeOrderSlots) {
-					t.Fatal("the order is not free")
-				}
 				for n := 1; n <= 6; n++ {
 					go func() {
-						if _, err := client.DeleteRedirectContext(context.Background(), &myrasec.Redirect{ID: n}, 1, "www.example.com"); err != nil {
+						if _, err := client.DeleteRedirectContext(untiedWrite(context.Background()), &myrasec.Redirect{ID: n}, 1, "www.example.com"); err != nil {
 							t.Errorf("write %d failed: %v", n, err)
 						}
 					}()
 				}
-				if held > 0 {
-					time.Sleep(held)
+				if holds {
+					time.Sleep(tc.held)
 					sent.want(t)
-					transport.order.Release(writeOrderSlots)
+					writeOrder.Release(writeOrderSlots)
+					holds = false
 				}
 				time.Sleep(2 * time.Second)
 
 				var want []time.Duration
 				for n := range 6 {
-					want = append(want, held+time.Duration(n)*time.Second/perSecond)
+					want = append(want, tc.held+time.Duration(n)*time.Second/perSecond)
 				}
 				sent.want(t, want...)
 			})
