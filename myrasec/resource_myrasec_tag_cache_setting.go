@@ -140,6 +140,12 @@ func resourceMyrasecTagCacheSettingCreate(ctx context.Context, d *schema.Resourc
 		return diags
 	}
 
+	// A create that was not sent ends here. It looks for no equal object: an operation
+	// that has ended takes nothing over and sends nothing more.
+	if requestNotSent(err) {
+		return diag.Diagnostics{{Severity: diag.Error, Summary: "Error creating tag cache setting", Detail: formatError(err)}}
+	}
+
 	setting, errImport := importExistingTagCacheSetting(setting, tagID.(int), meta)
 	if errImport != nil {
 		log.Printf("[DEBUG] auto-import failed: %s", errImport)

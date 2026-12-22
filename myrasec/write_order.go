@@ -2,6 +2,7 @@ package myrasec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -157,6 +158,18 @@ func (p *requestPace) wait(ctx context.Context) error {
 	}
 }
 
+// errRequestNotSent is in the error of a request the transport did not hand on: the request
+// never left the provider. Every other error of a request leaves open whether the API got
+// it.
+var errRequestNotSent = errors.New("the request was not sent")
+
+// requestNotSent reports whether the error says that its request never left the provider,
+// so the API cannot have carried it out. An error of a context alone does not say that: a
+// request that was sent ends with one as well.
+func requestNotSent(err error) bool {
+	return errors.Is(err, errRequestNotSent)
+}
+
 // orderedTransport sends the requests of an API client. It holds a write back until the
 // write order lets it through, sends the requests at the request rate and limits the time
 // of every request.
@@ -189,14 +202,14 @@ func (t *orderedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	// That repeat ends here and names its cause.
 	turn := turnContext(req.Context())
 	if err := turn.Err(); err != nil {
-		return nil, fmt.Errorf("the request was not sent, its operation had ended: %w", err)
+		return nil, fmt.Errorf("%w, its operation had ended: %w", errRequestNotSent, err)
 	}
 
 	release := func() {}
 	slots := writeSlots(req)
 	if slots > 0 {
 		if err := t.order.Acquire(turn, slots); err != nil {
-			return nil, fmt.Errorf("the request was not sent, it waited for other writes: %w", err)
+			return nil, fmt.Errorf("%w, it waited for other writes: %w", errRequestNotSent, err)
 		}
 		release = sync.OnceFunc(func() { t.order.Release(slots) })
 	}

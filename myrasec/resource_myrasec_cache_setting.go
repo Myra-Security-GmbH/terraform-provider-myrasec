@@ -174,6 +174,12 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 		return diags
 	}
 
+	// A create that was not sent ends here. It looks for no equal object: an operation
+	// that has ended takes nothing over and sends nothing more.
+	if requestNotSent(err) {
+		return diag.Diagnostics{{Severity: diag.Error, Summary: "Error creating cache setting", Detail: formatError(err)}}
+	}
+
 	setting, errImport := importExistingCacheSetting(setting, domainID, subDomainName, meta)
 	if errImport != nil {
 		log.Printf("[DEBUG] auto-import failed: %s", errImport)

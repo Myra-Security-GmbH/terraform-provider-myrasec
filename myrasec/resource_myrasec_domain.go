@@ -151,6 +151,12 @@ func resourceMyrasecDomainCreate(ctx context.Context, d *schema.ResourceData, me
 
 	resp, err := client.CreateDomainContext(untiedWrite(ctx), domain)
 	if err != nil {
+		// A create that was not sent ends here. It looks for no equal domain: an operation
+		// that has ended takes nothing over and sends nothing more.
+		if requestNotSent(err) {
+			return diag.Diagnostics{{Severity: diag.Error, Summary: "Error creating domain", Detail: formatError(err)}}
+		}
+
 		var errImport error
 		resp, errImport = importExistingDomain(domain, meta)
 		if errImport != nil {

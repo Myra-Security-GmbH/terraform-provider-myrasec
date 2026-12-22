@@ -1034,6 +1034,16 @@ func TestWritesCarryTheContextOfTheirOperation(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("the source of the provider was not found: %v", err)
 	}
+	// detached are the calls that make a context which does not end with the operation. A
+	// function that hands such a context to a helper would untie every write of the helper,
+	// although the helper itself sends them with untiedWrite(ctx). The two calls are
+	// untiedWrite itself and one read.
+	detached := map[string]int{}
+	wantDetached := map[string]int{
+		"write_order.go: context.WithoutCancel":            1,
+		"resource_myrasec_waf_rule.go: context.Background": 1,
+	}
+
 	fset := token.NewFileSet()
 	untied, sentTied := 0, map[string]int{}
 	for _, file := range files {
@@ -1050,7 +1060,14 @@ func TestWritesCarryTheContextOfTheirOperation(t *testing.T) {
 				return true
 			}
 			method, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || !writing.MatchString(method.Sel.Name) {
+			if !ok {
+				return true
+			}
+			if pkg, ok := method.X.(*ast.Ident); ok && pkg.Name == "context" && slices.Contains([]string{"Background", "TODO", "WithoutCancel"}, method.Sel.Name) {
+				detached[file+": context."+method.Sel.Name]++
+				return true
+			}
+			if !writing.MatchString(method.Sel.Name) {
 				return true
 			}
 			name, at := method.Sel.Name, fset.Position(call.Pos())
@@ -1085,6 +1102,9 @@ func TestWritesCarryTheContextOfTheirOperation(t *testing.T) {
 		if got := sentTied[name]; got != want {
 			t.Errorf("%d calls send %s with ctx, want %d: a write is sent with untiedWrite(ctx) unless it is on the list", got, name, want)
 		}
+	}
+	if !maps.Equal(detached, wantDetached) {
+		t.Errorf("contexts that do not end with the operation = %v, want %v: a write has to reach the write order with the context of its operation", detached, wantDetached)
 	}
 	// The scan must not pass because it found nothing.
 	if untied < 50 {

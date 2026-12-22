@@ -135,6 +135,12 @@ func resourceMyrasecIPFilterCreate(ctx context.Context, d *schema.ResourceData, 
 		return diags
 	}
 
+	// A create that was not sent ends here. It looks for no equal object: an operation
+	// that has ended takes nothing over and sends nothing more.
+	if requestNotSent(err) {
+		return diag.Diagnostics{{Severity: diag.Error, Summary: "Error creating IP filter", Detail: formatError(err)}}
+	}
+
 	filter, errImport := importExistingIPFilter(filter, domainID, subDomainName, meta)
 	if errImport != nil {
 		log.Printf("[DEBUG] auto-import failed: %s", errImport)
