@@ -31,6 +31,11 @@ type Config struct {
 	APIRetrySleep     int
 	AllowInsecureHTTP bool
 	Proxy             string
+
+	// network sends the requests in place of the transport of net/http and of the proxy.
+	// The provider leaves it empty. A test sets it to talk to a stand-in of the API through
+	// the HTTP client the provider configures.
+	network http.RoundTripper
 }
 
 // validate ...
@@ -171,6 +176,32 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// httpClient returns the HTTP client of the API client. Its requests go through the
+// configured proxy, wait for their turn in the write order of the process and are sent at
+// the configured request rate. The API client waits for that rate before a write waits for
+// its turn, so the HTTP client takes it again for what is sent (see requestPace).
+func (c Config) httpClient() (*http.Client, error) {
+	// Without a configured proxy the requests go through the default transport, which reads
+	// the proxy from the environment (HTTPS_PROXY, HTTP_PROXY, NO_PROXY).
+	transport := http.DefaultTransport
+	if c.Proxy != "" {
+		proxyURL, err := parseProxyURL(c.Proxy)
+		if err != nil {
+			return nil, err
+		}
+		transport, err = newProxyTransport(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if c.network != nil {
+		transport = c.network
+	}
+
+	return newAPIHTTPClient(transport, c.APIRateLimit), nil
+}
+
 // Client returns a new instance of myrasec API client
 func (c Config) Client() (*myrasec.API, error) {
 	var api *myrasec.API
@@ -195,21 +226,12 @@ func (c Config) Client() (*myrasec.API, error) {
 	api.BaseURL = c.APIBaseURL
 	api.SetInsecureHTTP(c.AllowInsecureHTTP)
 
-	// Without a configured proxy the requests go through the default transport, which reads
-	// the proxy from the environment (HTTPS_PROXY, HTTP_PROXY, NO_PROXY).
-	transport := http.DefaultTransport
-	if c.Proxy != "" {
-		proxyURL, err := parseProxyURL(c.Proxy)
-		if err != nil {
-			return nil, err
-		}
-		transport, err = newProxyTransport(proxyURL)
-		if err != nil {
-			return nil, err
-		}
+	httpClient, err := c.httpClient()
+	if err != nil {
+		return nil, err
 	}
 	// The API client adds its redirect policy to a client that brings none.
-	if err := api.SetHTTPClient(newAPIHTTPClient(transport)); err != nil {
+	if err := api.SetHTTPClient(httpClient); err != nil {
 		return nil, err
 	}
 
