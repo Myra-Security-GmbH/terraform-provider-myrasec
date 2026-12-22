@@ -197,8 +197,8 @@ func resourceMyrasecSSLCertificate() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 		CustomizeDiff: func(ctx context.Context, rd *schema.ResourceDiff, i any) error {
 			plannedCertificate, plannedKey, check, err := plannedCertificateAndKey(rd)
@@ -291,7 +291,7 @@ func resourceMyrasecSSLCertificateCreate(ctx context.Context, d *schema.Resource
 		diags = append(diags, warnIfIPLockEnabled(meta, domainID)...)
 	}
 
-	resp, err := client.CreateSSLCertificate(cert, domainID)
+	resp, err := client.CreateSSLCertificateContext(untiedWrite(ctx), cert, domainID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -417,17 +417,17 @@ func resourceMyrasecSSLCertificateUpdate(ctx context.Context, d *schema.Resource
 		// and key. The state of an imported certificate holds the text of the configuration,
 		// so neither is sent.
 		cert.Cert, cert.Key = "", ""
-		cert, err = updateSSLCertificateRetryingStale(client, cert, domainID, sslStaleRetryGuardFromState(d))
+		cert, err = updateSSLCertificateRetryingStale(ctx, client, cert, domainID, sslStaleRetryGuardFromState(d))
 	} else if cert.ID > 0 {
 		log.Println("[INFO] Replace certificate")
 		diags = append(diags, warnIfIPLockEnabled(meta, domainID)...)
 		cert.CertToRefresh = cert.ID
 		cert.ID = 0
-		cert, err = client.CreateSSLCertificate(cert, domainID)
+		cert, err = client.CreateSSLCertificateContext(untiedWrite(ctx), cert, domainID)
 	} else {
 		log.Println("[INFO] Create certificate")
 		cert.ID = 0
-		cert, err = client.CreateSSLCertificate(cert, domainID)
+		cert, err = client.CreateSSLCertificateContext(untiedWrite(ctx), cert, domainID)
 	}
 
 	if err != nil {
@@ -613,8 +613,8 @@ func serverChangeMatchesPlannedSubdomains(current *myrasec.SSLCertificate, certI
 // the first error unchanged: any other status, a failed re-read, an unchanged timestamp (a
 // genuine validation error) and any server-side change the plan did not make itself. A refused
 // retry is reported as the API answered it; there is never a third attempt.
-func updateSSLCertificateRetryingStale(client *myrasec.API, cert *myrasec.SSLCertificate, domainID int, guard sslStaleRetryGuard) (*myrasec.SSLCertificate, error) {
-	updated, err := client.UpdateSSLCertificate(cert, domainID)
+func updateSSLCertificateRetryingStale(ctx context.Context, client *myrasec.API, cert *myrasec.SSLCertificate, domainID int, guard sslStaleRetryGuard) (*myrasec.SSLCertificate, error) {
+	updated, err := client.UpdateSSLCertificateContext(untiedWrite(ctx), cert, domainID)
 	if err == nil {
 		return updated, nil
 	}
@@ -655,7 +655,7 @@ func updateSSLCertificateRetryingStale(client *myrasec.API, cert *myrasec.SSLCer
 	retryCertificate.Modified = current.Modified
 	retry.Certificate = &retryCertificate
 
-	return client.UpdateSSLCertificate(&retry, domainID)
+	return client.UpdateSSLCertificateContext(untiedWrite(ctx), &retry, domainID)
 }
 
 func warnIfIPLockEnabled(meta any, domainID int) diag.Diagnostics {

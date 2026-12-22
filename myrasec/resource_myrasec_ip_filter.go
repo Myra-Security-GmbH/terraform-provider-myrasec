@@ -6,7 +6,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
@@ -100,8 +99,8 @@ func resourceMyrasecIPFilter() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 	}
 }
@@ -130,10 +129,16 @@ func resourceMyrasecIPFilterCreate(ctx context.Context, d *schema.ResourceData, 
 	// The lists of the IP filters show the subdomain without the new filter
 	defer forgetRefreshLists(meta)
 
-	resp, err := client.CreateIPFilter(filter, domainID, subDomainName)
+	resp, err := client.CreateIPFilterContext(untiedWrite(ctx), filter, domainID, subDomainName)
 	if err == nil {
 		setIPFilterData(d, resp, domainID)
 		return diags
+	}
+
+	// A create that was not sent ends here. It looks for no equal object: an operation
+	// that has ended takes nothing over and sends nothing more.
+	if requestNotSent(err) {
+		return diag.Diagnostics{{Severity: diag.Error, Summary: "Error creating IP filter", Detail: formatError(err)}}
 	}
 
 	filter, errImport := importExistingIPFilter(filter, domainID, subDomainName, meta)
@@ -248,7 +253,7 @@ func resourceMyrasecIPFilterUpdate(ctx context.Context, d *schema.ResourceData, 
 	// The lists of the IP filters show the filter from before the update
 	defer forgetRefreshLists(meta)
 
-	filter, err = client.UpdateIPFilter(filter, domainID, subDomainName)
+	filter, err = client.UpdateIPFilterContext(untiedWrite(ctx), filter, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -290,7 +295,7 @@ func resourceMyrasecIPFilterDelete(ctx context.Context, d *schema.ResourceData, 
 	defer forgetRefreshLists(meta)
 
 	// The API takes the filter from the route and reads nothing of the request body.
-	_, err = client.DeleteIPFilter(&myrasec.IPFilter{ID: filterID}, domainID, subDomainName)
+	_, err = client.DeleteIPFilterContext(untiedWrite(ctx), &myrasec.IPFilter{ID: filterID}, domainID, subDomainName)
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

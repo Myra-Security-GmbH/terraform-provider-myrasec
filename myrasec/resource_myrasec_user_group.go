@@ -18,10 +18,10 @@ import (
 func resourceMyrasecUserGroup() *schema.Resource {
 	return &schema.Resource{
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
 			Read:   schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
-			Delete: schema.DefaultTimeout(30 * time.Second),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
+			Delete: schema.DefaultTimeout(writeOperationTimeout),
 		},
 		CreateContext: resourceMyrasecUserGroupCreate,
 		ReadContext:   resourceMyrasecUserGroupRead,

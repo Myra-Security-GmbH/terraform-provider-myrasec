@@ -143,10 +143,10 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 	}
 
 	// The lock is held from the read of the siblings to the answer to the create, see
-	// lockSortContext. The create itself is not tied to the context. Its timeout also covers
-	// the wait for the lock. A request the client gives up can still be stored by the API,
-	// which would leave an object that is in no state. The request timeout of the client
-	// bounds it.
+	// lockSortContext. The create itself is not tied to the context once it is sent, see
+	// untiedWrite: a request the client gives up can still be stored by the API, which would
+	// leave an object that is in no state. The time limit of a request bounds it. The timeout
+	// of the create covers the wait for the lock and the wait for the turn in the write order.
 	unlock, waited := lockSortContext(ctx, subdomainSortContext("cache_setting", domainID, subDomainName), "cache setting")
 	if waited != nil {
 		return waited
@@ -162,7 +162,7 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 		}
 		setting.Sort = sort
 	}
-	resp, err := client.CreateCacheSettingContext(context.WithoutCancel(ctx), setting, domainID, subDomainName)
+	resp, err := client.CreateCacheSettingContext(untiedWrite(ctx), setting, domainID, subDomainName)
 	unlock()
 
 	if err == nil {
@@ -172,6 +172,12 @@ func resourceMyrasecCacheSettingCreate(ctx context.Context, d *schema.ResourceDa
 
 		setCacheSettingData(d, resp, subDomainName, domainID)
 		return diags
+	}
+
+	// A create that was not sent ends here. It looks for no equal object: an operation
+	// that has ended takes nothing over and sends nothing more.
+	if requestNotSent(err) {
+		return diag.Diagnostics{{Severity: diag.Error, Summary: "Error creating cache setting", Detail: formatError(err)}}
 	}
 
 	setting, errImport := importExistingCacheSetting(setting, domainID, subDomainName, meta)
@@ -294,7 +300,7 @@ func resourceMyrasecCacheSettingUpdate(ctx context.Context, d *schema.ResourceDa
 	}
 
 	// Like the create the update is not tied to the context, see there.
-	setting, err = client.UpdateCacheSettingContext(context.WithoutCancel(ctx), setting, domainID, subDomainName)
+	setting, err = client.UpdateCacheSettingContext(untiedWrite(ctx), setting, domainID, subDomainName)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -334,7 +340,7 @@ func resourceMyrasecCacheSettingDelete(ctx context.Context, d *schema.ResourceDa
 
 	// The API takes the cache setting from the route. The other stored values are not needed,
 	// so one of them that cannot be read does not stand in the way of the destroy.
-	_, err = client.DeleteCacheSetting(&myrasec.CacheSetting{ID: settingID}, domainID, subDomainName)
+	_, err = client.DeleteCacheSettingContext(untiedWrite(ctx), &myrasec.CacheSetting{ID: settingID}, domainID, subDomainName)
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

@@ -76,7 +76,7 @@ func dataSourceMyrasecSSLCertificateRequestDomainChecksRead(ctx context.Context,
 		domains = append(domains, strings.ToLower(myrasec.RemoveTrailingDot(domain.(string))))
 	}
 
-	checks, err := client.CheckSSLCertificateRequestDomains(domains)
+	checks, err := client.CheckSSLCertificateRequestDomainsContext(ctx, domains)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

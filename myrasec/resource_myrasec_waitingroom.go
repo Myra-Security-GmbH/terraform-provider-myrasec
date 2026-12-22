@@ -105,8 +105,8 @@ func resourceMyrasecWaitingRoom() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 	}
 }
@@ -135,7 +135,7 @@ func resourceMyrasecWaitingRoomCreate(ctx context.Context, d *schema.ResourceDat
 
 	time.Sleep(10 * time.Millisecond) // Delay between creations
 
-	resp, err := client.CreateWaitingRoom(waitingroom)
+	resp, err := client.CreateWaitingRoomContext(untiedWrite(ctx), waitingroom)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -260,7 +260,7 @@ func resourceMyrasecWaitingRoomUpdate(ctx context.Context, d *schema.ResourceDat
 
 	time.Sleep(10 * time.Millisecond) // Delay between creations
 
-	waitingroom, err = client.UpdateWaitingRoom(waitingroom)
+	waitingroom, err = client.UpdateWaitingRoomContext(untiedWrite(ctx), waitingroom)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -297,7 +297,7 @@ func resourceMyrasecWaitingRoomDelete(ctx context.Context, d *schema.ResourceDat
 
 	// The API takes the waiting room from the route. The stored values are not needed, so
 	// one of them that cannot be read does not stand in the way of the destroy.
-	_, err = client.DeleteWaitingRoom(&myrasec.WaitingRoom{ID: waitingRoomID})
+	_, err = client.DeleteWaitingRoomContext(untiedWrite(ctx), &myrasec.WaitingRoom{ID: waitingRoomID})
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

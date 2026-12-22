@@ -6,7 +6,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
@@ -75,8 +74,8 @@ func resourceMyrasecMaintenanceTemplate() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 	}
 }
@@ -104,7 +103,7 @@ func resourceMyrasecMaintenanceTemplateCreate(ctx context.Context, d *schema.Res
 		return domainDiag
 	}
 
-	resp, err := client.CreateMaintenanceTemplate(template, domainID)
+	resp, err := client.CreateMaintenanceTemplateContext(untiedWrite(ctx), template, domainID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -224,7 +223,7 @@ func resourceMyrasecMaintenanceTemplateUpdate(ctx context.Context, d *schema.Res
 		template.Content = current.Content
 	}
 
-	template, err = client.UpdateMaintenanceTemplate(template, domainID)
+	template, err = client.UpdateMaintenanceTemplateContext(untiedWrite(ctx), template, domainID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -265,7 +264,7 @@ func resourceMyrasecMaintenanceTemplateDelete(ctx context.Context, d *schema.Res
 	}
 
 	// The API takes the template from the route and reads nothing of the request body.
-	_, err = client.DeleteMaintenanceTemplate(&myrasec.MaintenanceTemplate{ID: maintenanceTemplateID}, domainID)
+	_, err = client.DeleteMaintenanceTemplateContext(untiedWrite(ctx), &myrasec.MaintenanceTemplate{ID: maintenanceTemplateID}, domainID)
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

@@ -85,6 +85,56 @@ func TestRetrySettingsWrite(t *testing.T) {
 	}
 }
 
+// TestRetrySettingsWriteMarksEveryAttempt pins the context of the attempts of a settings
+// write. Every attempt is marked as a settings write, the repeated ones like the first: the
+// write order sends only a marked write alone. Every attempt also has what the context of the
+// operation holds and ends with it.
+func TestRetrySettingsWriteMarksEveryAttempt(t *testing.T) {
+	withSettingsRetryWait(t, time.Millisecond)
+
+	type key struct{}
+	operation, cancel := context.WithCancel(context.WithValue(context.Background(), key{}, "operation"))
+	defer cancel()
+	serverError := &myrasec.APIError{StatusCode: http.StatusInternalServerError}
+
+	var attempts []context.Context
+	err := retrySettingsWrite(operation, "subdomain www.example.com", func(ctx context.Context) error {
+		attempts = append(attempts, ctx)
+		if len(attempts) < 3 {
+			return serverError
+		}
+		return nil
+	})
+	if err != nil || len(attempts) != 3 {
+		t.Fatalf("attempts = %d, error = %v, want the third attempt to succeed", len(attempts), err)
+	}
+
+	for i, ctx := range attempts {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://api.example.com/domain/1/www.example.com/settings", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := writeSlots(req); got != writeOrderSlots {
+			t.Errorf("attempt %d takes %d slots of the write order, want all of them", i+1, got)
+		}
+		if got := ctx.Value(key{}); got != "operation" {
+			t.Errorf("attempt %d lost what the context of the operation holds: %v", i+1, got)
+		}
+		if turnContext(ctx).Done() != operation.Done() {
+			t.Errorf("the wait for the turn of attempt %d does not end with the operation", i+1)
+		}
+		if err := ctx.Err(); err != nil {
+			t.Errorf("the context of attempt %d ended before the operation: %v", i+1, err)
+		}
+	}
+	cancel()
+	for i, ctx := range attempts {
+		if ctx.Err() == nil {
+			t.Errorf("the context of attempt %d did not end with the operation", i+1)
+		}
+	}
+}
+
 // TestRetrySettingsWriteEndsWithItsContext pins that a context that ends while the write
 // waits for its next attempt ends the write with the answer of the API, without another
 // attempt. The wait is an hour: a write that sat it out would never end.

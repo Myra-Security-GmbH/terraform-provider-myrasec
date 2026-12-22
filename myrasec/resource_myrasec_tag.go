@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
@@ -146,8 +145,8 @@ func resourceMyrasecTag() *schema.Resource {
 		},
 		CustomizeDiff: planEmptyStrings("comment"),
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 	}
 }
@@ -168,7 +167,7 @@ func resourceMyrasecTagCreate(ctx context.Context, d *schema.ResourceData, meta 
 		return diags
 	}
 
-	resp, err := client.CreateTag(tag)
+	resp, err := client.CreateTagContext(untiedWrite(ctx), tag)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -240,7 +239,7 @@ func resourceMyrasecTagUpdate(ctx context.Context, d *schema.ResourceData, meta 
 		return diags
 	}
 
-	resp, err := client.UpdateTag(tag)
+	resp, err := client.UpdateTagContext(untiedWrite(ctx), tag)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -273,7 +272,7 @@ func resourceMyrasecTagDelete(ctx context.Context, d *schema.ResourceData, meta 
 
 	// The API takes the tag from the route. The stored values are not needed, so one of them
 	// that cannot be read does not stand in the way of the destroy.
-	_, err = client.DeleteTag(&myrasec.Tag{ID: tagID})
+	_, err = client.DeleteTagContext(untiedWrite(ctx), &myrasec.Tag{ID: tagID})
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

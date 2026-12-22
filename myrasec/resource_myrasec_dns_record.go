@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
@@ -250,8 +249,8 @@ func resourceMyrasecDNSRecord() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 		CustomizeDiff: customdiff.All(
 			checkRecordTypeAndReversedDomain,
@@ -477,7 +476,7 @@ func resourceMyrasecDNSRecordCreate(ctx context.Context, d *schema.ResourceData,
 	// The lists of the DNS records show the domain without the new record
 	defer forgetRefreshLists(meta)
 
-	resp, err := client.CreateDNSRecord(record, domainID)
+	resp, err := client.CreateDNSRecordContext(untiedWrite(ctx), record, domainID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -619,7 +618,7 @@ func resourceMyrasecDNSRecordUpdate(ctx context.Context, d *schema.ResourceData,
 		return domainDiag
 	}
 
-	record, err = client.UpdateDNSRecord(record, domainID)
+	record, err = client.UpdateDNSRecordContext(untiedWrite(ctx), record, domainID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -672,7 +671,7 @@ func resourceMyrasecDNSRecordDelete(ctx context.Context, d *schema.ResourceData,
 	}
 
 	// The API takes the record from the route and reads nothing of the request body.
-	_, err = client.DeleteDNSRecord(&myrasec.DNSRecord{ID: recordID}, domainID)
+	_, err = client.DeleteDNSRecordContext(untiedWrite(ctx), &myrasec.DNSRecord{ID: recordID}, domainID)
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags

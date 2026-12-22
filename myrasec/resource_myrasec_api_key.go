@@ -7,7 +7,6 @@ import (
 	"log"
 	"net/http"
 	"strconv"
-	"time"
 
 	myrasec "github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
@@ -60,9 +59,9 @@ func resourceMyrasecApiKey() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
 			// No update exists. The timeout stays: without it a configuration that sets it is refused.
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 	}
 }
@@ -73,7 +72,7 @@ func resourceMyrasecApiKeyCreate(ctx context.Context, d *schema.ResourceData, me
 
 	var diags diag.Diagnostics
 
-	key, err := client.CreateApiKey(&myrasec.APIKey{Name: d.Get("name").(string)})
+	key, err := client.CreateApiKeyContext(untiedWrite(ctx), &myrasec.APIKey{Name: d.Get("name").(string)})
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,

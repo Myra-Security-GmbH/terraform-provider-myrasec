@@ -788,6 +788,18 @@ func TestCreateOutcomeUnknown(t *testing.T) {
 		{name: "the request gets no answer", err: &url.Error{Op: "Post", URL: "https://api.example.com/", Err: io.ErrUnexpectedEOF}, want: true},
 		{name: "the answer cannot be read", err: errors.New("unexpected result type"), want: true},
 		{name: "the client refuses an insecure endpoint", err: fmt.Errorf("%w: http://192.0.2.1/", myrasec.ErrInsecureEndpoint)},
+		{
+			name: "the request waited for other writes and was not sent",
+			err:  &url.Error{Op: "Post", URL: "https://api.example.com/", Err: fmt.Errorf("%w, it waited for other writes: %w", errRequestNotSent, context.DeadlineExceeded)},
+		},
+		{
+			name: "the request of an ended operation was not sent",
+			err:  &url.Error{Op: "Post", URL: "https://api.example.com/", Err: fmt.Errorf("%w, its operation had ended: %w", errRequestNotSent, context.Canceled)},
+		},
+		// A request that was sent ends with its time limit or its context as well. The API
+		// can have carried it out.
+		{name: "a sent request runs out of time", err: &url.Error{Op: "Post", URL: "https://api.example.com/", Err: context.DeadlineExceeded}, want: true},
+		{name: "a sent request is cancelled", err: &url.Error{Op: "Post", URL: "https://api.example.com/", Err: context.Canceled}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := createOutcomeUnknown(tc.err); got != tc.want {

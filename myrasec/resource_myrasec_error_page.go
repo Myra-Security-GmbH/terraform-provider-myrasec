@@ -6,7 +6,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Myra-Security-GmbH/myrasec-go/v2"
 	"github.com/Myra-Security-GmbH/myrasec-go/v2/pkg/types"
@@ -80,8 +79,8 @@ func resourceMyrasecErrorPage() *schema.Resource {
 			},
 		},
 		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(30 * time.Second),
-			Update: schema.DefaultTimeout(30 * time.Second),
+			Create: schema.DefaultTimeout(writeOperationTimeout),
+			Update: schema.DefaultTimeout(writeOperationTimeout),
 		},
 	}
 }
@@ -107,7 +106,7 @@ func resourceMyrasecErrorPageCreate(ctx context.Context, d *schema.ResourceData,
 		return diags
 	}
 
-	_, err = client.CreateErrorPage(errorPage, domainID)
+	_, err = client.CreateErrorPageContext(untiedWrite(ctx), errorPage, domainID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -173,7 +172,7 @@ func resourceMyrasecErrorPageUpdate(ctx context.Context, d *schema.ResourceData,
 		return diags
 	}
 
-	errorPage, err = client.UpdateErrorPage(errorPage, domainID)
+	errorPage, err = client.UpdateErrorPageContext(untiedWrite(ctx), errorPage, domainID)
 	if err != nil {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Error,
@@ -231,7 +230,7 @@ func resourceMyrasecErrorPageDelete(ctx context.Context, d *schema.ResourceData,
 		return diags
 	}
 
-	_, err = client.DeleteErrorPage(errorPage, domainID)
+	_, err = client.DeleteErrorPageContext(untiedWrite(ctx), errorPage, domainID)
 	if err != nil {
 		if isNotFoundError(err) {
 			return diags
